@@ -244,3 +244,13 @@ counts all episodes in the window regardless of `self_recovered`. The recurrence
 triggers when `self_count >= threshold OR total_count >= threshold`. The initial context
 message in the recurrence investigation describes the episode mix (self-recovered,
 Pueo-investigated, or both).
+
+**Amendment — Stale-finding guard (#1346):** Three race windows where Pueo acted on stale state are now closed:
+
+1. **Pre-session check:** `_investigate_coro` calls `_ws.get_states()` before starting the AgentLoop. If every subject-device entity is no longer `unavailable`/`unknown`, the coro logs `device_offline_recovered_before_investigation` and returns without an LLM session.
+
+2. **In-session reload guard:** `reload_integration` checks subject-device entity states before proceeding. If all entities are online, it returns `ToolError("device recovered at …; reload not needed")` without touching the config entry.
+
+3. **Post-session card guard:** `_finish_device_availability` checks entity states before queuing the card. If all entities are online, it returns without sending a notification (`device_offline_recovered_before_finish`).
+
+4. **Pueo-acted episode classification:** An episode where `pueo_acted=True` is never `self_recovered=True`. Recovery finding devices now carry `pueo_acted` from the snapshot so the classification is correct. `evaluate_device_availability` propagates `prior_entry.get("pueo_acted")` into the recovery device dict.

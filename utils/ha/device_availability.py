@@ -256,17 +256,18 @@ def evaluate_device_availability(
                 # Switched back on by the user: re-arm, not a recovery.
                 rearmed.append(device_id)
             elif ds.alerted:
-                recovered_by_entry.setdefault(primary_entry_id, []).append(
-                    {
-                        "name": name,
-                        "device_id": device_id,
-                        "domain": domain,
-                        "offline_since": ds.offline_since,
-                        "investigated": ds.investigated,
-                        "card_key": ds.card_key,
-                        "powered_off": ds.powered_off,
-                    }
-                )
+                _rec_dev: dict = {
+                    "name": name,
+                    "device_id": device_id,
+                    "domain": domain,
+                    "offline_since": ds.offline_since,
+                    "investigated": ds.investigated,
+                    "card_key": ds.card_key,
+                    "powered_off": ds.powered_off,
+                }
+                if prior_entry.get("pueo_acted"):
+                    _rec_dev["pueo_acted"] = True
+                recovered_by_entry.setdefault(primary_entry_id, []).append(_rec_dev)
             ds.last_online_ts = now
             ds.alerted = False
             ds.offline_since = None
@@ -1772,6 +1773,28 @@ async def poll_device_availability(
                     _rest: object = _rest_ref,
                     _card_key: str = _ck_ref,
                 ) -> None:
+                    # Stale-finding guard: re-read entity states before starting the
+                    # session.  If every subject device is already back online, skip.
+                    if _wsc is not None:
+                        try:
+                            _live_states = await _wsc.get_states()  # type: ignore[attr-defined]
+                            _live_by_id = {s["entity_id"]: s for s in _live_states}
+                            _all_online = all(
+                                _live_by_id.get(eid, {}).get("state", "")
+                                not in _NOT_REAL_STATES
+                                for _dev in _f.devices
+                                for eid in (_dev.get("entity_ids") or [])
+                            ) and any(_dev.get("entity_ids") for _dev in _f.devices)
+                            if _all_online:
+                                log.info(
+                                    "device_offline_recovered_before_investigation",
+                                    domain=_f.domain,
+                                    config_entry_id=_f.config_entry_id,
+                                    devices=[_dv["name"] for _dv in _f.devices],
+                                )
+                                return
+                        except Exception:  # nosec B110
+                            pass
                     _card_queued, _acted = await _run_device_availability_investigation(
                         finding=_f,
                         db_path=_d,
@@ -1999,9 +2022,12 @@ async def poll_device_availability(
                     _dev_pueo_acted = bool(_dev.get("pueo_acted"))
                     # Powered-off episodes are not self-recovered (they are explained
                     # by a twin state); they count toward the "explained" total.
+                    # Pueo-acted episodes are not self-recovered either: Pueo triggered
+                    # a reload or service call, so the device was not healed on its own.
                     _self_recovered = (
                         not _powered_off_ep
                         and not _actioned
+                        and not _dev_pueo_acted
                         and not _dev.get("investigated")
                     )
                     _any_self_recovered = _any_self_recovered or _self_recovered
