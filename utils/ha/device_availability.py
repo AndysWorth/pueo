@@ -68,6 +68,7 @@ class DeviceState:
     )
     investigated: bool = False  # an investigation ran during this episode
     card_key: Optional[str] = None  # suppression key of the card for this episode
+    powered_off: bool = False  # twin entity confirmed device was switched off
 
 
 @dataclass
@@ -244,6 +245,7 @@ def evaluate_device_availability(
             offline_since=prior_entry.get("offline_since"),
             investigated=bool(prior_entry.get("investigated", False)),
             card_key=prior_entry.get("card_key"),
+            powered_off=bool(prior_entry.get("powered_off", False)),
         )
         current[device_id] = ds
 
@@ -262,6 +264,7 @@ def evaluate_device_availability(
                         "offline_since": ds.offline_since,
                         "investigated": ds.investigated,
                         "card_key": ds.card_key,
+                        "powered_off": ds.powered_off,
                     }
                 )
             ds.last_online_ts = now
@@ -269,6 +272,7 @@ def evaluate_device_availability(
             ds.offline_since = None
             ds.investigated = False
             ds.card_key = None
+            ds.powered_off = False
         elif status == "offline":
             if device_id in disarmed:
                 # Off on purpose — close any open episode and stay quiet.
@@ -276,6 +280,7 @@ def evaluate_device_availability(
                 ds.offline_since = None
                 ds.investigated = False
                 ds.card_key = None
+                ds.powered_off = False
                 continue
             if ds.alerted or ds.last_online_ts is None:
                 # Already alerted, or never seen online (unarmed) — nothing new.
@@ -328,6 +333,7 @@ def evaluate_device_availability(
             "offline_since": ds.offline_since,
             "investigated": ds.investigated,
             "card_key": ds.card_key,
+            "powered_off": ds.powered_off,
         }
         for device_id, ds in current.items()
     }
@@ -639,6 +645,76 @@ def _routine_escalation_threshold(episodes: dict, device_id: str) -> float:
 
 
 # ------------------------------------------------------------------
+# Twin power-off detection (pure — no I/O)
+# ------------------------------------------------------------------
+
+_TWIN_POWER_OFF_WINDOW_S = 300  # ±5 min around offline_since
+_TWIN_POWER_OFF_STATES = frozenset({"off", "standby"})
+
+
+def detect_twin_power_off(
+    device: dict,
+    device_registry: list[dict],
+    entity_registry: list[dict],
+    states: list[dict],
+    offline_since: float,
+    window_s: float = _TWIN_POWER_OFF_WINDOW_S,
+) -> Optional[str]:
+    """Return an evidence string if a twin entity confirms the device was switched off.
+
+    Checks whether any twin of *device* has an entity in ``off`` or ``standby``
+    whose ``last_changed`` timestamp falls within ±``window_s`` of
+    ``offline_since``.  An ``unavailable`` twin entity never counts.
+
+    Returns a string like ``"media_player.googvision (androidtv_remote) → off at
+    04:29:27Z"`` when the check passes, or ``None`` otherwise.
+    """
+    from utils.ha.network_identity import find_device_twins
+
+    # Build a quick state lookup by entity_id.
+    state_by_id: dict[str, dict] = {
+        s["entity_id"]: s for s in states if s.get("entity_id")
+    }
+
+    # Build a lookup from device_id → list of entity_ids from the entity registry.
+    entities_by_device: dict[str, list[str]] = {}
+    for ent in entity_registry:
+        did = ent.get("device_id")
+        eid = ent.get("entity_id")
+        if did and eid:
+            entities_by_device.setdefault(did, []).append(eid)
+
+    twins = find_device_twins(
+        device,
+        device_registry,
+        entity_states=states,
+    )
+    if not twins:
+        return None
+
+    for twin in twins:
+        for eid in entities_by_device.get(twin.device_id, []):
+            s = state_by_id.get(eid)
+            if s is None:
+                continue
+            if s["state"] not in _TWIN_POWER_OFF_STATES:
+                continue
+            lc = s.get("last_changed")
+            if not lc:
+                continue
+            try:
+                from datetime import datetime, timezone
+
+                lc_ts = datetime.fromisoformat(lc.replace("Z", "+00:00")).timestamp()
+            except (ValueError, AttributeError):
+                continue
+            if abs(lc_ts - offline_since) <= window_s:
+                lc_str = lc.replace("+00:00", "Z")
+                return f"{eid} ({twin.integration}) → {s['state']} at {lc_str}"
+    return None
+
+
+# ------------------------------------------------------------------
 # Disarm ("I turned these off") — one user_prefs row per device
 # ------------------------------------------------------------------
 
@@ -764,25 +840,29 @@ def record_episode(
     recovered_at: float,
     self_recovered: bool,
     investigated: bool,
+    cause: str = "",
 ) -> dict:
     """Return updated episodes dict with the new episode appended.
 
     Keeps only episodes within _EPISODE_RETENTION_DAYS of recovered_at.
     episodes maps device_id → list of {offline_at, recovered_at,
-    self_recovered, investigated}.
+    self_recovered, investigated, cause}.  ``cause`` is optional; callers set
+    it to ``"powered_off"`` when a twin entity confirmed the device was
+    switched off.
     """
     cutoff = recovered_at - _EPISODE_RETENTION_DAYS * 86400
     history = [
         e for e in episodes.get(device_id, []) if e.get("recovered_at", 0) >= cutoff
     ]
-    history.append(
-        {
-            "offline_at": offline_at,
-            "recovered_at": recovered_at,
-            "self_recovered": self_recovered,
-            "investigated": investigated,
-        }
-    )
+    entry: dict = {
+        "offline_at": offline_at,
+        "recovered_at": recovered_at,
+        "self_recovered": self_recovered,
+        "investigated": investigated,
+    }
+    if cause:
+        entry["cause"] = cause
+    history.append(entry)
     return {**episodes, device_id: history}
 
 
@@ -1303,6 +1383,82 @@ async def poll_device_availability(
                         ha_start_ts=finding.ha_start_ts,
                     )
 
+                # Twin power-off detection: skip devices explained by a twin
+                # entity being in "off"/"standby" near the offline_since time.
+                _powered_off_devs: list[dict] = []
+                _not_powered_off_devs: list[dict] = []
+                for _pod in finding.devices:
+                    _pod_offline_since = _pod.get("offline_since") or now
+                    _pod_evidence = detect_twin_power_off(
+                        next(
+                            (
+                                d
+                                for d in device_registry
+                                if d.get("id") == _pod["device_id"]
+                            ),
+                            {},
+                        ),
+                        device_registry,
+                        entity_registry,
+                        states,
+                        _pod_offline_since,
+                    )
+                    if _pod_evidence:
+                        _powered_off_devs.append(
+                            {**_pod, "_twin_evidence": _pod_evidence}
+                        )
+                    else:
+                        _not_powered_off_devs.append(_pod)
+                if _powered_off_devs:
+                    _po_names = [d["name"] for d in _powered_off_devs]
+                    _po_label = (
+                        _po_names[0]
+                        if len(_po_names) == 1
+                        else f"{_po_names[0]} (+{len(_po_names) - 1} more)"
+                    )
+                    _po_evidence = _powered_off_devs[0]["_twin_evidence"]
+                    await asyncio.to_thread(
+                        write_timeline_event,
+                        "INFO",
+                        "device_availability_poll",
+                        f"{_po_label} switched off — {_po_evidence}; not investigating",
+                        {
+                            "config_entry_id": finding.config_entry_id,
+                            "domain": finding.domain,
+                            "devices": [
+                                {k: v for k, v in d.items() if k != "_twin_evidence"}
+                                for d in _powered_off_devs
+                            ],
+                        },
+                    )
+                    log.info(
+                        "device_offline_powered_off",
+                        config_entry_id=finding.config_entry_id,
+                        domain=finding.domain,
+                        devices=[d["name"] for d in _powered_off_devs],
+                        twin_evidence=_po_evidence,
+                    )
+                    # Mark powered_off=True in snapshot so the episode records the cause.
+                    with sqlite3.connect(_db) as conn:
+                        _snap = load_snapshot(conn)
+                    for _pod2 in _powered_off_devs:
+                        _snap_entry = _snap.get(_pod2["device_id"], {})
+                        _snap_entry["powered_off"] = True
+                        _snap[_pod2["device_id"]] = _snap_entry
+                    with sqlite3.connect(_db) as conn:
+                        save_snapshot(conn, _snap)
+                if not _not_powered_off_devs:
+                    # All devices explained by twin power-off — skip entirely.
+                    continue
+                if _powered_off_devs:
+                    # Mixed: carry on with only the unexplained devices.
+                    finding = OfflineFinding(
+                        config_entry_id=finding.config_entry_id,
+                        domain=finding.domain,
+                        devices=_not_powered_off_devs,
+                        ha_start_ts=finding.ha_start_ts,
+                    )
+
                 card_key = f"device_offline:{finding.config_entry_id}"
                 backoff_key = f"device_offline_backoff:{finding.config_entry_id}"
 
@@ -1772,16 +1928,25 @@ async def poll_device_availability(
                 _any_self_recovered = False
                 for _dev in finding.devices:
                     _dev_id = _dev["device_id"]
-                    _self_recovered = not _actioned and not _dev.get("investigated")
+                    _powered_off_ep = bool(_dev.get("powered_off"))
+                    # Powered-off episodes are not self-recovered (they are explained
+                    # by a twin state); they count toward S4's "explained" total.
+                    _self_recovered = (
+                        not _powered_off_ep
+                        and not _actioned
+                        and not _dev.get("investigated")
+                    )
                     _any_self_recovered = _any_self_recovered or _self_recovered
                     _offline_at = _dev.get("offline_since") or oldest_offline_since
+                    _ep_cause = "powered_off" if _powered_off_ep else ""
                     _updated_episodes = record_episode(
                         _updated_episodes,
                         _dev_id,
                         offline_at=_offline_at,
                         recovered_at=now,
                         self_recovered=_self_recovered,
-                        investigated=not _self_recovered,
+                        investigated=not _self_recovered and not _powered_off_ep,
+                        cause=_ep_cause,
                     )
                     if _self_recovered:
                         _fact = build_recurrence_fact(

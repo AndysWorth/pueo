@@ -4176,6 +4176,7 @@ class TestDisarmEvaluator:
             "offline_since": None,
             "investigated": False,
             "card_key": None,
+            "powered_off": False,
         }
 
     def test_online_disarmed_device_rearms_without_recovery(self):
@@ -5808,3 +5809,545 @@ class TestRoutineInPostRestartSweep:
                 )
 
         assert self._poll(db, self._two_entry_ws(), monkeypatch, _NOW + 30) == []
+
+
+# ---------------------------------------------------------------------------
+# TestDetectTwinPowerOff
+# ---------------------------------------------------------------------------
+
+# _NOW = 1_700_100_000.0 = 2023-11-16T02:00:00Z
+_NOW_ISO = "2023-11-16T02:00:00Z"  # == _NOW
+_NOW_PLUS1_ISO = "2023-11-16T02:00:01Z"  # == _NOW + 1  (within ±300 s)
+_NOW_MINUS10M_ISO = "2023-11-16T01:50:00Z"  # == _NOW - 600 s (outside window)
+
+
+class TestDetectTwinPowerOff:
+    """Unit tests for the detect_twin_power_off pure function."""
+
+    def _dlna_dev(self):
+        return {
+            "id": "dev-dlna",
+            "name": "GoogVision",
+            "serial_number": "",
+            "manufacturer": "Hisense",
+            "model": "SmartTV 4K FFM",
+            "connections": [["mac", "50:ba:02:a5:9c:ba"]],
+            "config_entries": ["e-dlna"],
+        }
+
+    def _atv_dev(self):
+        return {
+            "id": "dev-atv",
+            "name": "GoogVision",
+            "serial_number": "",
+            "manufacturer": "Hisense",
+            "model": "SmartTV 4K FFM",
+            "connections": [["mac", "50:ba:02:a5:9c:b9"]],
+            "config_entries": ["e-atv"],
+        }
+
+    def _entity_reg(self):
+        return [
+            {"entity_id": "media_player.dlna", "device_id": "dev-dlna"},
+            {"entity_id": "media_player.googvision", "device_id": "dev-atv"},
+            {"entity_id": "remote.googvision", "device_id": "dev-atv"},
+        ]
+
+    def _states_off_in_window(self):
+        """ATV media_player went off 1 s after offline_since (_NOW)."""
+        return [
+            {
+                "entity_id": "media_player.dlna",
+                "state": "unavailable",
+                "last_changed": _NOW_ISO,
+            },
+            {
+                "entity_id": "media_player.googvision",
+                "state": "off",
+                "last_changed": _NOW_PLUS1_ISO,
+            },
+            {
+                "entity_id": "remote.googvision",
+                "state": "off",
+                "last_changed": _NOW_PLUS1_ISO,
+            },
+        ]
+
+    def test_within_window_returns_evidence(self):
+        """When a twin entity is off within the window → evidence string returned."""
+        from utils.ha.device_availability import detect_twin_power_off
+
+        result = detect_twin_power_off(
+            self._dlna_dev(),
+            [self._dlna_dev(), self._atv_dev()],
+            self._entity_reg(),
+            self._states_off_in_window(),
+            offline_since=_NOW,
+        )
+        assert result is not None
+        assert "media_player.googvision" in result
+        assert "off" in result
+
+    def test_outside_window_returns_none(self):
+        """Twin off but timestamp > window_s away → None."""
+        from utils.ha.device_availability import detect_twin_power_off
+
+        # ATV went off 10 min before dlna went unavailable — outside the ±300 s window.
+        states = [
+            {
+                "entity_id": "media_player.dlna",
+                "state": "unavailable",
+                "last_changed": _NOW_ISO,
+            },
+            {
+                "entity_id": "media_player.googvision",
+                "state": "off",
+                "last_changed": _NOW_MINUS10M_ISO,
+            },
+        ]
+        result = detect_twin_power_off(
+            self._dlna_dev(),
+            [self._dlna_dev(), self._atv_dev()],
+            self._entity_reg(),
+            states,
+            offline_since=_NOW,
+        )
+        assert result is None
+
+    def test_twin_unavailable_not_counted(self):
+        """Twin in 'unavailable' state is ignored even if within window."""
+        from utils.ha.device_availability import detect_twin_power_off
+
+        states = [
+            {
+                "entity_id": "media_player.dlna",
+                "state": "unavailable",
+                "last_changed": _NOW_ISO,
+            },
+            {
+                "entity_id": "media_player.googvision",
+                "state": "unavailable",
+                "last_changed": _NOW_PLUS1_ISO,
+            },
+        ]
+        result = detect_twin_power_off(
+            self._dlna_dev(),
+            [self._dlna_dev(), self._atv_dev()],
+            self._entity_reg(),
+            states,
+            offline_since=_NOW,
+        )
+        assert result is None
+
+    def test_no_twins_returns_none(self):
+        """When find_device_twins returns nothing, function returns None."""
+        from utils.ha.device_availability import detect_twin_power_off
+
+        # Only device is itself — no other device in registry.
+        result = detect_twin_power_off(
+            self._dlna_dev(),
+            [self._dlna_dev()],
+            self._entity_reg(),
+            self._states_off_in_window(),
+            offline_since=_NOW,
+        )
+        assert result is None
+
+    def test_standby_state_counts(self):
+        """State 'standby' also triggers the fast path."""
+        from utils.ha.device_availability import detect_twin_power_off
+
+        states = [
+            {
+                "entity_id": "media_player.dlna",
+                "state": "unavailable",
+                "last_changed": _NOW_ISO,
+            },
+            {
+                "entity_id": "media_player.googvision",
+                "state": "standby",
+                "last_changed": _NOW_PLUS1_ISO,
+            },
+        ]
+        result = detect_twin_power_off(
+            self._dlna_dev(),
+            [self._dlna_dev(), self._atv_dev()],
+            self._entity_reg(),
+            states,
+            offline_since=_NOW,
+        )
+        assert result is not None
+        assert "standby" in result
+
+    def test_online_twin_state_not_counted(self):
+        """A twin that is 'on' or 'playing' does not trigger the fast path."""
+        from utils.ha.device_availability import detect_twin_power_off
+
+        states = [
+            {
+                "entity_id": "media_player.dlna",
+                "state": "unavailable",
+                "last_changed": _NOW_ISO,
+            },
+            {
+                "entity_id": "media_player.googvision",
+                "state": "playing",
+                "last_changed": _NOW_PLUS1_ISO,
+            },
+        ]
+        result = detect_twin_power_off(
+            self._dlna_dev(),
+            [self._dlna_dev(), self._atv_dev()],
+            self._entity_reg(),
+            states,
+            offline_since=_NOW,
+        )
+        assert result is None
+
+
+# ---------------------------------------------------------------------------
+# TestRecordEpisodeCause
+# ---------------------------------------------------------------------------
+
+
+class TestRecordEpisodeCause:
+    def test_cause_absent_by_default(self):
+        from utils.ha.device_availability import record_episode
+
+        result = record_episode({}, "dev1", 1.0, 2.0, True, False)
+        assert "cause" not in result["dev1"][0]
+
+    def test_cause_stored_when_provided(self):
+        from utils.ha.device_availability import record_episode
+
+        result = record_episode({}, "dev1", 1.0, 2.0, False, False, cause="powered_off")
+        ep = result["dev1"][0]
+        assert ep["cause"] == "powered_off"
+        assert ep["self_recovered"] is False
+
+    def test_cause_empty_string_not_stored(self):
+        from utils.ha.device_availability import record_episode
+
+        result = record_episode({}, "dev1", 1.0, 2.0, False, False, cause="")
+        assert "cause" not in result["dev1"][0]
+
+
+# ---------------------------------------------------------------------------
+# TestPollTwinPowerOff — integration tests for the poll-level fast path
+# ---------------------------------------------------------------------------
+
+
+class TestPollTwinPowerOff:
+    """Poll-level tests for the twin power-off detection fast path."""
+
+    # _NOW = 1_700_100_000.0 = "2023-11-16T02:00:00Z"
+    # _NOW + 1 s = "2023-11-16T02:00:01Z"  (within ±300 s window)
+    # _NOW - 600 s = "2023-11-16T01:50:00Z" (outside window)
+    # _NOW + 3700 = "2023-11-16T03:01:40Z"  (1h later, for recovery tests)
+
+    def _make_twin_ws(self, dlna_lc: str, atv_lc: str, atv_state: str = "off"):
+        """WS where dev-dlna is unavailable and dev-atv (twin) has atv_state."""
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        return FakeHAWebSocketClient(
+            devices=[
+                {
+                    "id": "dev-dlna",
+                    "name": "GoogVision",
+                    "serial_number": "",
+                    "manufacturer": "Hisense",
+                    "model": "SmartTV 4K FFM",
+                    "connections": [["mac", "50:ba:02:a5:9c:ba"]],
+                    "config_entries": ["e-dlna"],
+                },
+                {
+                    "id": "dev-atv",
+                    "name": "GoogVision",
+                    "serial_number": "",
+                    "manufacturer": "Hisense",
+                    "model": "SmartTV 4K FFM",
+                    "connections": [["mac", "50:ba:02:a5:9c:b9"]],
+                    "config_entries": ["e-atv", "state"],
+                },
+            ],
+            entity_registry=[
+                {"entity_id": "media_player.dlna", "device_id": "dev-dlna"},
+                {"entity_id": "media_player.googvision", "device_id": "dev-atv"},
+            ],
+            config_entries=[
+                {"entry_id": "e-dlna", "domain": "dlna_dmr", "state": "loaded"},
+                {"entry_id": "e-atv", "domain": "androidtv_remote", "state": "loaded"},
+            ],
+            states=[
+                {
+                    "entity_id": "media_player.dlna",
+                    "state": "unavailable",
+                    "last_changed": dlna_lc,
+                },
+                {
+                    "entity_id": "media_player.googvision",
+                    "state": atv_state,
+                    "last_changed": atv_lc,
+                },
+            ],
+        )
+
+    def _arm(self, db: str, offline_since_ts: float):
+        """Arm dev-dlna with an existing offline_since (past the grace period)."""
+        prior = {
+            "dev-dlna": {
+                "last_online_ts": _NOW - 3600.0,
+                "alerted": False,
+                "offline_since": offline_since_ts,
+            }
+        }
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                ("device_availability:state", json.dumps(prior)),
+            )
+
+    def _run_poll(self, db, ws, monkeypatch, now):
+        import utils.ha.device_availability as da_mod
+        import utils.core.timeline as _tl_mod
+
+        findings: list = []
+        timeline_calls: list = []
+
+        async def _fake_investigate(finding, **_):
+            findings.append(finding)
+            return False
+
+        def _fake_timeline(level, source, msg, payload=None):
+            timeline_calls.append((level, msg))
+
+        monkeypatch.setattr(
+            da_mod, "get_work_queue_or_none", lambda: None, raising=False
+        )
+        monkeypatch.setattr(
+            da_mod, "_run_device_availability_investigation", _fake_investigate
+        )
+        monkeypatch.setattr(_tl_mod, "write_timeline_event", _fake_timeline)
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = now
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db)
+                )
+            )
+        return findings, timeline_calls
+
+    def test_powered_off_no_investigation(self, tmp_path, monkeypatch):
+        """When twin entity is off within window, no investigation is submitted."""
+        db = _make_poll_db(tmp_path)
+        self._arm(db, _NOW)
+        ws = self._make_twin_ws(_NOW_ISO, _NOW_PLUS1_ISO)
+        findings, _ = self._run_poll(db, ws, monkeypatch, _NOW + 3600.0)
+        assert findings == []
+
+    def test_powered_off_info_timeline_written(self, tmp_path, monkeypatch):
+        """An INFO timeline row is written describing the twin evidence."""
+        db = _make_poll_db(tmp_path)
+        self._arm(db, _NOW)
+        ws = self._make_twin_ws(_NOW_ISO, _NOW_PLUS1_ISO)
+        _, timeline = self._run_poll(db, ws, monkeypatch, _NOW + 3600.0)
+        info_msgs = [msg for lvl, msg in timeline if lvl == "INFO"]
+        assert any("switched off" in m for m in info_msgs)
+
+    def test_outside_window_investigation_runs(self, tmp_path, monkeypatch):
+        """When twin state change is outside ±300 s, normal investigation runs."""
+        db = _make_poll_db(tmp_path)
+        self._arm(db, _NOW)
+        ws = self._make_twin_ws(_NOW_ISO, _NOW_MINUS10M_ISO)
+        findings, _ = self._run_poll(db, ws, monkeypatch, _NOW + 3600.0)
+        assert any(
+            any(d["device_id"] == "dev-dlna" for d in f.devices) for f in findings
+        )
+
+    def test_mixed_finding_split(self, tmp_path, monkeypatch):
+        """In a mixed finding (one powered-off, one truly offline), only the
+        truly-offline device is passed to the investigation."""
+        import utils.ha.device_availability as da_mod
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        import utils.core.timeline as _tl_mod
+
+        db = _make_poll_db(tmp_path)
+        prior = {
+            "dev-dlna": {
+                "last_online_ts": _NOW - 3600.0,
+                "alerted": False,
+                "offline_since": _NOW,
+            },
+            "dev-other": {
+                "last_online_ts": _NOW - 3600.0,
+                "alerted": False,
+                "offline_since": _NOW,
+            },
+        }
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                ("device_availability:state", json.dumps(prior)),
+            )
+
+        ws = FakeHAWebSocketClient(
+            devices=[
+                {
+                    "id": "dev-dlna",
+                    "name": "GoogVision",
+                    "serial_number": "",
+                    "manufacturer": "Hisense",
+                    "model": "SmartTV 4K FFM",
+                    "connections": [["mac", "50:ba:02:a5:9c:ba"]],
+                    "config_entries": ["e-dlna"],
+                },
+                {
+                    "id": "dev-atv",
+                    "name": "GoogVision",
+                    "serial_number": "",
+                    "manufacturer": "Hisense",
+                    "model": "SmartTV 4K FFM",
+                    "connections": [["mac", "50:ba:02:a5:9c:b9"]],
+                    "config_entries": ["e-atv"],
+                },
+                {
+                    "id": "dev-other",
+                    "name": "Heat Pump",
+                    "serial_number": "",
+                    "connections": [],
+                    "config_entries": ["e-other"],
+                },
+            ],
+            entity_registry=[
+                {"entity_id": "media_player.dlna", "device_id": "dev-dlna"},
+                {"entity_id": "media_player.googvision", "device_id": "dev-atv"},
+                {"entity_id": "water_heater.hp", "device_id": "dev-other"},
+            ],
+            config_entries=[
+                {"entry_id": "e-dlna", "domain": "dlna_dmr", "state": "loaded"},
+                {"entry_id": "e-atv", "domain": "androidtv_remote", "state": "loaded"},
+                {"entry_id": "e-other", "domain": "econet", "state": "loaded"},
+            ],
+            states=[
+                {
+                    "entity_id": "media_player.dlna",
+                    "state": "unavailable",
+                    "last_changed": _NOW_ISO,
+                },
+                {
+                    "entity_id": "media_player.googvision",
+                    "state": "off",
+                    "last_changed": _NOW_PLUS1_ISO,
+                },
+                {
+                    "entity_id": "water_heater.hp",
+                    "state": "unavailable",
+                    "last_changed": _NOW_ISO,
+                },
+            ],
+        )
+
+        findings: list = []
+
+        async def _fake_investigate(finding, **_):
+            findings.append(finding)
+            return False
+
+        monkeypatch.setattr(
+            da_mod, "get_work_queue_or_none", lambda: None, raising=False
+        )
+        monkeypatch.setattr(
+            da_mod, "_run_device_availability_investigation", _fake_investigate
+        )
+        monkeypatch.setattr(_tl_mod, "write_timeline_event", lambda *a, **kw: None)
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = _NOW + 3600.0
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db)
+                )
+            )
+
+        # Only the heat pump investigation runs; dlna is explained by twin.
+        assert len(findings) == 1
+        assert any(d["device_id"] == "dev-other" for d in findings[0].devices)
+        assert not any(d["device_id"] == "dev-dlna" for d in findings[0].devices)
+
+    def test_episode_cause_powered_off_on_recovery(self, tmp_path, monkeypatch):
+        """When a powered-off device recovers, its episode has cause='powered_off'."""
+        import utils.ha.device_availability as da_mod
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        import utils.core.timeline as _tl_mod
+        from utils.ha.device_availability import load_episodes
+
+        db = _make_poll_db(tmp_path)
+        # Snapshot: device is alerted with powered_off=True (set by prior poll).
+        prior = {
+            "dev-dlna": {
+                "last_online_ts": _NOW - 3600.0,
+                "alerted": True,
+                "offline_since": _NOW - 3600.0,
+                "investigated": False,
+                "powered_off": True,
+                "card_key": "device_offline:e-dlna",
+            }
+        }
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                ("device_availability:state", json.dumps(prior)),
+            )
+
+        # Now device is back online.
+        ws = FakeHAWebSocketClient(
+            devices=[
+                {
+                    "id": "dev-dlna",
+                    "name": "GoogVision",
+                    "serial_number": "",
+                    "manufacturer": "Hisense",
+                    "model": "SmartTV 4K FFM",
+                    "connections": [["mac", "50:ba:02:a5:9c:ba"]],
+                    "config_entries": ["e-dlna"],
+                }
+            ],
+            entity_registry=[
+                {"entity_id": "media_player.dlna", "device_id": "dev-dlna"}
+            ],
+            config_entries=[
+                {"entry_id": "e-dlna", "domain": "dlna_dmr", "state": "loaded"}
+            ],
+            states=[
+                {
+                    "entity_id": "media_player.dlna",
+                    "state": "on",
+                    "last_changed": "2023-11-16T03:01:40Z",
+                }
+            ],
+        )
+
+        monkeypatch.setattr(
+            da_mod, "get_work_queue_or_none", lambda: None, raising=False
+        )
+        monkeypatch.setattr(
+            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+        )
+        monkeypatch.setattr(_tl_mod, "write_timeline_event", lambda *a, **kw: None)
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = _NOW + 3700.0
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db)
+                )
+            )
+
+        with sqlite3.connect(db) as conn:
+            episodes = load_episodes(conn)
+
+        dev_eps = episodes.get("dev-dlna", [])
+        assert len(dev_eps) == 1
+        assert dev_eps[0]["cause"] == "powered_off"
+        assert dev_eps[0]["self_recovered"] is False
