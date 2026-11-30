@@ -5354,3 +5354,457 @@ class TestRecurrenceGatePueoFixed:
         threshold = _cfg.DEVICE_RECURRENCE_COUNT
         triggered = self_count >= threshold or total_count >= threshold
         assert not triggered
+
+
+# ---------------------------------------------------------------------------
+# TestRoutineStorage — load/mark/unmark round trips
+# ---------------------------------------------------------------------------
+
+
+class TestRoutineStorage:
+    def test_mark_load_unmark(self, tmp_path):
+        """mark_routine writes rows; load_routine returns them; unmark_routine removes one."""
+        from utils.ha.device_availability import (
+            load_routine,
+            mark_routine,
+            unmark_routine,
+        )
+
+        db = _make_poll_db(tmp_path)
+        ids = mark_routine(
+            db,
+            [
+                {"device_id": "a", "name": "TV", "domain": "dlna_dmr"},
+                {"device_id": "b", "name": "Lamp", "domain": "matter"},
+            ],
+            "nid1",
+            "user",
+        )
+        assert ids == ["a", "b"]
+        with sqlite3.connect(db) as conn:
+            assert load_routine(conn) == frozenset({"a", "b"})
+        unmark_routine(db, "a")
+        with sqlite3.connect(db) as conn:
+            assert load_routine(conn) == frozenset({"b"})
+
+    def test_mark_routine_idempotent(self, tmp_path):
+        """mark_routine may be called twice; second call updates the row."""
+        from utils.ha.device_availability import load_routine, mark_routine
+
+        db = _make_poll_db(tmp_path)
+        mark_routine(
+            db, [{"device_id": "a", "name": "TV", "domain": "x"}], "n1", "user"
+        )
+        mark_routine(
+            db, [{"device_id": "a", "name": "TV", "domain": "x"}], "n2", "auto"
+        )
+        with sqlite3.connect(db) as conn:
+            assert load_routine(conn) == frozenset({"a"})
+
+    def test_mark_routine_no_device_id(self, tmp_path):
+        """Devices without device_id are silently skipped."""
+        from utils.ha.device_availability import load_routine, mark_routine
+
+        db = _make_poll_db(tmp_path)
+        ids = mark_routine(db, [{"name": "TV", "domain": "x"}], "n", "user")
+        assert ids == []
+        with sqlite3.connect(db) as conn:
+            assert load_routine(conn) == frozenset()
+
+    def test_load_routine_missing_table(self, tmp_path):
+        """load_routine returns empty frozenset when table does not exist."""
+        from utils.ha.device_availability import load_routine
+
+        with sqlite3.connect(str(tmp_path / "empty.db")) as conn:
+            assert load_routine(conn) == frozenset()
+
+    def test_unmark_routine_missing_key_is_silent(self, tmp_path):
+        """unmark_routine does not raise when the key does not exist."""
+        from utils.ha.device_availability import unmark_routine
+
+        db = _make_poll_db(tmp_path)
+        unmark_routine(db, "nonexistent-device")  # should not raise
+
+
+# ---------------------------------------------------------------------------
+# TestRoutineEscalationThreshold
+# ---------------------------------------------------------------------------
+
+
+class TestRoutineEscalationThreshold:
+    def test_no_episodes_returns_floor(self):
+        from utils.ha.device_availability import _routine_escalation_threshold
+
+        assert _routine_escalation_threshold({}, "dev1") == 86400
+
+    def test_short_episode_returns_floor(self):
+        """2× a 30-min episode = 1 h, below 24 h floor → returns 24 h."""
+        from utils.ha.device_availability import _routine_escalation_threshold
+
+        episodes = {"dev1": [{"offline_at": 0.0, "recovered_at": 1800.0}]}
+        assert _routine_escalation_threshold(episodes, "dev1") == 86400
+
+    def test_long_episode_capped_at_seven_days(self):
+        """2× a 5-day episode = 10 d → capped at 7 d."""
+        from utils.ha.device_availability import _routine_escalation_threshold
+
+        episodes = {"dev1": [{"offline_at": 0.0, "recovered_at": 5 * 86400.0}]}
+        assert _routine_escalation_threshold(episodes, "dev1") == 7 * 86400
+
+    def test_typical_tv_episode(self):
+        """14-hour episode → threshold = 28 h (above 24 h floor, below 7 d cap)."""
+        from utils.ha.device_availability import _routine_escalation_threshold
+
+        fourteen_hours = 14 * 3600.0
+        episodes = {"dev1": [{"offline_at": 0.0, "recovered_at": fourteen_hours}]}
+        assert _routine_escalation_threshold(episodes, "dev1") == 2 * fourteen_hours
+
+    def test_uses_longest_episode(self):
+        """With two episodes, threshold is based on the longer one (above floor)."""
+        from utils.ha.device_availability import _routine_escalation_threshold
+
+        episodes = {
+            "dev1": [
+                {"offline_at": 0.0, "recovered_at": 3600.0},  # 1 h
+                {
+                    "offline_at": 0.0,
+                    "recovered_at": 50400.0,
+                },  # 14 h → 2× = 28 h > floor
+            ]
+        }
+        # 2 × 14 h = 28 h (above 24 h floor, below 7 d cap)
+        assert _routine_escalation_threshold(episodes, "dev1") == 2 * 50400.0
+
+    def test_missing_episode_fields_ignored(self):
+        """Episodes missing offline_at or recovered_at are skipped."""
+        from utils.ha.device_availability import _routine_escalation_threshold
+
+        episodes = {
+            "dev1": [
+                {"offline_at": 0.0},  # missing recovered_at
+                {"recovered_at": 3600.0},  # missing offline_at
+                {},
+            ]
+        }
+        # All malformed → falls back to floor
+        assert _routine_escalation_threshold(episodes, "dev1") == 86400
+
+
+# ---------------------------------------------------------------------------
+# TestRoutineInFindings — routine suppression in poll loop
+# ---------------------------------------------------------------------------
+
+
+class TestRoutineInFindings:
+    def test_all_routine_skips_investigation(self, tmp_path, monkeypatch):
+        """A finding whose devices are all routine writes INFO timeline, no session."""
+        import utils.ha.device_availability as da_mod
+
+        db = _make_poll_db(tmp_path)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                (
+                    "device_availability:state",
+                    json.dumps(
+                        {"dev-A": {"last_online_ts": _NOW - 3600.0, "alerted": False}}
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                (
+                    "device_availability:routine:dev-A",
+                    json.dumps({"ts": _NOW, "nid": "n1", "source": "user"}),
+                ),
+            )
+
+        ws = _make_offline_ws()
+        monkeypatch.setattr(
+            da_mod, "get_work_queue_or_none", lambda: None, raising=False
+        )
+        monkeypatch.setattr(
+            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+        )
+
+        timeline_calls: list = []
+        import utils.core.timeline as _tl_mod
+
+        monkeypatch.setattr(_tl_mod, "write_timeline_event", lambda *a, **kw: None)
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = _NOW + 3600.0
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db)
+                )
+            )
+
+        # No investigation submitted for a fully-routine finding.
+        assert da_mod._run_device_availability_investigation.call_count == 0
+
+    def test_mixed_finding_drops_routine_devices(self, tmp_path, monkeypatch):
+        """In a mixed finding, routine devices are removed before investigation."""
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        import utils.ha.device_availability as da_mod
+
+        db = _make_poll_db(tmp_path)
+        # Two devices in the same config entry; dev-A is routine, dev-B is not.
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                (
+                    "device_availability:state",
+                    json.dumps(
+                        {
+                            "dev-A": {
+                                "last_online_ts": _NOW - 3600.0,
+                                "alerted": False,
+                            },
+                            "dev-B": {
+                                "last_online_ts": _NOW - 3600.0,
+                                "alerted": False,
+                            },
+                        }
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                (
+                    "device_availability:routine:dev-A",
+                    json.dumps({"ts": _NOW, "nid": "n1", "source": "user"}),
+                ),
+            )
+
+        # Both devices in the SAME config entry so they produce one finding.
+        ws = FakeHAWebSocketClient(
+            devices=[
+                _device("dev-A", "TV", ["entry-mix"]),
+                _device("dev-B", "Lamp", ["entry-mix"]),
+            ],
+            entity_registry=[
+                _entity("media_player.tv", "dev-A"),
+                _entity("light.lamp", "dev-B"),
+            ],
+            config_entries=[_entry("entry-mix", "matter")],
+            states=[
+                _state("media_player.tv", "unavailable", "2023-11-16T00:00:00Z"),
+                _state("light.lamp", "unavailable", "2023-11-16T00:00:00Z"),
+            ],
+        )
+
+        investigations: list = []
+
+        async def _fake_investigate(finding, **_):
+            investigations.append(finding)
+            return False
+
+        monkeypatch.setattr(
+            da_mod, "get_work_queue_or_none", lambda: None, raising=False
+        )
+        monkeypatch.setattr(
+            da_mod, "_run_device_availability_investigation", _fake_investigate
+        )
+        import utils.core.timeline as _tl_mod
+
+        monkeypatch.setattr(_tl_mod, "write_timeline_event", lambda *a, **kw: None)
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = _NOW + 3600.0
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db)
+                )
+            )
+
+        # One investigation, only dev-B
+        assert len(investigations) == 1
+        assert [d["device_id"] for d in investigations[0].devices] == ["dev-B"]
+
+
+# ---------------------------------------------------------------------------
+# TestRecurringCardResolveLeakFix
+# ---------------------------------------------------------------------------
+
+
+class TestRecurringCardResolveLeakFix:
+    def test_recurring_path_does_not_overwrite_card_key(self, tmp_path, monkeypatch):
+        """After the recurrence gate fires, card_key stays as device_offline:...,
+        not device_recurring:...  This prevents recovery from wiping the recurring card.
+        """
+        import config as _cfg
+
+        import utils.ha.device_availability as da_mod
+        from utils.ha.device_availability import record_episode, save_episodes
+
+        db = _make_poll_db(tmp_path)
+        monkeypatch.setattr(_cfg, "DEVICE_RECURRENCE_COUNT", 2, raising=False)
+        monkeypatch.setattr(_cfg, "DEVICE_RECURRENCE_WINDOW_DAYS", 14, raising=False)
+
+        # Arm device and store enough episodes to trigger recurrence.
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                (
+                    "device_availability:state",
+                    json.dumps(
+                        {"dev-A": {"last_online_ts": _NOW - 3600.0, "alerted": False}}
+                    ),
+                ),
+            )
+            eps: dict = {}
+            for i in range(2):
+                t = _NOW - (i + 1) * 3600.0
+                eps = record_episode(eps, "dev-A", t - 300, t, True, False)
+            save_episodes(conn, eps)
+
+        ws = _make_offline_ws()
+        monkeypatch.setattr(
+            da_mod, "get_work_queue_or_none", lambda: None, raising=False
+        )
+        monkeypatch.setattr(
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=False),
+        )
+        import utils.core.timeline as _tl_mod
+
+        monkeypatch.setattr(_tl_mod, "write_timeline_event", lambda *a, **kw: None)
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = _NOW + 3600.0
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db)
+                )
+            )
+
+        # card_key must be device_offline:..., NOT device_recurring:...
+        from utils.ha.device_availability import load_snapshot
+
+        with sqlite3.connect(db) as conn:
+            snap = load_snapshot(conn)
+        dev_snap = snap.get("dev-A", {})
+        assert dev_snap.get("card_key", "").startswith("device_offline:")
+        # recurring_card_key carries the recurring key separately
+        assert dev_snap.get("recurring_card_key", "").startswith("device_recurring:")
+
+
+# ---------------------------------------------------------------------------
+# TestRoutineInPostRestartSweep
+# ---------------------------------------------------------------------------
+
+
+class TestRoutineInPostRestartSweep:
+    def _arm(self, db, ha_start_ts):
+        """Write a snapshot with two devices, both armed."""
+        prior = {
+            "dev-A": {
+                "last_online_ts": ha_start_ts - 3600.0,
+                "alerted": False,
+                "offline_since": None,
+            },
+            "dev-B": {
+                "last_online_ts": ha_start_ts - 3600.0,
+                "alerted": False,
+                "offline_since": None,
+            },
+        }
+        from utils.ha.device_availability import save_snapshot
+
+        with sqlite3.connect(db) as conn:
+            save_snapshot(conn, prior)
+            from utils.ha.device_availability import record_ha_start
+
+            record_ha_start(db, ha_start_ts)
+
+    def _two_entry_ws(self):
+        """WS with two devices on separate config entries, both unavailable."""
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        return FakeHAWebSocketClient(
+            devices=[
+                _device("dev-A", "TV", ["entry-dlna"]),
+                _device("dev-B", "Lamp", ["entry-matter"]),
+            ],
+            entity_registry=[
+                _entity("media_player.tv", "dev-A"),
+                _entity("light.lamp", "dev-B"),
+            ],
+            config_entries=[
+                _entry("entry-dlna", "dlna_dmr"),
+                _entry("entry-matter", "matter"),
+            ],
+            states=[
+                _state("media_player.tv", "unavailable", "2023-11-16T00:00:00Z"),
+                _state("light.lamp", "unavailable", "2023-11-16T00:00:00Z"),
+            ],
+        )
+
+    def _poll(self, db, ws, monkeypatch, now):
+        """Run one poll iteration; return the list of findings passed to the investigation."""
+        import utils.ha.device_availability as da_mod
+
+        findings: list = []
+
+        async def _fake_investigate(finding, **_):
+            findings.append(finding)
+            return False
+
+        monkeypatch.setattr(
+            da_mod, "get_work_queue_or_none", lambda: None, raising=False
+        )
+        monkeypatch.setattr(
+            da_mod, "_run_device_availability_investigation", _fake_investigate
+        )
+        import utils.core.timeline as _tl_mod
+
+        monkeypatch.setattr(_tl_mod, "write_timeline_event", lambda *a, **kw: None)
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = now
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db)
+                )
+            )
+        return findings
+
+    def test_sweep_drops_routine_entry(self, tmp_path, monkeypatch):
+        """Post-restart sweep excludes findings where all devices are routine."""
+        db = _make_poll_db(tmp_path)
+        start = _NOW - 15 * 60
+        self._arm(db, start)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                (
+                    "device_availability:routine:dev-A",
+                    json.dumps({"ts": _NOW, "nid": "n1", "source": "user"}),
+                ),
+            )
+
+        calls = self._poll(db, self._two_entry_ws(), monkeypatch, _NOW + 30)
+        # dev-A is routine; only dev-B / entry-matter should produce a sweep finding.
+        assert len(calls) == 1
+        assert any(d["device_id"] == "dev-B" for d in calls[0].devices)
+        assert not any(d["device_id"] == "dev-A" for d in calls[0].devices)
+
+    def test_sweep_all_routine_no_session(self, tmp_path, monkeypatch):
+        """If all devices in the sweep are routine, no session starts."""
+        db = _make_poll_db(tmp_path)
+        start = _NOW - 15 * 60
+        self._arm(db, start)
+        with sqlite3.connect(db) as conn:
+            for dev in ("dev-A", "dev-B"):
+                conn.execute(
+                    "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                    (
+                        f"device_availability:routine:{dev}",
+                        json.dumps({"ts": _NOW, "nid": "n1", "source": "user"}),
+                    ),
+                )
+
+        assert self._poll(db, self._two_entry_ws(), monkeypatch, _NOW + 30) == []

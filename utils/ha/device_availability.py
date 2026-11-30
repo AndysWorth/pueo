@@ -551,6 +551,94 @@ def merge_post_restart_findings(
 
 
 # ------------------------------------------------------------------
+# Routine ("Often off on purpose") — one user_prefs row per device
+# Unlike disarm, this is NOT cleared when the device comes back online.
+# ------------------------------------------------------------------
+
+_ROUTINE_PREFIX = "device_availability:routine:"
+
+# Escalation: how long an outage must run before Pueo investigates anyway.
+_ROUTINE_ESCALATION_FLOOR_S = 86400  # 24 h
+_ROUTINE_ESCALATION_CAP_S = 7 * 86400  # 7 d
+
+
+def load_routine(conn: sqlite3.Connection) -> frozenset[str]:
+    """Return device_ids the user has marked as routine-offline."""
+    try:
+        rows = conn.execute(
+            "SELECT key FROM user_prefs WHERE key LIKE ?", (_ROUTINE_PREFIX + "%",)
+        ).fetchall()
+        return frozenset(r[0][len(_ROUTINE_PREFIX) :] for r in rows)
+    except Exception as e:  # nosec B110
+        log.warning("device_routine_load_failed", error=str(e))
+    return frozenset()
+
+
+def mark_routine(
+    db_path: str,
+    devices: list[dict],
+    nid: str,
+    source: str,
+) -> list[str]:
+    """Mark *devices* as routine-offline.  NOT cleared when they come back online.
+
+    Returns the list of device_ids that were written.
+    """
+    now = time.time()
+    ids = [d["device_id"] for d in devices if d.get("device_id")]
+    if not ids:
+        return []
+    try:
+        with sqlite3.connect(db_path) as conn:
+            conn.executemany(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [
+                    (
+                        _ROUTINE_PREFIX + d["device_id"],
+                        json.dumps({"ts": now, "nid": nid, "source": source}),
+                    )
+                    for d in devices
+                    if d.get("device_id")
+                ],
+            )
+            conn.commit()
+        log.info("device_routine_marked", device_ids=ids, source=source, nid=nid)
+    except Exception as e:  # nosec B110
+        log.warning("device_routine_mark_failed", nid=nid, error=str(e))
+        return []
+    return ids
+
+
+def unmark_routine(db_path: str, device_id: str) -> None:
+    """Remove a routine marker so Pueo resumes normal alerting for this device."""
+    try:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "DELETE FROM user_prefs WHERE key = ?",
+                (_ROUTINE_PREFIX + device_id,),
+            )
+            conn.commit()
+        log.info("device_routine_unmarked", device_id=device_id)
+    except Exception as e:  # nosec B110
+        log.warning("device_routine_unmark_failed", device_id=device_id, error=str(e))
+
+
+def _routine_escalation_threshold(episodes: dict, device_id: str) -> float:
+    """Return the escalation threshold in seconds: clamp(2 × longest episode, 24 h, 7 d)."""
+    device_eps = episodes.get(device_id, [])
+    durations = [
+        e["recovered_at"] - e["offline_at"]
+        for e in device_eps
+        if e.get("offline_at") is not None and e.get("recovered_at") is not None
+    ]
+    if not durations:
+        return _ROUTINE_ESCALATION_FLOOR_S
+    longest = max(durations)
+    return max(_ROUTINE_ESCALATION_FLOOR_S, min(2 * longest, _ROUTINE_ESCALATION_CAP_S))
+
+
+# ------------------------------------------------------------------
 # Disarm ("I turned these off") — one user_prefs row per device
 # ------------------------------------------------------------------
 
@@ -922,6 +1010,7 @@ def _post_restart_sweep(
     eligible: list[OfflineFinding] = []
     with sqlite3.connect(db_path) as conn:
         disarmed = load_disarmed(conn)
+        routine = load_routine(conn)
         episodes_blob = load_episodes(conn)
         for f in findings:
             if not (
@@ -944,6 +1033,20 @@ def _post_restart_sweep(
                     "device_offline_sweep_entry_disarmed",
                     config_entry_id=f.config_entry_id,
                     device_ids=disarmed_ids,
+                )
+                continue
+            # Apply the routine check: devices marked "often off on purpose" are
+            # never swept after a restart (the user already told us this is expected).
+            routine_ids = [
+                d.get("device_id", "")
+                for d in f.devices
+                if d.get("device_id") in routine
+            ]
+            if routine_ids:
+                log.info(
+                    "device_offline_sweep_entry_routine",
+                    config_entry_id=f.config_entry_id,
+                    device_ids=routine_ids,
                 )
                 continue
             # Apply the same recurring self-recovery check as the normal poll (F3).
@@ -1105,6 +1208,7 @@ async def poll_device_availability(
                 prior = load_snapshot(conn)
                 ha_start_ts = load_ha_start_ts(conn)
                 disarmed = load_disarmed(conn)
+                routine = load_routine(conn)
 
             grace_s = _cfg.DEVICE_AVAILABILITY_GRACE_MINUTES * 60
             settle_s = _cfg.DEVICE_AVAILABILITY_RESTART_SETTLE_MINUTES * 60
@@ -1133,6 +1237,13 @@ async def poll_device_availability(
                     ha_start_ts=ha_start_ts,
                 )
             else:
+                # Carry routine_escalated forward for alerted routine devices so it
+                # persists across poll iterations (the evaluator resets everything else).
+                for _dev_id, _snap_e in result.snapshot.items():
+                    if _snap_e.get("alerted") and prior.get(_dev_id, {}).get(
+                        "routine_escalated"
+                    ):
+                        _snap_e["routine_escalated"] = True
                 with sqlite3.connect(_db) as conn:
                     save_snapshot(conn, result.snapshot)
                     rearm_devices(conn, result.rearmed)
@@ -1147,6 +1258,51 @@ async def poll_device_availability(
 
             # Process newly offline devices.
             for finding in findings:
+                # Routine suppression: devices the user marked "often off on purpose".
+                # Drop them from this finding; if all are routine, skip entirely and
+                # write a low-noise INFO row.  Mixed findings continue with the rest.
+                _routine_devs = [
+                    d for d in finding.devices if d.get("device_id") in routine
+                ]
+                _non_routine_devs = [
+                    d for d in finding.devices if d.get("device_id") not in routine
+                ]
+                if _routine_devs:
+                    _r_names = [d["name"] for d in _routine_devs]
+                    _r_label = (
+                        _r_names[0]
+                        if len(_r_names) == 1
+                        else f"{_r_names[0]} (+{len(_r_names) - 1} more)"
+                    )
+                    await asyncio.to_thread(
+                        write_timeline_event,
+                        "INFO",
+                        "device_availability_poll",
+                        f"routine offline: {_r_label} ({finding.domain})",
+                        {
+                            "config_entry_id": finding.config_entry_id,
+                            "domain": finding.domain,
+                            "devices": _routine_devs,
+                        },
+                    )
+                    log.info(
+                        "device_offline_routine",
+                        config_entry_id=finding.config_entry_id,
+                        domain=finding.domain,
+                        devices=[d["name"] for d in _routine_devs],
+                    )
+                if not _non_routine_devs:
+                    # All devices are routine — skip investigation entirely.
+                    continue
+                if _routine_devs:
+                    # Mixed finding: strip routine devices and carry on.
+                    finding = OfflineFinding(
+                        config_entry_id=finding.config_entry_id,
+                        domain=finding.domain,
+                        devices=_non_routine_devs,
+                        ha_start_ts=finding.ha_start_ts,
+                    )
+
                 card_key = f"device_offline:{finding.config_entry_id}"
                 backoff_key = f"device_offline_backoff:{finding.config_entry_id}"
 
@@ -1357,10 +1513,13 @@ async def poll_device_availability(
 
                         # Mark as investigated so this offline period is not counted
                         # as a self-recovery when the device recovers.
+                        # Keep card_key as device_offline:... so recovery only resolves
+                        # the offline card.  Track the recurring card separately so it
+                        # stays suppressed after the next recovery (#1338 resolve-leak fix).
                         _rec_snap = result.snapshot.get(_recurring_device["device_id"])
                         if _rec_snap is not None:
                             _rec_snap["investigated"] = True
-                            _rec_snap["card_key"] = _rec_card_key
+                            _rec_snap["recurring_card_key"] = _rec_card_key
                         with sqlite3.connect(_db) as conn:
                             save_snapshot(conn, result.snapshot)
                     else:
@@ -1423,6 +1582,141 @@ async def poll_device_availability(
                     )
                 else:
                     await _investigate_coro()
+
+            # Routine escalation: check every alerted routine device each poll.
+            # When offline_since ages past the threshold, Pueo runs one investigation.
+            # (This check is separate from the new_offline loop because new_offline only
+            # fires once per episode; the threshold may not be crossed until hours later.)
+            if result.skipped is None:
+                with sqlite3.connect(_db) as conn:
+                    _esc_episodes = load_episodes(conn)
+                _esc_routine = routine
+                for _esc_dev_id, _esc_snap in result.snapshot.items():
+                    if not _esc_snap.get("alerted") or _esc_dev_id not in _esc_routine:
+                        continue
+                    if _esc_snap.get("routine_escalated"):
+                        continue
+                    _esc_offline_since = _esc_snap.get("offline_since") or now
+                    _esc_outage_s = now - _esc_offline_since
+                    _esc_threshold = _routine_escalation_threshold(
+                        _esc_episodes, _esc_dev_id
+                    )
+                    if _esc_outage_s < _esc_threshold:
+                        continue
+                    # Threshold crossed: build a one-off finding from the registries.
+                    _esc_name = _esc_dev_id
+                    _esc_config_entry_id = ""
+                    _esc_domain = ""
+                    _esc_offline_since_snap = _esc_snap.get("offline_since") or now
+                    for _esc_dev in device_registry:
+                        if _esc_dev["id"] == _esc_dev_id:
+                            _esc_name = (
+                                _esc_dev.get("name_by_user")
+                                or _esc_dev.get("name")
+                                or _esc_dev_id
+                            )
+                            _esc_entries = _esc_dev.get("config_entries", [])
+                            _esc_config_entry_id = (
+                                _esc_entries[0] if _esc_entries else ""
+                            )
+                            break
+                    _esc_domain_map = {
+                        ce["entry_id"]: ce["domain"] for ce in config_entries
+                    }
+                    _esc_domain = _esc_domain_map.get(_esc_config_entry_id, "")
+                    _esc_offline_min = int(_esc_outage_s / 60)
+                    await asyncio.to_thread(
+                        write_timeline_event,
+                        "WARNING",
+                        "device_availability_poll",
+                        (
+                            f"routine device offline for unusually long time"
+                            f" ({_esc_offline_min}m): {_esc_name} ({_esc_domain})"
+                        ),
+                        {
+                            "config_entry_id": _esc_config_entry_id,
+                            "domain": _esc_domain,
+                            "device_id": _esc_dev_id,
+                            "offline_minutes": _esc_offline_min,
+                            "threshold_hours": round(_esc_threshold / 3600, 1),
+                        },
+                    )
+                    log.warning(
+                        "device_offline_routine_escalated",
+                        device=_esc_name,
+                        domain=_esc_domain,
+                        offline_minutes=_esc_offline_min,
+                        threshold_hours=round(_esc_threshold / 3600, 1),
+                    )
+                    _esc_snap["routine_escalated"] = True
+                    with sqlite3.connect(_db) as conn:
+                        save_snapshot(conn, result.snapshot)
+                    _esc_finding = OfflineFinding(
+                        config_entry_id=_esc_config_entry_id,
+                        domain=_esc_domain,
+                        devices=[
+                            {
+                                "device_id": _esc_dev_id,
+                                "name": _esc_name,
+                                "domain": _esc_domain,
+                                "config_entry_id": _esc_config_entry_id,
+                                "offline_since": _esc_offline_since_snap,
+                            }
+                        ],
+                    )
+                    _esc_card_key = f"device_offline:{_esc_config_entry_id}"
+                    _esc_db = _db
+                    _esc_notifier = _notifier
+                    _esc_llm = llm_client
+                    _esc_ks = knowledge_store
+                    _esc_nax = netalertx_api_client
+                    _esc_ws = _ws
+                    _esc_rest = ha_rest_client
+                    _esc_f = _esc_finding
+                    _esc_ck = _esc_card_key
+
+                    async def _escalation_coro(
+                        _f: OfflineFinding = _esc_f,
+                        _d: str = _esc_db,
+                        _n: object = _esc_notifier,
+                        _l: object = _esc_llm,
+                        _k: object = _esc_ks,
+                        _nax: object = _esc_nax,
+                        _wsc: object = _esc_ws,
+                        _rest: object = _esc_rest,
+                        _card_key: str = _esc_ck,
+                    ) -> None:
+                        _card_queued = await _run_device_availability_investigation(
+                            finding=_f,
+                            db_path=_d,
+                            notifier=_n,
+                            llm_client=_l,
+                            knowledge_store=_k,
+                            netalertx_api_client=_nax,
+                            ws_client=_wsc,
+                            ha_rest_client=_rest,
+                        )
+                        await asyncio.to_thread(
+                            _mark_investigated, _d, _f, _card_key, _card_queued
+                        )
+
+                    _esc_wq = get_work_queue_or_none()
+                    if _esc_wq is not None:
+                        await _esc_wq.submit(
+                            WorkItem(
+                                priority=PRIORITY_NORMAL,
+                                activity_type="device_availability",
+                                description=(
+                                    f"Routine device escalation: {_esc_domain}"
+                                    f" ({_esc_offline_min}m)"
+                                ),
+                                dedup_key=f"device_offline:{_esc_config_entry_id}",
+                                suppress_while_running=frozenset(),
+                                coro_factory=_escalation_coro,
+                            )
+                        )
+                    else:
+                        await _escalation_coro()
 
             # Process recoveries.
             _recovered_keys: dict[str, bool] = {}

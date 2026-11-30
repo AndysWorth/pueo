@@ -836,7 +836,7 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
           {% set hint_approve = "Ignore all statistics issues in HA for this device (no config change)" %}
           {% set hint_reject = "Dismiss this card; statistics issues remain open in HA" %}
         {% elif ct == "device_recurring" %}
-          {% set hint_approve = "Mark as expected — suppress future investigations; Pueo will log each occurrence but not investigate" %}
+          {% set hint_approve = "Mark as routine — Pueo stops alerting on this device; only escalates when an outage is unusually long" %}
           {% set hint_reject = "Keep watching — re-ask after 30 days" %}
         {% else %}
           {% set hint_approve = "Execute this action" %}
@@ -846,11 +846,11 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
       {% set _rc = r.payload.get("_rejection_count", 0) %}
       {% if ct == "device_recurring" %}
       <p style="font-size:0.78rem;color:#666;margin-top:0.6rem;">
-        <strong style="color:#222;">Expected — stop investigating</strong> — {{ hint_approve }} &nbsp;·&nbsp;
+        <strong style="color:#222;">Routine — stop alerting</strong> — {{ hint_approve }} &nbsp;·&nbsp;
         <strong style="color:#222;">Keep watching</strong> — {{ hint_reject }}
       </p>
       <form method="POST" action="/approve/{{ r.notification_id }}">
-        <button class="btn btn-approve" type="submit">Expected — stop investigating</button>
+        <button class="btn btn-approve" type="submit">Routine — stop alerting</button>
       </form>
       <form method="POST" action="/keep-watching/{{ r.notification_id }}">
         <button class="btn btn-defer" type="submit">Keep watching</button>
@@ -1018,8 +1018,11 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
       {% endif %}
       {% endif %}
       {% if ct == "device_offline" and r.payload.get("devices") %}
-      <form method="POST" action="/off/{{ r.notification_id }}" style="margin-top:0.5rem;">
+      <form method="POST" action="/off/{{ r.notification_id }}" style="margin-top:0.5rem;display:inline-block;">
         <button type="submit" title="These devices are off on purpose. Pueo stops alerting on them until they come back online and records that you turned them off." style="background:#fff;color:#333;border:1px solid #888;padding:0.3rem 0.85rem;border-radius:4px;cursor:pointer;font-size:0.82rem;">I turned these off</button>
+      </form>
+      <form method="POST" action="/routine/{{ r.notification_id }}" style="margin-top:0.5rem;display:inline-block;margin-left:0.4rem;">
+        <button type="submit" title="These devices often go offline on purpose (TV, seasonal lights…). Pueo stops alerting unless the outage is unusually long." style="background:#fff;color:#333;border:1px solid #888;padding:0.3rem 0.85rem;border-radius:4px;cursor:pointer;font-size:0.82rem;">Often off on purpose</button>
       </form>
       {% endif %}
       {% if ct == "device_offline" and r.payload.get("unmapped_device_ids") %}

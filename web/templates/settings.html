@@ -226,6 +226,29 @@
 
 <div style="max-width:720px;margin-top:1.25rem;">
   <div class="card">
+    <div class="group-title">Routine-offline devices</div>
+    <p style="font-size:0.78rem;color:#888;margin:0 0 0.6rem;">
+      Devices you've marked as "often off on purpose". Pueo stays quiet on these and only alerts
+      when an outage is unusually long. Remove a device to resume normal alerting.
+    </p>
+    {% if routine_devices %}
+    {% for rd in routine_devices %}
+    <div style="display:flex;align-items:center;gap:0.5rem;padding:0.3rem 0;border-bottom:1px solid #f0f0f0;">
+      <span style="flex:1;font-size:0.86rem;font-weight:600;color:#222;">{{ rd.name }}</span>
+      <span style="font-size:0.76rem;color:#888;">{{ rd.device_id[:12] }}…</span>
+      <form method="POST" action="/routine/{{ rd.device_id }}/unmark" style="margin:0;">
+        <button type="submit" style="background:#fff;color:#dc3545;border:1px solid #dc3545;padding:0.2rem 0.6rem;border-radius:4px;cursor:pointer;font-size:0.78rem;">Remove</button>
+      </form>
+    </div>
+    {% endfor %}
+    {% else %}
+    <p style="font-size:0.82rem;color:#aaa;margin:0;">No devices marked as routine-offline.</p>
+    {% endif %}
+  </div>
+</div>
+
+<div style="max-width:720px;margin-top:1.25rem;">
+  <div class="card">
     <div class="group-title">Service</div>
     <div style="margin-bottom:0.6rem;display:flex;align-items:center;gap:0.5rem;">
       {% if service.get("error") %}
