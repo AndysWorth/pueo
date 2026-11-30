@@ -20172,6 +20172,107 @@ class TestAgentLoopStuckOutcome:
         assert result.outcome == "stuck"
         assert result.stuck_reason == "host_sleep"
 
+    def test_sleep_retry_allows_two_retries_on_consecutive_sleeps(self):
+        """Two consecutive sleep-timeouts are both retried; success on 3rd call."""
+        from unittest.mock import patch
+
+        call_count = 0
+
+        class _TwoSleepsThenOK:
+            async def chat_with_tools(self, *a, **k):
+                nonlocal call_count
+                call_count += 1
+                if call_count <= 2:
+                    await asyncio.sleep(9999)
+                return {"role": "assistant", "content": "", "tool_calls": []}
+
+            async def chat(self, *a, **k):
+                return {"message": {"content": "{}"}}
+
+        loop = self._make_loop(_TwoSleepsThenOK())
+
+        def _fake_host_sleep(wall_prev, mono_prev, wall_now, mono_now):
+            return 120.0 if call_count <= 2 else 0.0
+
+        with (
+            patch.object(loop, "_per_call_timeout_seconds", return_value=0.01),
+            patch("utils.system.sleep_guard.host_sleep_seconds", _fake_host_sleep),
+        ):
+            result = asyncio.run(loop.run("diagnose the system"))
+
+        assert (
+            call_count >= 3
+        ), f"expected ≥3 calls (2 retried + 1 success), got {call_count}"
+        assert result.outcome != "stuck", f"expected non-stuck, got {result.outcome}"
+        assert result.stuck_reason == ""
+
+    def test_sleep_connection_error_is_retried(self):
+        """httpx.ReadError during host sleep triggers a retry like TimeoutError."""
+        import httpx
+        from unittest.mock import patch
+
+        call_count = 0
+
+        class _ConnectionErrorThenOK:
+            async def chat_with_tools(self, *a, **k):
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    raise httpx.ReadError("connection reset by peer")
+                return {"role": "assistant", "content": "", "tool_calls": []}
+
+            async def chat(self, *a, **k):
+                return {"message": {"content": "{}"}}
+
+        loop = self._make_loop(_ConnectionErrorThenOK())
+
+        def _fake_host_sleep(wall_prev, mono_prev, wall_now, mono_now):
+            return 120.0 if call_count <= 1 else 0.0
+
+        with (
+            patch.object(loop, "_per_call_timeout_seconds", return_value=0.01),
+            patch("utils.system.sleep_guard.host_sleep_seconds", _fake_host_sleep),
+        ):
+            result = asyncio.run(loop.run("diagnose the system"))
+
+        assert (
+            call_count >= 2
+        ), f"expected ≥2 calls (1 retried + 1 success), got {call_count}"
+        assert result.outcome != "stuck", f"expected non-stuck, got {result.outcome}"
+
+    def test_connection_error_without_sleep_is_not_retried(self):
+        """httpx.ReadError without sleep (drift=0) is not retried — propagates as error."""
+        import httpx
+        from unittest.mock import patch
+
+        class _ConnectionErrorAlways:
+            async def chat_with_tools(self, *a, **k):
+                raise httpx.ReadError("connection refused")
+
+            async def chat(self, *a, **k):
+                return {"message": {"content": "{}"}}
+
+        loop = self._make_loop(_ConnectionErrorAlways())
+
+        with (
+            patch.object(loop, "_per_call_timeout_seconds", return_value=30.0),
+            patch("utils.system.sleep_guard.host_sleep_seconds", return_value=0.0),
+        ):
+            result = asyncio.run(loop.run("diagnose the system"))
+
+        assert result.outcome == "error"
+
+    def test_is_sleep_connection_error_detection(self):
+        """_is_sleep_connection_error identifies httpx network errors correctly."""
+        import httpx
+        from utils.agent.agent_loop import _is_sleep_connection_error
+
+        assert _is_sleep_connection_error(httpx.ReadError("peer reset"))
+        assert _is_sleep_connection_error(httpx.RemoteProtocolError("unexpected close"))
+        assert not _is_sleep_connection_error(RuntimeError("connection refused"))
+        assert not _is_sleep_connection_error(asyncio.TimeoutError())
+        assert not _is_sleep_connection_error(httpx.ConnectError("refused"))
+
 
 class TestRepairLoopKnowledgeInjectCallback:
     """context_inject_callback is wired in the HA repair loop (Closes #410)."""
