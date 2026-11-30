@@ -13,7 +13,13 @@
   .badge-mac     { background:#cce5ff; color:#004085; }
   .badge-ip      { background:#fff3cd; color:#856404; }
   .badge-config  { background:#e2e3e5; color:#383d41; }
-  .badge-none    { background:#f8d7da; color:#721c24; }
+  .badge-none    { background:#f3f4f6; color:#6b7280; }
+  .badge-missing { background:#f8d7da; color:#721c24; }
+  .nl-banner { background:#fff3cd; border:1px solid #ffc107; color:#856404; border-radius:4px;
+    padding:0.5rem 0.75rem; font-size:0.82rem; margin-bottom:0.75rem; }
+  .nl-ids { font-size:0.72rem; color:#999; }
+  .btn-override { padding:0.2rem 0.6rem; font-size:0.78rem; border:1px solid #ccc;
+    border-radius:4px; background:#fff; color:#555; cursor:pointer; margin-left:0.4rem; }
   .picker { font-size:0.82rem; padding:0.25rem 0.5rem; border:1px solid #ccc;
     border-radius:4px; min-width:200px; }
   .btn-link   { padding:0.25rem 0.7rem; font-size:0.82rem; border:none; border-radius:4px;
@@ -30,19 +36,31 @@
 <div class="nl-header">
   <div>
     <h2 style="font-size:1rem;color:#555;margin:0;">Network Device Links</h2>
-    <p style="font-size:0.82rem;color:#888;margin:0.25rem 0 0;">
-      Associate HA devices that have no MAC or IP with a NetAlertX device.
-      Pueo uses these links to determine LAN presence for device-offline investigations.
+    <p style="font-size:0.82rem;color:#888;margin:0.25rem 0 0;max-width:46rem;">
+      How each network-based HA device maps to a NetAlertX device. Pueo uses this mapping to tell
+      whether an offline device is still on the LAN. Link a device by hand when it shows
+      <em>not in NetAlertX</em>, or override an automatic match that is wrong. A manual link always wins.
     </p>
   </div>
+  {% if nax_ready %}
+  <label style="font-size:0.82rem;color:#555;white-space:nowrap;">
+    <input type="checkbox" id="nl-show-all" {% if show_all %}checked{% endif %}
+           onchange="location.href='/network-links' + (this.checked ? '?show_all=1' : '')">
+    Show all devices{% if not show_all and hidden_count %} ({{ hidden_count }} without network identifiers hidden){% endif %}
+  </label>
+  {% endif %}
 </div>
+
+{% for e in errors %}
+<div class="nl-banner">⚠ {{ e }}</div>
+{% endfor %}
 
 {% if not netalertx_enabled %}
 <div class="card"><p class="empty">NetAlertX is not configured. Enable it in Settings to use this page.</p></div>
 {% elif not nax_ready %}
-<div class="card"><p class="empty">NetAlertX is configured but has no API token yet. Complete the pairing in Settings first.</p></div>
+<div class="card"><p class="empty">NetAlertX is enabled but has no API token yet. Run <code>python main.py --mode netalertx-setup</code> to pair it.</p></div>
 {% elif not devices %}
-<div class="card"><p class="empty">No network-based HA devices found. Pueo needs access to the HA device registry to build this list.</p></div>
+<div class="card"><p class="empty">No network-based HA devices found.{% if not show_all %} Tick <em>Show all devices</em> to list devices without a MAC or IP.{% endif %}</p></div>
 {% else %}
 <div class="card" style="overflow-x:auto;">
   <table class="nl-table">
@@ -60,12 +78,14 @@
         <td>
           <span style="font-weight:600;">{{ d.name }}</span>
           {% if d.model %}<br><span style="font-size:0.75rem;color:#888;">{{ d.model }}</span>{% endif %}
+          {% if d.identifiers %}<br><span class="nl-ids">{{ d.identifiers }}</span>{% endif %}
         </td>
         <td style="color:#555;">{{ d.integration }}</td>
         <td>
           {% if d.method == "manual" %}
           <span class="badge badge-manual">manual link</span>
           <span style="font-size:0.75rem;color:#555;margin-left:0.3rem;">→ {{ d.nax_name or d.nax_mac }}</span>
+          {% if not d.nax_name %}<span style="font-size:0.72rem;color:#b45309;margin-left:0.3rem;">(not currently seen by NetAlertX)</span>{% endif %}
           {% elif d.method == "mac" %}
           <span class="badge badge-mac">MAC</span>
           <span style="font-size:0.75rem;color:#555;margin-left:0.3rem;">{{ d.nax_mac }}</span>
@@ -75,8 +95,10 @@
           {% elif d.method == "config_entry" %}
           <span class="badge badge-config">config-entry IP</span>
           <span style="font-size:0.75rem;color:#555;margin-left:0.3rem;">{{ d.nax_mac }}</span>
+          {% elif d.method == "not_in_netalertx" %}
+          <span class="badge badge-missing">not in NetAlertX</span>
           {% else %}
-          <span class="badge badge-none">unmapped</span>
+          <span class="badge badge-none">no network identifiers</span>
           {% endif %}
         </td>
         <td>
@@ -87,11 +109,15 @@
             <button type="submit" class="btn-unlink">Unlink</button>
           </form>
           <span id="status-{{ d.device_id }}"></span>
-          {% elif d.method == "mac" or d.method == "ip" or d.method == "config_entry" %}
-          <span style="font-size:0.78rem;color:#888;">auto-matched</span>
           {% else %}
+          {% set auto = d.method in ("mac", "ip", "config_entry") %}
+          {% if auto %}
+          <span style="font-size:0.78rem;color:#888;">auto-matched</span>
+          <button type="button" class="btn-override" onclick="window.toggleOverride('{{ d.device_id }}')">Override</button>
+          {% endif %}
           {% if nax_devices %}
-          <form method="POST" action="/network-links/save" style="display:inline-flex;gap:0.4rem;align-items:center;"
+          <form method="POST" action="/network-links/save" id="link-form-{{ d.device_id }}"
+                style="{% if auto %}display:none;margin-top:0.35rem;{% else %}display:inline-flex;{% endif %}gap:0.4rem;align-items:center;"
                 onsubmit="return handleLink(event, '{{ d.device_id }}')">
             <input type="hidden" name="device_id" value="{{ d.device_id }}">
             <select name="mac" class="picker" required>
@@ -103,7 +129,7 @@
             <button type="submit" class="btn-link">Link</button>
           </form>
           <span id="status-{{ d.device_id }}"></span>
-          {% else %}
+          {% elif not auto %}
           <span style="font-size:0.78rem;color:#888;">no NetAlertX devices available</span>
           {% endif %}
           {% endif %}
@@ -116,6 +142,11 @@
 {% endif %}
 
 <script>
+window.toggleOverride = function(deviceId) {
+  var f = document.getElementById('link-form-' + deviceId);
+  if (f) { f.style.display = (f.style.display === 'none') ? 'flex' : 'none'; }
+};
+
 window.handleLink = function(evt, deviceId) {
   evt.preventDefault();
   var form = evt.target;
