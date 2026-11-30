@@ -224,6 +224,38 @@
   </div>
 </div>
 
+{% if netalertx_enabled %}
+<div style="max-width:720px;margin-top:1.25rem;">
+  <div class="card" id="nax-links-card">
+    <div class="group-title">NetAlertX</div>
+    <p style="font-size:0.78rem;color:#888;margin:0 0 0.6rem;">
+      Pueo matches HA devices to NetAlertX devices to tell whether an offline device is still on the LAN.
+      Link or override devices that don't match automatically.
+    </p>
+    <div id="nax-links-summary" style="font-size:0.84rem;color:#555;margin-bottom:0.6rem;">Loading mapping status…</div>
+    <a href="/network-links" class="btn-save" style="text-decoration:none;display:inline-block;">Network device links</a>
+  </div>
+</div>
+<script>
+(function () {
+  var el = document.getElementById('nax-links-summary');
+  fetch('/network-links/summary').then(function (r) { return r.json(); }).then(function (j) {
+    if (!j.ready) { el.textContent = 'No API token yet — run python main.py --mode netalertx-setup to pair NetAlertX.'; return; }
+    var parts = [j.matched + ' matched automatically', j.linked + ' linked manually'];
+    var txt = parts.join(' · ');
+    if (j.not_in_netalertx) { txt += ' · ' + j.not_in_netalertx + ' not in NetAlertX'; }
+    el.textContent = txt;
+    if (j.errors && j.errors.length) {
+      var w = document.createElement('div');
+      w.style.cssText = 'color:#856404;font-size:0.78rem;margin-top:0.3rem;';
+      w.textContent = '⚠ ' + j.errors.join(' · ');
+      el.appendChild(w);
+    }
+  }).catch(function () { el.textContent = 'Mapping status unavailable.'; });
+})();
+</script>
+{% endif %}
+
 <div style="max-width:720px;margin-top:1.25rem;">
   <div class="card">
     <div class="group-title">Routine-offline devices</div>

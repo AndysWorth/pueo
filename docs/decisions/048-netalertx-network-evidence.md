@@ -74,6 +74,15 @@ device with a NetAlertX device (by MAC) via `POST /network-links/save`. Links ar
 with `unmapped_device_ids` in its payload shows a "Link network device" button that opens
 this page. Unlink via `POST /network-links/unlink`.
 
+*Amended #1352:* the page lists every network-based HA device with its mapping state —
+`manual`, `mac` / `ip` / `config_entry` (auto-matched, each with an **Override** button that
+saves a manual link; manual always wins in the lookup order), `not_in_netalertx` (has a MAC/IP
+NetAlertX has never seen) — and a **Show all devices** toggle (`?show_all=1`) that adds devices
+with no network identifiers (Zigbee, cloud-only). NetAlertX / HA registry fetch failures are
+logged and shown as a banner instead of an empty inventory. Settings shows a NetAlertX block
+(when enabled) linking here, with counts from `GET /network-links/summary`. The page builds its
+client via `_network_links_nax_client()` (`http://host:port` + token).
+
 The seed `seed_device_offline.md` owns the decision rule:
 - `present on LAN` → integration or cloud fault → proceed with thread-death / reload path
 - `absent from LAN` → physical layer fault → `outcome="needs_action"`, tell user to check

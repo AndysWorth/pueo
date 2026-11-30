@@ -10580,6 +10580,308 @@ class TestNetworkLinksRoutes:
         cands = candidates_for_device(device, {}, manual)
         assert cands == [("manual", "11:22:33:44:55:66")]
 
+    # ── loader (#1352) ──────────────────────────────────────────────────────
+
+    class _FakeNax:
+        def __init__(self, devices=None, exc=None):
+            self._devices = devices or []
+            self._exc = exc
+
+        async def get_devices(self):
+            if self._exc:
+                raise self._exc
+            return self._devices
+
+    class _FakeWS:
+        def __init__(self, devices=None, entries=None, exc=None):
+            self._devices = devices or []
+            self._entries = entries or []
+            self._exc = exc
+
+        async def get_device_registry(self):
+            if self._exc:
+                raise self._exc
+            return self._devices
+
+        async def get_all_config_entries(self):
+            return self._entries
+
+    class _FakeSSH:
+        def __init__(self, entries=None):
+            self._entries = entries or []
+
+        async def read_file(self, path):
+            import json as _json
+
+            return _json.dumps({"data": {"entries": self._entries}})
+
+    _NAX_DEVICES = [
+        {"devMac": "AA:AA:AA:AA:AA:01", "devName": "Bulb", "devLastIP": "10.0.0.1"},
+        {"devMac": "aa:aa:aa:aa:aa:02", "devName": "TV", "devLastIP": "10.0.0.2"},
+        {"devMac": "aa:aa:aa:aa:aa:03", "devAlias": "Bridge", "devLastIP": "10.0.0.3"},
+        {"devName": "no mac"},
+    ]
+    _HA_DEVICES = [
+        {
+            "id": "d-mac",
+            "name": "Bulb",
+            "connections": [["mac", "AA:AA:AA:AA:AA:01"]],
+            "config_entries": ["e-lifx"],
+        },
+        {"id": "d-cfg", "name": "TV", "connections": [], "config_entries": ["e-tv"]},
+        {
+            "id": "d-manual",
+            "name_by_user": "Bridge",
+            "connections": [],
+            "config_entries": [],
+        },
+        {
+            "id": "d-missing",
+            "name": "Ghost",
+            "connections": [["mac", "bb:bb:bb:bb:bb:bb"]],
+            "config_entries": [],
+        },
+        {
+            "id": "d-zigbee",
+            "name": "Motion",
+            "connections": [["zigbee", "00:11"]],
+            "config_entries": [],
+        },
+        {"name": "no id"},
+    ]
+
+    def _ready(self, monkeypatch, tmp_path, manual=None):
+        import config as _config
+
+        monkeypatch.setattr(_config, "NETALERTX_ENABLED", True)
+        monkeypatch.setattr(_config, "NETALERTX_API_TOKEN", "tok")
+        db = self._make_db(tmp_path)
+        with sqlite3.connect(str(db)) as conn:
+            for did, mac in (manual or {}).items():
+                conn.execute(
+                    "INSERT INTO user_prefs(key, value) VALUES(?, ?)",
+                    (f"netalertx:link:{did}", mac),
+                )
+        monkeypatch.setattr(_config, "DB_PATH", str(db))
+        return str(db)
+
+    def _load(self, db, show_all=False, nax=None, ws=None):
+        import asyncio
+        import web.dashboard as dashboard
+
+        return asyncio.run(
+            dashboard._load_network_links_full(
+                db,
+                show_all=show_all,
+                nax_client=nax or self._FakeNax(self._NAX_DEVICES),
+                ws_client=ws
+                or self._FakeWS(
+                    self._HA_DEVICES,
+                    [
+                        {"entry_id": "e-lifx", "domain": "lifx"},
+                        {"entry_id": "e-tv", "domain": "vizio"},
+                    ],
+                ),
+                ssh_client=self._FakeSSH(
+                    [{"entry_id": "e-tv", "data": {"host": "10.0.0.2"}}]
+                ),
+            )
+        )
+
+    def test_nax_client_uses_base_url_and_token(self, monkeypatch):
+        """Regression #1352: client was built as (host, port) → no scheme."""
+        import config as _config
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(_config, "NETALERTX_HOST", "nax.local")
+        monkeypatch.setattr(_config, "NETALERTX_API_PORT", 20212)
+        monkeypatch.setattr(_config, "NETALERTX_API_TOKEN", "tok")
+        c = dashboard._network_links_nax_client(_config)
+        assert c._base == "http://nax.local:20212"
+        assert c.has_token is True
+
+    def test_load_no_token_not_ready(self, tmp_path, monkeypatch):
+        import asyncio
+        import config as _config
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(_config, "NETALERTX_ENABLED", True)
+        monkeypatch.setattr(_config, "NETALERTX_API_TOKEN", "")
+        ctx = asyncio.run(dashboard._load_network_links_full(str(tmp_path / "x.db")))
+        assert ctx["nax_ready"] is False
+        assert ctx["devices"] == []
+
+    def test_load_methods_and_hidden(self, tmp_path, monkeypatch):
+        db = self._ready(monkeypatch, tmp_path, {"d-manual": "AA:AA:AA:AA:AA:03"})
+        ctx = self._load(db)
+        by_id = {r["device_id"]: r for r in ctx["devices"]}
+        assert by_id["d-mac"]["method"] == "mac"
+        assert by_id["d-mac"]["integration"] == "lifx"
+        assert by_id["d-cfg"]["method"] == "config_entry"
+        assert by_id["d-cfg"]["nax_mac"] == "aa:aa:aa:aa:aa:02"
+        assert by_id["d-manual"]["method"] == "manual"
+        assert by_id["d-manual"]["nax_name"] == "Bridge"
+        assert by_id["d-missing"]["method"] == "not_in_netalertx"
+        assert by_id["d-missing"]["identifiers"] == "bb:bb:bb:bb:bb:bb"
+        assert "d-zigbee" not in by_id
+        assert ctx["hidden_count"] == 1
+        assert ctx["errors"] == []
+        # not_in_netalertx sorts first; picker skips entries without a MAC
+        assert ctx["devices"][0]["device_id"] == "d-missing"
+        assert len(ctx["nax_devices"]) == 3
+
+    def test_load_show_all_includes_identifierless(self, tmp_path, monkeypatch):
+        db = self._ready(monkeypatch, tmp_path)
+        ctx = self._load(db, show_all=True)
+        by_id = {r["device_id"]: r for r in ctx["devices"]}
+        assert by_id["d-zigbee"]["method"] == "none"
+        assert ctx["hidden_count"] == 0
+
+    def test_manual_link_wins_over_auto_and_unseen_mac(self, tmp_path, monkeypatch):
+        db = self._ready(
+            monkeypatch,
+            tmp_path,
+            {"d-mac": "aa:aa:aa:aa:aa:02", "d-missing": "cc:cc:cc:cc:cc:cc"},
+        )
+        by_id = {r["device_id"]: r for r in self._load(db)["devices"]}
+        assert by_id["d-mac"]["method"] == "manual"
+        assert by_id["d-mac"]["nax_name"] == "TV"
+        assert by_id["d-missing"]["method"] == "manual"
+        assert by_id["d-missing"]["nax_name"] == ""
+        assert by_id["d-missing"]["nax_mac"] == "cc:cc:cc:cc:cc:cc"
+
+    def test_load_reports_fetch_errors(self, tmp_path, monkeypatch):
+        db = self._ready(monkeypatch, tmp_path)
+        ctx = self._load(
+            db,
+            nax=self._FakeNax(exc=RuntimeError("nax down")),
+            ws=self._FakeWS(exc=RuntimeError("ws down")),
+        )
+        assert any("NetAlertX" in e and "nax down" in e for e in ctx["errors"])
+        assert any("registry" in e and "ws down" in e for e in ctx["errors"])
+        assert ctx["devices"] == []
+
+    def test_summary_counts(self):
+        import web.dashboard as dashboard
+
+        ctx = {
+            "netalertx_enabled": True,
+            "nax_ready": True,
+            "errors": ["x"],
+            "devices": [
+                {"method": m}
+                for m in (
+                    "manual",
+                    "mac",
+                    "ip",
+                    "config_entry",
+                    "not_in_netalertx",
+                    "none",
+                )
+            ],
+        }
+        s = dashboard._network_links_summary(ctx)
+        assert s == {
+            "enabled": True,
+            "ready": True,
+            "errors": ["x"],
+            "linked": 1,
+            "matched": 3,
+            "not_in_netalertx": 1,
+        }
+
+    def _patch_loader(self, monkeypatch, tmp_path, manual=None):
+        import web.dashboard as dashboard
+
+        db = self._ready(monkeypatch, tmp_path, manual)
+        real = dashboard._load_network_links_full
+        test = self
+
+        async def _fake(db_path, show_all=False, **_kw):
+            return await real(
+                db,
+                show_all=show_all,
+                nax_client=test._FakeNax(test._NAX_DEVICES),
+                ws_client=test._FakeWS(test._HA_DEVICES),
+                ssh_client=test._FakeSSH(
+                    [{"entry_id": "e-tv", "data": {"host": "10.0.0.2"}}]
+                ),
+            )
+
+        monkeypatch.setattr(dashboard, "_load_network_links_full", _fake)
+
+    def test_page_renders_override_picker_and_badges(self, tmp_path, monkeypatch):
+        import web.dashboard as dashboard
+        from fastapi.testclient import TestClient
+
+        self._patch_loader(monkeypatch, tmp_path, {"d-manual": "aa:aa:aa:aa:aa:03"})
+        html = TestClient(dashboard.app).get("/network-links").text
+        assert "Override" in html
+        assert 'id="link-form-d-mac"' in html
+        assert "not in NetAlertX" in html
+        assert "Unlink" in html
+        assert "1 without network identifiers hidden" in html
+        assert "no network identifiers" not in html
+
+    def test_page_show_all(self, tmp_path, monkeypatch):
+        import web.dashboard as dashboard
+        from fastapi.testclient import TestClient
+
+        self._patch_loader(monkeypatch, tmp_path)
+        html = TestClient(dashboard.app).get("/network-links?show_all=1").text
+        assert "no network identifiers" in html
+        assert "hidden)" not in html
+
+    def test_page_shows_error_banner(self, tmp_path, monkeypatch):
+        import web.dashboard as dashboard
+        from fastapi.testclient import TestClient
+
+        async def _fake(db_path, show_all=False, **_kw):
+            return {
+                "netalertx_enabled": True,
+                "nax_ready": True,
+                "devices": [],
+                "nax_devices": [],
+                "errors": ["Could not read NetAlertX devices: boom"],
+                "show_all": False,
+                "hidden_count": 0,
+            }
+
+        monkeypatch.setattr(dashboard, "_load_network_links_full", _fake)
+        html = TestClient(dashboard.app).get("/network-links").text
+        assert "Could not read NetAlertX devices: boom" in html
+
+    def test_summary_route(self, tmp_path, monkeypatch):
+        import web.dashboard as dashboard
+        from fastapi.testclient import TestClient
+
+        self._patch_loader(monkeypatch, tmp_path)
+        j = TestClient(dashboard.app).get("/network-links/summary").json()
+        assert j["ready"] is True
+        assert j["matched"] == 2  # MAC + config-entry IP
+        assert j["not_in_netalertx"] == 1
+
+    def test_settings_shows_netalertx_block_when_enabled(self, tmp_path, monkeypatch):
+        import config as _config
+        import web.dashboard as dashboard
+        from fastapi.testclient import TestClient
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+        monkeypatch.setattr(_config, "NETALERTX_ENABLED", True)
+        html = TestClient(dashboard.app).get("/settings").text
+        assert 'href="/network-links"' in html
+        assert "/network-links/summary" in html
+
+    def test_settings_hides_netalertx_block_when_disabled(self, tmp_path, monkeypatch):
+        import config as _config
+        import web.dashboard as dashboard
+        from fastapi.testclient import TestClient
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+        monkeypatch.setattr(_config, "NETALERTX_ENABLED", False)
+        html = TestClient(dashboard.app).get("/settings").text
+        assert "/network-links/summary" not in html
+
     def test_device_offline_card_shows_link_button(self, tmp_path, monkeypatch):
         """index.html shows 'Link network device' when unmapped_device_ids is set."""
         import json

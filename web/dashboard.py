@@ -4297,6 +4297,7 @@ async def settings_tab(request: Request) -> HTMLResponse:
                 ],
             },
             "routine_devices": routine_devices,
+            "netalertx_enabled": bool(_config.NETALERTX_ENABLED),
         },
     )
 
@@ -4788,8 +4789,31 @@ async def netalertx_diagnose() -> JSONResponse:
 # ── Network links ─────────────────────────────────────────────────────────────
 
 
-async def _load_network_links_full(db_path: str) -> dict:
-    """Fetch HA device registry + NetAlertX devices and build the page context."""
+def _network_links_nax_client(cfg: Any) -> Any:
+    """Build a NetAlertX API client from config (base URL + token, #1352)."""
+    from netalertx.api_client import NetAlertXAPIClient  # type: ignore[import-not-found]
+
+    return NetAlertXAPIClient(
+        f"http://{cfg.NETALERTX_HOST}:{cfg.NETALERTX_API_PORT}",
+        cfg.NETALERTX_API_TOKEN,
+    )
+
+
+async def _load_network_links_full(
+    db_path: str,
+    show_all: bool = False,
+    nax_client: Any = None,
+    ws_client: Any = None,
+    ssh_client: Any = None,
+) -> dict:
+    """Fetch HA device registry + NetAlertX devices and build the page context.
+
+    Row ``method`` values: ``manual`` (user link), ``mac`` / ``ip`` /
+    ``config_entry`` (auto-matched), ``not_in_netalertx`` (has a MAC/IP that
+    NetAlertX has never seen), ``none`` (no network identifiers; only listed
+    when ``show_all``).  Fetch failures are logged and reported in ``errors``
+    instead of being rendered as an empty inventory (#1352).
+    """
     import config as _config
     from utils.ha.network_identity import (
         candidates_for_device,
@@ -4804,83 +4828,94 @@ async def _load_network_links_full(db_path: str) -> dict:
         "nax_ready": False,
         "devices": [],
         "nax_devices": [],
+        "errors": [],
+        "show_all": show_all,
+        "hidden_count": 0,
     }
     if not nax_enabled:
         return ctx
 
-    token = _config.NETALERTX_API_TOKEN
-    if not token:
+    if not _config.NETALERTX_API_TOKEN:
         return ctx
     ctx["nax_ready"] = True
 
-    from netalertx.api_client import NetAlertXAPIClient  # type: ignore[import-not-found]
-
-    _nax = NetAlertXAPIClient(_config.NETALERTX_HOST, str(_config.NETALERTX_API_PORT))
-    _nax.set_token(token)
-
+    _nax = nax_client or _network_links_nax_client(_config)
+    nax_raw: list[dict] = []
     try:
         nax_raw = await _nax.get_devices()
-    except Exception:  # nosec B110
-        nax_raw = []
+    except Exception as exc:
+        log.warning("network_links_netalertx_fetch_failed", error=str(exc))
+        ctx["errors"].append(f"Could not read NetAlertX devices: {exc}")
 
-    nax_devices_for_picker = [
-        {
-            "mac": (d.get("devMac") or "").lower(),
-            "label": (
-                f"{d.get('devName') or d.get('devAlias') or '(unnamed)'}"
-                f" — {d.get('devLastIP') or '?'}"
-                f" — {(d.get('devMac') or '').upper()}"
-            ),
-        }
-        for d in nax_raw
-        if d.get("devMac")
-    ]
+    nax_by_mac: dict[str, dict] = {}
+    nax_devices_for_picker = []
+    for d in nax_raw:
+        mac = (d.get("devMac") or "").lower()
+        if not mac:
+            continue
+        nax_by_mac[mac] = d
+        nax_devices_for_picker.append(
+            {
+                "mac": mac,
+                "label": (
+                    f"{d.get('devName') or d.get('devAlias') or '(unnamed)'}"
+                    f" — {d.get('devLastIP') or '?'}"
+                    f" — {mac.upper()}"
+                ),
+            }
+        )
     nax_devices_for_picker.sort(key=lambda x: x["label"])
     ctx["nax_devices"] = nax_devices_for_picker
 
     manual_links = await asyncio.to_thread(load_manual_links, db_path)
 
-    # Build HA device registry via WS.
     dev_reg: list[dict] = []
+    entry_domain: dict[str, str] = {}
     host_by_entry: dict[str, str] = {}
     try:
-        from utils.ha.ha_ws_client import HAWebSocketClient
+        if ws_client is None:
+            from utils.ha.ha_ws_client import HAWebSocketClient
 
-        _ws = HAWebSocketClient(
-            _config.HA_HOST, _config.HA_API_PORT, _config.HA_API_TOKEN
-        )
-        dev_reg = await _ws.get_device_registry()
-        config_entries = await _ws.get_all_config_entries()
-        entry_domain: dict[str, str] = {
-            e["entry_id"]: e.get("domain", "") for e in config_entries
-        }
-    except Exception:  # nosec B110
-        entry_domain = {}
+            ws_client = HAWebSocketClient(
+                _config.HA_HOST, _config.HA_API_PORT, _config.HA_API_TOKEN
+            )
+        dev_reg = await ws_client.get_device_registry()
+        config_entries = await ws_client.get_all_config_entries()
+        entry_domain = {e["entry_id"]: e.get("domain", "") for e in config_entries}
+    except Exception as exc:
+        log.warning("network_links_ha_registry_failed", error=str(exc))
+        ctx["errors"].append(f"Could not read the HA device registry: {exc}")
 
-    try:
+    if ssh_client is None:
         from utils.ha.ssh_client import AsyncSSHClient
 
-        _ssh = AsyncSSHClient(_config.HA_HOST, _config.HA_USER, _config.SSH_KEY_PATH)
-        host_by_entry = await load_config_entry_hosts(_ssh)
-    except Exception:  # nosec B110
-        pass
+        ssh_client = AsyncSSHClient(
+            _config.HA_HOST, _config.HA_USER, _config.SSH_KEY_PATH
+        )
+    # load_config_entry_hosts returns {} on any error (config-entry IPs are a
+    # fallback match source only).
+    host_by_entry = await load_config_entry_hosts(ssh_client)
 
     rows = []
+    hidden = 0
     for dev in dev_reg:
         device_id = dev.get("id", "")
         if not device_id:
             continue
         cands = candidates_for_device(dev, host_by_entry, manual_links)
-        if not cands and not manual_links.get(device_id):
-            # Skip devices with no connections and no manual link — not network-based
-            connections = dev.get("connections", [])
-            if not connections:
-                entry_ids = dev.get("config_entries", [])
-                has_host = any(entry_id in host_by_entry for entry_id in entry_ids)
-                if not has_host:
-                    continue
+        manual_mac = manual_links.get(device_id, "").lower()
 
-        nax_match, method = match_netalertx(cands, nax_raw)
+        if manual_mac:
+            method = "manual"
+            nax_match = nax_by_mac.get(manual_mac)
+        else:
+            nax_match, method = match_netalertx(cands, nax_raw)
+            if nax_match is None:
+                method = "not_in_netalertx" if cands else "none"
+
+        if method == "none" and not show_all:
+            hidden += 1
+            continue
 
         integration = ""
         for entry_id in dev.get("config_entries") or []:
@@ -4895,31 +4930,60 @@ async def _load_network_links_full(db_path: str) -> dict:
                 "name": dev.get("name_by_user") or dev.get("name") or device_id,
                 "model": dev.get("model") or "",
                 "integration": integration,
-                "method": (
-                    method
-                    if nax_match
-                    else ("manual" if device_id in manual_links else "none")
+                "method": method,
+                "nax_mac": (
+                    manual_mac
+                    or ((nax_match.get("devMac") or "").lower() if nax_match else "")
                 ),
-                "nax_mac": (nax_match.get("devMac") or "").lower() if nax_match else "",
                 "nax_name": (
-                    nax_match.get("devName") or nax_match.get("devAlias") or ""
+                    (nax_match.get("devName") or nax_match.get("devAlias") or "")
                     if nax_match
                     else ""
                 ),
+                "identifiers": ", ".join(v for k, v in cands if k != "manual"),
             }
         )
 
-    rows.sort(key=lambda r: (r["method"] == "none", r["name"].lower()))
+    _order = {"not_in_netalertx": 0, "none": 1}
+    rows.sort(key=lambda r: (_order.get(r["method"], 2), r["name"].lower()))
     ctx["devices"] = rows
+    ctx["hidden_count"] = hidden
     return ctx
 
 
+def _network_links_summary(ctx: dict) -> dict:
+    """Count rows by mapping state for the Settings block."""
+    counts = {"linked": 0, "matched": 0, "not_in_netalertx": 0}
+    for r in ctx.get("devices", []):
+        m = r["method"]
+        if m == "manual":
+            counts["linked"] += 1
+        elif m in ("mac", "ip", "config_entry"):
+            counts["matched"] += 1
+        elif m == "not_in_netalertx":
+            counts["not_in_netalertx"] += 1
+    return {
+        "enabled": ctx.get("netalertx_enabled", False),
+        "ready": ctx.get("nax_ready", False),
+        "errors": ctx.get("errors", []),
+        **counts,
+    }
+
+
 @app.get("/network-links", response_class=HTMLResponse)
-async def network_links_page(request: Request) -> HTMLResponse:
+async def network_links_page(request: Request, show_all: int = 0) -> HTMLResponse:
+    import config as _config
+
+    ctx = await _load_network_links_full(_config.DB_PATH, show_all=bool(show_all))
+    return templates.TemplateResponse(request, "network_links.html", ctx)
+
+
+@app.get("/network-links/summary")
+async def network_links_summary() -> JSONResponse:
     import config as _config
 
     ctx = await _load_network_links_full(_config.DB_PATH)
-    return templates.TemplateResponse(request, "network_links.html", ctx)
+    return JSONResponse(_network_links_summary(ctx))
 
 
 @app.post("/network-links/save")
