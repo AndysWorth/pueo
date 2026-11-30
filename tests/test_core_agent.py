@@ -4431,6 +4431,13 @@ class TestLogMonitorTriage:
         from agents import ha_log_monitor
 
         monkeypatch.setattr("agents.ha_log_monitor._debouncer.record", lambda: False)
+        # Reset the module-level stream state so watermarks set by earlier tests
+        # in the same xdist worker do not cause the replay gate to skip lines.
+        monkeypatch.setattr(
+            ha_log_monitor,
+            "_core_state",
+            ha_log_monitor._LogStreamState(loop_name=ha_log_monitor._LOOP_NAME),
+        )
         factory_calls: list[int] = []
 
         def _factory(*a, **kw):
