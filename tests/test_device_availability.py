@@ -5100,3 +5100,257 @@ class TestMarkInvestigated:
             )
         )
         assert result is False
+
+
+# ---------------------------------------------------------------------------
+# Bug 1 regression: backoff suppression must reset alerted=False
+# ---------------------------------------------------------------------------
+
+
+class TestBackoffResetsAlerted:
+    """Backoff-suppressed findings must not leave alerted=True stuck in the snapshot."""
+
+    def test_backoff_suppression_resets_alerted_in_snapshot(
+        self, tmp_path, monkeypatch
+    ):
+        """When backoff is active, the poll resets alerted=False so the device is
+        re-detected after the backoff expires rather than staying permanently stuck."""
+        import utils.ha.device_availability as da_mod
+        import utils.agent.work_queue as wq_mod
+
+        db = _make_poll_db(tmp_path)
+        # Device has been seen online before but is currently offline.
+        prior = {"dev-A": {"last_online_ts": _NOW - 3600.0, "alerted": False}}
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                ("device_availability:state", json.dumps(prior)),
+            )
+            # Active backoff row — send_count=1 with no last_action keeps
+            # should_send_card returning False (pending card, not yet actioned).
+            conn.execute(
+                "INSERT INTO hitl_suppression"
+                " (card_key, card_type, description, first_sent_at, last_sent_at)"
+                " VALUES (?,?,?,?,?)",
+                (
+                    "device_offline_backoff:entry-econet",
+                    "device_offline",
+                    "backoff",
+                    _NOW,
+                    _NOW,
+                ),
+            )
+
+        ws = _make_offline_ws()
+        investigation_calls: list = []
+
+        async def _fake_investigation(finding, **kw):
+            investigation_calls.append(finding.config_entry_id)
+
+        monkeypatch.setattr(wq_mod, "get_work_queue_or_none", lambda: None)
+        monkeypatch.setattr(
+            da_mod, "_run_device_availability_investigation", _fake_investigation
+        )
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = _NOW + 3600.0
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db),
+                    timeout=0.3,
+                )
+            )
+
+        # No investigation submitted (backoff active).
+        assert investigation_calls == []
+
+        # Snapshot must have alerted=False so the device is re-detected after backoff.
+        with sqlite3.connect(db) as conn:
+            snap = load_snapshot(conn)
+        assert snap.get("dev-A", {}).get("alerted") is False, (
+            "alerted should be False after backoff suppression; "
+            f"got snapshot: {snap.get('dev-A')}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# count_episodes_in_window (Bug 2 helper)
+# ---------------------------------------------------------------------------
+
+
+class TestCountEpisodesInWindow:
+    """Unit tests for count_episodes_in_window."""
+
+    def test_counts_all_in_window_regardless_of_self_recovered(self):
+        from utils.ha.device_availability import count_episodes_in_window
+
+        now = 1_000_000.0
+        window_days = 14
+        cutoff = now - window_days * 86400
+        episodes = {
+            "dev1": [
+                # self_recovered=True, in window
+                {
+                    "offline_at": cutoff + 1000,
+                    "recovered_at": cutoff + 2000,
+                    "self_recovered": True,
+                    "investigated": False,
+                },
+                # self_recovered=False (Pueo-fixed), in window — must be counted
+                {
+                    "offline_at": cutoff + 3000,
+                    "recovered_at": cutoff + 4000,
+                    "self_recovered": False,
+                    "investigated": True,
+                },
+                # outside window — must NOT be counted
+                {
+                    "offline_at": 0.0,
+                    "recovered_at": cutoff - 1,
+                    "self_recovered": False,
+                    "investigated": True,
+                },
+            ]
+        }
+        assert count_episodes_in_window(episodes, "dev1", now, window_days) == 2
+
+    def test_returns_zero_for_unknown_device(self):
+        from utils.ha.device_availability import count_episodes_in_window
+
+        assert count_episodes_in_window({}, "ghost", 1_000_000.0, 14) == 0
+
+    def test_returns_zero_when_all_outside_window(self):
+        from utils.ha.device_availability import count_episodes_in_window
+
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes = {
+            "dev1": [
+                {
+                    "offline_at": 0.0,
+                    "recovered_at": cutoff - 1,
+                    "self_recovered": True,
+                    "investigated": False,
+                }
+            ]
+        }
+        assert count_episodes_in_window(episodes, "dev1", now, 14) == 0
+
+    def test_counts_more_than_count_self_recovered(self):
+        """count_episodes_in_window > count_self_recovered_in_window when Pueo-fixed."""
+        from utils.ha.device_availability import (
+            count_episodes_in_window,
+            count_self_recovered_in_window,
+        )
+
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes = {
+            "dev1": [
+                {
+                    "offline_at": cutoff + i * 1000,
+                    "recovered_at": cutoff + i * 1000 + 500,
+                    "self_recovered": False,
+                    "investigated": True,
+                }
+                for i in range(3)
+            ]
+        }
+        assert count_self_recovered_in_window(episodes, "dev1", now, 14) == 0
+        assert count_episodes_in_window(episodes, "dev1", now, 14) == 3
+
+
+# ---------------------------------------------------------------------------
+# Bug 2 regression: recurrence gate must fire on Pueo-fixed episodes
+# ---------------------------------------------------------------------------
+
+
+class TestRecurrenceGatePueoFixed:
+    """count_episodes_in_window triggers the recurrence gate for Pueo-fixed devices."""
+
+    def _make_db(self, tmp_path):
+        db = str(tmp_path / "state.db")
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE user_prefs (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                "CREATE TABLE hitl_suppression"
+                " (card_key TEXT PRIMARY KEY, last_action TEXT,"
+                " known_issue INTEGER DEFAULT 0, card_type TEXT, description TEXT,"
+                " first_sent_at REAL, last_sent_at REAL, last_action_at REAL,"
+                " next_allowed_at REAL, rejection_count INTEGER DEFAULT 0,"
+                " known_issue_note TEXT, resolved_at REAL,"
+                " send_count INTEGER DEFAULT 0)"
+            )
+        return db
+
+    def test_recurrence_gate_fires_on_pueo_fixed_episodes(self, monkeypatch):
+        """Gate must trigger when total episode count >= threshold, even if
+        all episodes were Pueo-investigated (self_recovered=False)."""
+        from utils.ha.device_availability import (
+            OfflineFinding,
+            count_episodes_in_window,
+            count_self_recovered_in_window,
+            record_episode,
+        )
+
+        import config as _cfg
+
+        monkeypatch.setattr(_cfg, "DEVICE_RECURRENCE_COUNT", 3, raising=False)
+        monkeypatch.setattr(_cfg, "DEVICE_RECURRENCE_WINDOW_DAYS", 14, raising=False)
+
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes: dict = {}
+        for i in range(3):
+            episodes = record_episode(
+                episodes,
+                "dev1",
+                offline_at=cutoff + i * 1000,
+                recovered_at=cutoff + i * 1000 + 500,
+                self_recovered=False,
+                investigated=True,
+            )
+
+        self_count = count_self_recovered_in_window(episodes, "dev1", now, 14)
+        total_count = count_episodes_in_window(episodes, "dev1", now, 14)
+
+        assert self_count == 0, "self_recovered count should be 0 for Pueo-fixed"
+        assert total_count == 3
+
+        # Recurrence gate condition from poll loop:
+        threshold = _cfg.DEVICE_RECURRENCE_COUNT
+        triggered = self_count >= threshold or total_count >= threshold
+        assert triggered, "gate must fire when total count >= threshold"
+
+    def test_recurrence_gate_does_not_fire_below_total_threshold(self, monkeypatch):
+        """Gate does not fire when total count is below the threshold."""
+        from utils.ha.device_availability import (
+            count_episodes_in_window,
+            count_self_recovered_in_window,
+            record_episode,
+        )
+
+        import config as _cfg
+
+        monkeypatch.setattr(_cfg, "DEVICE_RECURRENCE_COUNT", 3, raising=False)
+        monkeypatch.setattr(_cfg, "DEVICE_RECURRENCE_WINDOW_DAYS", 14, raising=False)
+
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes: dict = {}
+        for i in range(2):
+            episodes = record_episode(
+                episodes,
+                "dev1",
+                offline_at=cutoff + i * 1000,
+                recovered_at=cutoff + i * 1000 + 500,
+                self_recovered=False,
+                investigated=True,
+            )
+
+        self_count = count_self_recovered_in_window(episodes, "dev1", now, 14)
+        total_count = count_episodes_in_window(episodes, "dev1", now, 14)
+
+        threshold = _cfg.DEVICE_RECURRENCE_COUNT
+        triggered = self_count >= threshold or total_count >= threshold
+        assert not triggered
