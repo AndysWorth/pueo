@@ -538,7 +538,9 @@ class TestPollDeviceAvailability:
 
         monkeypatch.setattr(wq_mod, "get_work_queue_or_none", lambda: None)
         monkeypatch.setattr(
-            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=(True, False)),
         )
 
         # Patch time so grace period is exceeded.
@@ -679,7 +681,9 @@ class TestPollDeviceAvailability:
 
         monkeypatch.setattr(wq_mod, "get_work_queue_or_none", lambda: None)
         monkeypatch.setattr(
-            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=(True, False)),
         )
         monkeypatch.setattr(tl_mod, "write_timeline_event", _capture)
 
@@ -1727,7 +1731,9 @@ class TestPollCoverage:
 
         monkeypatch.setattr(tl_mod, "write_timeline_event", fake_write_timeline)
         monkeypatch.setattr(
-            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=(True, False)),
         )
         monkeypatch.setattr(wq_mod, "get_work_queue_or_none", lambda: None)
         monkeypatch.setattr(sv_mod, "supervised_sleep", _make_single_iteration_sleep())
@@ -1786,7 +1792,9 @@ class TestPollCoverage:
 
         monkeypatch.setattr(tl_mod, "write_timeline_event", fake_write_timeline)
         monkeypatch.setattr(
-            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=(True, False)),
         )
         monkeypatch.setattr(wq_mod, "get_work_queue_or_none", lambda: None)
         monkeypatch.setattr(sv_mod, "supervised_sleep", _make_single_iteration_sleep())
@@ -1843,7 +1851,9 @@ class TestPollCoverage:
 
         monkeypatch.setattr(wq_mod, "get_work_queue_or_none", FakeQueue)
         monkeypatch.setattr(
-            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=(True, False)),
         )
         monkeypatch.setattr(tl_mod, "write_timeline_event", lambda *a, **kw: None)
         monkeypatch.setattr(sv_mod, "supervised_sleep", _make_single_iteration_sleep())
@@ -3080,9 +3090,12 @@ class TestCountSelfRecoveredInWindow:
 
 
 class TestBuildRecurrenceFact:
-    def test_returns_empty_when_no_self_recovered(self):
+    def test_returns_empty_when_no_episodes_in_window(self):
         from utils.ha.device_availability import build_recurrence_fact
 
+        # Episode is very old — outside the 14-day window.
+        # now must be at least 14*86400 + recovered_at to push it out of the window.
+        now = 1_000_000.0 + 14 * 86400 + 1
         episodes = {
             "dev1": [
                 {
@@ -3093,10 +3106,29 @@ class TestBuildRecurrenceFact:
                 }
             ]
         }
-        fact = build_recurrence_fact(
-            "TV", "dlna_dmr", episodes, "dev1", 1_000_000.0, 14
-        )
+        fact = build_recurrence_fact("TV", "dlna_dmr", episodes, "dev1", now, 14)
         assert fact == ""
+
+    def test_returns_summary_for_investigated_non_self_recovered(self):
+        from utils.ha.device_availability import build_recurrence_fact
+
+        # build_recurrence_fact now counts ALL episodes (not just self-recovered)
+        # so investigations see the full history when Pueo acted.
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes = {
+            "dev1": [
+                {
+                    "offline_at": cutoff + 1000,
+                    "recovered_at": cutoff + 1300,
+                    "self_recovered": False,
+                    "investigated": True,
+                }
+            ]
+        }
+        fact = build_recurrence_fact("TV", "dlna_dmr", episodes, "dev1", now, 14)
+        assert "TV" in fact
+        assert "1×" in fact
 
     def test_returns_summary_with_count(self):
         from utils.ha.device_availability import build_recurrence_fact
@@ -4009,7 +4041,9 @@ class TestPollRestartCorrectness:
 
         monkeypatch.setattr(wq_mod, "get_work_queue_or_none", lambda: None)
         monkeypatch.setattr(
-            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=(True, False)),
         )
         with mock.patch("utils.ha.device_availability.time") as mock_time:
             mock_time.time.return_value = now
@@ -4355,7 +4389,10 @@ class TestPollPostRestartSweep:
 
         async def _fake_investigation(finding, **kw):
             calls.append(finding)
-            return True  # simulate a card being queued so _mark_investigated sets investigated=True
+            return (
+                True,
+                False,
+            )  # (card_queued, acted) — card queued so _mark_investigated sets investigated=True
 
         monkeypatch.setattr(wq_mod, "get_work_queue_or_none", lambda: None)
         monkeypatch.setattr(
@@ -4724,7 +4761,9 @@ class TestPollPredictionChecks:
 
         monkeypatch.setattr(tl_mod, "write_timeline_event", lambda *a, **k: None)
         monkeypatch.setattr(
-            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=(True, False)),
         )
         monkeypatch.setattr(wq_mod, "get_work_queue_or_none", lambda: None)
         monkeypatch.setattr(sv_mod, "supervised_sleep", _make_single_iteration_sleep())
@@ -5050,8 +5089,9 @@ class TestMarkInvestigated:
                 ssh_client=FakeSSHClient(),
             )
         )
-        # finish_device_availability always queues a card
-        assert result is True
+        # finish_device_availability always queues a card; result is now (card_queued, acted)
+        card_queued, acted = result
+        assert card_queued is True
 
     def test_run_investigation_returns_false_when_no_card(self, tmp_path, monkeypatch):
         """run_device_availability_investigation returns False when session ends without a card."""
@@ -5100,7 +5140,8 @@ class TestMarkInvestigated:
                 ssh_client=FakeSSHClient(),
             )
         )
-        assert result is False
+        card_queued, acted = result
+        assert card_queued is False
 
 
 # ---------------------------------------------------------------------------
@@ -5525,7 +5566,9 @@ class TestRoutineInFindings:
             da_mod, "get_work_queue_or_none", lambda: None, raising=False
         )
         monkeypatch.setattr(
-            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=(True, False)),
         )
 
         timeline_calls: list = []
@@ -6332,7 +6375,9 @@ class TestPollTwinPowerOff:
             da_mod, "get_work_queue_or_none", lambda: None, raising=False
         )
         monkeypatch.setattr(
-            da_mod, "_run_device_availability_investigation", mock.AsyncMock()
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=(True, False)),
         )
         monkeypatch.setattr(_tl_mod, "write_timeline_event", lambda *a, **kw: None)
 
@@ -6351,3 +6396,220 @@ class TestPollTwinPowerOff:
         assert len(dev_eps) == 1
         assert dev_eps[0]["cause"] == "powered_off"
         assert dev_eps[0]["self_recovered"] is False
+
+
+class TestCountExplainedEpisodes:
+    """count_explained_episodes counts self-recovered, powered-off, and
+    investigated-but-not-acted episodes within the window."""
+
+    def test_counts_self_recovered(self):
+        from utils.ha.device_availability import (
+            count_explained_episodes,
+            record_episode,
+        )
+
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes: dict = {}
+        for i in range(3):
+            episodes = record_episode(
+                episodes,
+                "dev1",
+                offline_at=cutoff + i * 1000,
+                recovered_at=cutoff + i * 1000 + 500,
+                self_recovered=True,
+                investigated=False,
+            )
+        assert count_explained_episodes(episodes, "dev1", now, 14) == 3
+
+    def test_counts_powered_off(self):
+        from utils.ha.device_availability import (
+            count_explained_episodes,
+            record_episode,
+        )
+
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes = record_episode(
+            {},
+            "dev1",
+            offline_at=cutoff + 100,
+            recovered_at=cutoff + 200,
+            self_recovered=False,
+            investigated=False,
+            cause="powered_off",
+        )
+        assert count_explained_episodes(episodes, "dev1", now, 14) == 1
+
+    def test_counts_investigated_without_action(self):
+        from utils.ha.device_availability import (
+            count_explained_episodes,
+            record_episode,
+        )
+
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes = record_episode(
+            {},
+            "dev1",
+            offline_at=cutoff + 100,
+            recovered_at=cutoff + 200,
+            self_recovered=False,
+            investigated=True,
+        )
+        assert count_explained_episodes(episodes, "dev1", now, 14) == 1
+
+    def test_does_not_count_pueo_acted(self):
+        from utils.ha.device_availability import (
+            count_explained_episodes,
+            record_episode,
+        )
+
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes = record_episode(
+            {},
+            "dev1",
+            offline_at=cutoff + 100,
+            recovered_at=cutoff + 200,
+            self_recovered=False,
+            investigated=True,
+            pueo_acted=True,
+        )
+        assert count_explained_episodes(episodes, "dev1", now, 14) == 0
+
+    def test_ignores_outside_window(self):
+        from utils.ha.device_availability import (
+            count_explained_episodes,
+            record_episode,
+        )
+
+        # Use a large now so the 14-day cutoff is after recovered_at=2.0
+        now = 1_000_000.0 + 14 * 86400 + 1
+        episodes = record_episode(
+            {},
+            "dev1",
+            offline_at=1.0,
+            recovered_at=2.0,
+            self_recovered=True,
+            investigated=False,
+        )
+        assert count_explained_episodes(episodes, "dev1", now, 14) == 0
+
+    def test_empty_episodes(self):
+        from utils.ha.device_availability import count_explained_episodes
+
+        assert count_explained_episodes({}, "dev1", 1_000_000.0, 14) == 0
+
+
+class TestHasPueoActedInWindow:
+    """has_pueo_acted_in_window returns True iff any in-window episode has pueo_acted."""
+
+    def test_returns_false_when_no_episodes(self):
+        from utils.ha.device_availability import has_pueo_acted_in_window
+
+        assert has_pueo_acted_in_window({}, "dev1", 1_000_000.0, 14) is False
+
+    def test_returns_false_when_no_acted_episode(self):
+        from utils.ha.device_availability import (
+            has_pueo_acted_in_window,
+            record_episode,
+        )
+
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes = record_episode(
+            {},
+            "dev1",
+            offline_at=cutoff + 100,
+            recovered_at=cutoff + 200,
+            self_recovered=True,
+            investigated=False,
+        )
+        assert has_pueo_acted_in_window(episodes, "dev1", now, 14) is False
+
+    def test_returns_true_when_acted_episode_in_window(self):
+        from utils.ha.device_availability import (
+            has_pueo_acted_in_window,
+            record_episode,
+        )
+
+        now = 1_000_000.0
+        cutoff = now - 14 * 86400
+        episodes = record_episode(
+            {},
+            "dev1",
+            offline_at=cutoff + 100,
+            recovered_at=cutoff + 200,
+            self_recovered=False,
+            investigated=True,
+            pueo_acted=True,
+        )
+        assert has_pueo_acted_in_window(episodes, "dev1", now, 14) is True
+
+    def test_returns_false_when_acted_episode_outside_window(self):
+        from utils.ha.device_availability import (
+            has_pueo_acted_in_window,
+            record_episode,
+        )
+
+        # Use a large now so the 14-day cutoff is after recovered_at=2.0
+        now = 1_000_000.0 + 14 * 86400 + 1
+        episodes = record_episode(
+            {},
+            "dev1",
+            offline_at=1.0,
+            recovered_at=2.0,
+            self_recovered=False,
+            investigated=True,
+            pueo_acted=True,
+        )
+        assert has_pueo_acted_in_window(episodes, "dev1", now, 14) is False
+
+
+class TestRecordEpisodePueoActed:
+    """record_episode stores pueo_acted only when True."""
+
+    def test_pueo_acted_stored_when_true(self):
+        from utils.ha.device_availability import record_episode
+
+        episodes = record_episode(
+            {},
+            "dev1",
+            offline_at=1.0,
+            recovered_at=2.0,
+            self_recovered=False,
+            investigated=True,
+            pueo_acted=True,
+        )
+        assert episodes["dev1"][0].get("pueo_acted") is True
+
+    def test_pueo_acted_absent_when_false(self):
+        from utils.ha.device_availability import record_episode
+
+        episodes = record_episode(
+            {},
+            "dev1",
+            offline_at=1.0,
+            recovered_at=2.0,
+            self_recovered=True,
+            investigated=False,
+            pueo_acted=False,
+        )
+        assert "pueo_acted" not in episodes["dev1"][0]
+
+    def test_json_round_trip_preserves_pueo_acted(self):
+        import json
+        from utils.ha.device_availability import record_episode
+
+        episodes = record_episode(
+            {},
+            "dev1",
+            offline_at=1.0,
+            recovered_at=2.0,
+            self_recovered=False,
+            investigated=True,
+            pueo_acted=True,
+        )
+        reloaded = json.loads(json.dumps(episodes))
+        assert reloaded["dev1"][0].get("pueo_acted") is True

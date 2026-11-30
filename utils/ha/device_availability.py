@@ -841,14 +841,16 @@ def record_episode(
     self_recovered: bool,
     investigated: bool,
     cause: str = "",
+    pueo_acted: bool = False,
 ) -> dict:
     """Return updated episodes dict with the new episode appended.
 
     Keeps only episodes within _EPISODE_RETENTION_DAYS of recovered_at.
     episodes maps device_id → list of {offline_at, recovered_at,
-    self_recovered, investigated, cause}.  ``cause`` is optional; callers set
-    it to ``"powered_off"`` when a twin entity confirmed the device was
-    switched off.
+    self_recovered, investigated, cause, pueo_acted}.  ``cause`` is optional;
+    callers set it to ``"powered_off"`` when a twin entity confirmed the device
+    was switched off.  ``pueo_acted`` is True when Pueo executed a
+    reload_integration or call_service on the device this outage.
     """
     cutoff = recovered_at - _EPISODE_RETENTION_DAYS * 86400
     history = [
@@ -862,6 +864,8 @@ def record_episode(
     }
     if cause:
         entry["cause"] = cause
+    if pueo_acted:
+        entry["pueo_acted"] = True
     history.append(entry)
     return {**episodes, device_id: history}
 
@@ -894,6 +898,41 @@ def count_episodes_in_window(
     )
 
 
+def count_explained_episodes(
+    episodes: dict,
+    device_id: str,
+    now: float,
+    window_days: int,
+) -> int:
+    """Count episodes explained without Pueo acting: self-recovered, powered-off, or
+    investigated but Pueo took no action (reload/service)."""
+    cutoff = now - window_days * 86400
+    return sum(
+        1
+        for e in episodes.get(device_id, [])
+        if e.get("recovered_at", 0) >= cutoff
+        and (
+            e.get("self_recovered")
+            or e.get("cause") == "powered_off"
+            or (e.get("investigated") and not e.get("pueo_acted"))
+        )
+    )
+
+
+def has_pueo_acted_in_window(
+    episodes: dict,
+    device_id: str,
+    now: float,
+    window_days: int,
+) -> bool:
+    """Return True if any episode within window_days had Pueo execute an action."""
+    cutoff = now - window_days * 86400
+    return any(
+        e.get("pueo_acted") and e.get("recovered_at", 0) >= cutoff
+        for e in episodes.get(device_id, [])
+    )
+
+
 def build_recurrence_fact(
     device_name: str,
     domain: str,
@@ -902,12 +941,14 @@ def build_recurrence_fact(
     now: float,
     window_days: int,
 ) -> str:
-    """Return a human-readable fact string for agent_memory."""
+    """Return a human-readable fact string for agent_memory.
+
+    Counts all episodes in the window (not just self-recovered) so investigations
+    see the full history when Pueo acted on some outages.
+    """
+    cutoff = now - window_days * 86400
     recent = [
-        e
-        for e in episodes.get(device_id, [])
-        if e.get("self_recovered")
-        and e.get("recovered_at", 0) >= now - window_days * 86400
+        e for e in episodes.get(device_id, []) if e.get("recovered_at", 0) >= cutoff
     ]
     count = len(recent)
     if count == 0:
@@ -920,8 +961,12 @@ def build_recurrence_fact(
         return f"{head}, coming back on its own each time."
     durations = sorted(e["recovered_at"] - e["offline_at"] for e in complete)
     typical = int(statistics.median(durations) / 60)
+    longest = int(durations[-1] / 60)
+    duration_note = f"typical duration {typical} min"
+    if longest > typical:
+        duration_note += f", longest {longest} min"
     return (
-        f"{head} (typical duration {typical} min, "
+        f"{head} ({duration_note}, "
         f"{_usual_start([e['offline_at'] for e in complete])})."
     )
 
@@ -1019,8 +1064,12 @@ async def _run_device_availability_investigation(
     ha_rest_client: object = None,
     recurrence_count: "int | None" = None,
     recurrence_window_days: "int | None" = None,
-) -> bool:
-    """Delegate to the investigation module. Returns True if a HITL card was queued."""
+) -> "tuple[bool, bool]":
+    """Delegate to the investigation module.
+
+    Returns (card_queued, acted): card_queued is True if a HITL card was queued;
+    acted is True if reload_integration or call_service executed.
+    """
     from utils.ha.device_availability_investigation import (
         run_device_availability_investigation,
     )
@@ -1044,6 +1093,7 @@ def _mark_investigated(
     finding: OfflineFinding,
     card_key: str,
     card_queued: bool,
+    pueo_acted: bool = False,
 ) -> None:
     """Update the snapshot after an investigation completes.
 
@@ -1051,6 +1101,8 @@ def _mark_investigated(
     episode is not counted as a self-recovery.  If no card was queued,
     reset alerted=False so the device becomes a new finding after the
     30-min backoff expires and can be investigated again (ADR 047).
+    ``pueo_acted`` is stored on the snapshot so recovery can record whether
+    Pueo executed a reload or service call during this outage.
     """
     try:
         with sqlite3.connect(db_path) as conn:
@@ -1063,6 +1115,8 @@ def _mark_investigated(
                 if card_queued:
                     entry["investigated"] = True
                     entry["card_key"] = card_key
+                    if pueo_acted:
+                        entry["pueo_acted"] = True
                 else:
                     entry["alerted"] = False
                     entry["card_key"] = None
@@ -1129,11 +1183,11 @@ def _post_restart_sweep(
                     device_ids=routine_ids,
                 )
                 continue
-            # Apply the same recurring self-recovery check as the normal poll (F3).
+            # Apply the same explained-episode check as the normal poll (F3).
             recurring_ids = [
                 d.get("device_id", "")
                 for d in f.devices
-                if count_self_recovered_in_window(
+                if count_explained_episodes(
                     episodes_blob,
                     d.get("device_id", ""),
                     now,
@@ -1525,7 +1579,7 @@ async def poll_device_availability(
                 # A post-restart sweep is investigated as one group.
                 for _dev in finding.devices if finding.ha_start_ts is None else []:
                     _dev_id = _dev["device_id"]
-                    _self_count = count_self_recovered_in_window(
+                    _explained_count = count_explained_episodes(
                         episodes_blob,
                         _dev_id,
                         now,
@@ -1538,13 +1592,19 @@ async def poll_device_availability(
                         _cfg.DEVICE_RECURRENCE_WINDOW_DAYS,
                     )
                     if (
-                        _self_count >= _cfg.DEVICE_RECURRENCE_COUNT
+                        _explained_count >= _cfg.DEVICE_RECURRENCE_COUNT
                         or _total_count >= _cfg.DEVICE_RECURRENCE_COUNT
                     ):
                         _recurrence_triggered = True
                         _recurring_device = _dev
-                        _recurring_self_count = _self_count
+                        _recurring_explained_count = _explained_count
                         _recurring_count = _total_count
+                        _recurring_has_acted = has_pueo_acted_in_window(
+                            episodes_blob,
+                            _dev_id,
+                            now,
+                            _cfg.DEVICE_RECURRENCE_WINDOW_DAYS,
+                        )
                         break
 
                 if _recurrence_triggered:
@@ -1553,27 +1613,25 @@ async def poll_device_availability(
                         _can_send_recurring = should_send_card(conn, _rec_card_key)
                     if _can_send_recurring:
                         _rec_name = _recurring_device["name"]
-                        _rec_pueo_count = _recurring_count - _recurring_self_count
-                        if _rec_pueo_count == 0:
-                            _rec_msg = (
-                                f"{_rec_name} ({finding.domain}) has gone offline and"
-                                f" self-recovered {_recurring_count}× in"
-                                f" {_cfg.DEVICE_RECURRENCE_WINDOW_DAYS} days."
-                            )
-                        elif _recurring_self_count == 0:
-                            _rec_msg = (
-                                f"{_rec_name} ({finding.domain}) has gone offline"
-                                f" {_recurring_count}× in"
-                                f" {_cfg.DEVICE_RECURRENCE_WINDOW_DAYS} days;"
-                                f" Pueo investigated each time but it kept recurring."
-                            )
-                        else:
+                        _rec_acted_count = _recurring_count - _recurring_explained_count
+                        if not _recurring_has_acted:
+                            # All episodes are explained (self-recovered, powered-off,
+                            # or investigated without Pueo acting).  Propose marking
+                            # routine; skip the investigation.
                             _rec_msg = (
                                 f"{_rec_name} ({finding.domain}) has gone offline"
                                 f" {_recurring_count}× in"
                                 f" {_cfg.DEVICE_RECURRENCE_WINDOW_DAYS} days"
-                                f" ({_recurring_self_count} self-recovered,"
-                                f" {_rec_pueo_count} Pueo-investigated)."
+                                f" and recovered each time without Pueo acting."
+                            )
+                        else:
+                            # Pueo acted on at least one episode.  Wording emphasises
+                            # that intervention did not prevent recurrence.
+                            _rec_msg = (
+                                f"{_rec_name} ({finding.domain}) has gone offline"
+                                f" {_recurring_count}× in"
+                                f" {_cfg.DEVICE_RECURRENCE_WINDOW_DAYS} days;"
+                                f" Pueo acted {_rec_acted_count}× but it kept recurring."
                             )
                         await asyncio.to_thread(
                             write_timeline_event,
@@ -1585,6 +1643,7 @@ async def poll_device_availability(
                                 "domain": finding.domain,
                                 "device_id": _recurring_device["device_id"],
                                 "recurrence_count": _recurring_count,
+                                "explained": not _recurring_has_acted,
                             },
                         )
                         log.info(
@@ -1592,6 +1651,7 @@ async def poll_device_availability(
                             device=_rec_name,
                             domain=finding.domain,
                             count=_recurring_count,
+                            explained=not _recurring_has_acted,
                         )
                         from utils.hitl.hitl_tracker import stable_nid
 
@@ -1609,63 +1669,9 @@ async def poll_device_availability(
                                 "config_entry_id": finding.config_entry_id,
                                 "recurrence_count": _recurring_count,
                                 "window_days": _cfg.DEVICE_RECURRENCE_WINDOW_DAYS,
+                                "explained": not _recurring_has_acted,
                             },
                         )
-
-                        # Also submit one investigation to identify the root cause.
-                        _rf = finding
-                        _rd = _db
-                        _rn = _notifier
-                        _rl = llm_client
-                        _rk = knowledge_store
-                        _rnax = netalertx_api_client
-                        _rws = _ws
-                        _rrest = ha_rest_client
-                        _rcnt = _recurring_count
-                        _rwin = _cfg.DEVICE_RECURRENCE_WINDOW_DAYS
-
-                        async def _recurrence_coro(
-                            _f: OfflineFinding = _rf,
-                            _d: str = _rd,
-                            _n: object = _rn,
-                            _l: object = _rl,
-                            _k: object = _rk,
-                            _nax: object = _rnax,
-                            _wsc: object = _rws,
-                            _rest: object = _rrest,
-                            _cnt: int = _rcnt,
-                            _win: int = _rwin,
-                        ) -> None:
-                            await _run_device_availability_investigation(
-                                finding=_f,
-                                db_path=_d,
-                                notifier=_n,
-                                llm_client=_l,
-                                knowledge_store=_k,
-                                netalertx_api_client=_nax,
-                                ws_client=_wsc,
-                                ha_rest_client=_rest,
-                                recurrence_count=_cnt,
-                                recurrence_window_days=_win,
-                            )
-
-                        _wq_r = get_work_queue_or_none()
-                        if _wq_r is not None:
-                            await _wq_r.submit(
-                                WorkItem(
-                                    priority=PRIORITY_NORMAL,
-                                    activity_type="device_availability",
-                                    description=(
-                                        f"Device recurrence investigation:"
-                                        f" {finding.domain} ({_recurring_count}×)"
-                                    ),
-                                    dedup_key=f"device_offline:{finding.config_entry_id}",
-                                    suppress_while_running=frozenset(),
-                                    coro_factory=_recurrence_coro,
-                                )
-                            )
-                        else:
-                            await _recurrence_coro()
 
                         # Mark as investigated so this offline period is not counted
                         # as a self-recovery when the device recovers.
@@ -1678,6 +1684,65 @@ async def poll_device_availability(
                             _rec_snap["recurring_card_key"] = _rec_card_key
                         with sqlite3.connect(_db) as conn:
                             save_snapshot(conn, result.snapshot)
+
+                        # Only run an investigation when Pueo acted in a prior episode.
+                        # For fully explained devices (all self-recovered / powered-off /
+                        # investigated-no-action), the card proposes marking routine; no
+                        # LLM session is needed.
+                        if _recurring_has_acted:
+                            _rf = finding
+                            _rd = _db
+                            _rn = _notifier
+                            _rl = llm_client
+                            _rk = knowledge_store
+                            _rnax = netalertx_api_client
+                            _rws = _ws
+                            _rrest = ha_rest_client
+                            _rcnt = _recurring_count
+                            _rwin = _cfg.DEVICE_RECURRENCE_WINDOW_DAYS
+
+                            async def _recurrence_coro(
+                                _f: OfflineFinding = _rf,
+                                _d: str = _rd,
+                                _n: object = _rn,
+                                _l: object = _rl,
+                                _k: object = _rk,
+                                _nax: object = _rnax,
+                                _wsc: object = _rws,
+                                _rest: object = _rrest,
+                                _cnt: int = _rcnt,
+                                _win: int = _rwin,
+                            ) -> None:
+                                await _run_device_availability_investigation(
+                                    finding=_f,
+                                    db_path=_d,
+                                    notifier=_n,
+                                    llm_client=_l,
+                                    knowledge_store=_k,
+                                    netalertx_api_client=_nax,
+                                    ws_client=_wsc,
+                                    ha_rest_client=_rest,
+                                    recurrence_count=_cnt,
+                                    recurrence_window_days=_win,
+                                )
+
+                            _wq_r = get_work_queue_or_none()
+                            if _wq_r is not None:
+                                await _wq_r.submit(
+                                    WorkItem(
+                                        priority=PRIORITY_NORMAL,
+                                        activity_type="device_availability",
+                                        description=(
+                                            f"Device recurrence investigation:"
+                                            f" {finding.domain} ({_recurring_count}×)"
+                                        ),
+                                        dedup_key=f"device_offline:{finding.config_entry_id}",
+                                        suppress_while_running=frozenset(),
+                                        coro_factory=_recurrence_coro,
+                                    )
+                                )
+                            else:
+                                await _recurrence_coro()
                     else:
                         log.info(
                             "device_recurrence_card_suppressed",
@@ -1707,7 +1772,7 @@ async def poll_device_availability(
                     _rest: object = _rest_ref,
                     _card_key: str = _ck_ref,
                 ) -> None:
-                    _card_queued = await _run_device_availability_investigation(
+                    _card_queued, _acted = await _run_device_availability_investigation(
                         finding=_f,
                         db_path=_d,
                         notifier=_n,
@@ -1721,7 +1786,7 @@ async def poll_device_availability(
                     # reset alerted so the device is re-detected after the backoff
                     # expires and can be investigated again (ADR 047).
                     await asyncio.to_thread(
-                        _mark_investigated, _d, _f, _card_key, _card_queued
+                        _mark_investigated, _d, _f, _card_key, _card_queued, _acted
                     )
 
                 _wq = get_work_queue_or_none()
@@ -1842,18 +1907,20 @@ async def poll_device_availability(
                         _rest: object = _esc_rest,
                         _card_key: str = _esc_ck,
                     ) -> None:
-                        _card_queued = await _run_device_availability_investigation(
-                            finding=_f,
-                            db_path=_d,
-                            notifier=_n,
-                            llm_client=_l,
-                            knowledge_store=_k,
-                            netalertx_api_client=_nax,
-                            ws_client=_wsc,
-                            ha_rest_client=_rest,
+                        _card_queued, _acted = (
+                            await _run_device_availability_investigation(
+                                finding=_f,
+                                db_path=_d,
+                                notifier=_n,
+                                llm_client=_l,
+                                knowledge_store=_k,
+                                netalertx_api_client=_nax,
+                                ws_client=_wsc,
+                                ha_rest_client=_rest,
+                            )
                         )
                         await asyncio.to_thread(
-                            _mark_investigated, _d, _f, _card_key, _card_queued
+                            _mark_investigated, _d, _f, _card_key, _card_queued, _acted
                         )
 
                     _esc_wq = get_work_queue_or_none()
@@ -1929,8 +1996,9 @@ async def poll_device_availability(
                 for _dev in finding.devices:
                     _dev_id = _dev["device_id"]
                     _powered_off_ep = bool(_dev.get("powered_off"))
+                    _dev_pueo_acted = bool(_dev.get("pueo_acted"))
                     # Powered-off episodes are not self-recovered (they are explained
-                    # by a twin state); they count toward S4's "explained" total.
+                    # by a twin state); they count toward the "explained" total.
                     _self_recovered = (
                         not _powered_off_ep
                         and not _actioned
@@ -1947,8 +2015,21 @@ async def poll_device_availability(
                         self_recovered=_self_recovered,
                         investigated=not _self_recovered and not _powered_off_ep,
                         cause=_ep_cause,
+                        pueo_acted=_dev_pueo_acted,
                     )
-                    if _self_recovered:
+                    # Update the LLM-visible recurrence fact for any explained episode
+                    # (self-recovered, powered-off, or investigated without Pueo acting)
+                    # so investigations see the full history when they do run.
+                    _ep_is_explained = (
+                        _self_recovered
+                        or _powered_off_ep
+                        or (
+                            not _self_recovered
+                            and not _powered_off_ep
+                            and not _dev_pueo_acted
+                        )
+                    )
+                    if _ep_is_explained:
                         _fact = build_recurrence_fact(
                             _dev["name"],
                             finding.domain,

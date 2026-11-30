@@ -811,6 +811,11 @@ class ToolExecutor:
         # user's verdict on that card (or its executor) verifies the session (ADR 046).
         # AgentLoop._enqueue_distillation checks this to decide whether to auto-verify.
         self._hitl_card_queued: bool = False
+        # True when reload_integration or call_service actually executed this session
+        # (not just queued for approval).  Used by device_availability to record whether
+        # Pueo took action on a device so recurrence can distinguish explained outages
+        # from ones that needed intervention.
+        self._pueo_acted: bool = False
         # nid of the last HITL card sent this session (actionable or informational).
         # Stored on session_outcomes.card_id so the sweep holds the row while it is open.
         self._hitl_card_id: Optional[str] = None
@@ -844,6 +849,7 @@ class ToolExecutor:
         self._session_signature = ""
         self._subject_key = ""
         self._hitl_card_queued = False
+        self._pueo_acted = False
         self._hitl_card_id = None
         self._fetched_urls = {}
         self._session_outputs = []
@@ -3027,6 +3033,7 @@ class ToolExecutor:
             )
 
         log.info("reload_integration_executed", entry_id=entry_id)
+        self._pueo_acted = True
 
         # Read back the entry state so the model can see setup_error / setup_retry.
         entry_state = await self._read_back_entry_state(entry_id)
@@ -3144,6 +3151,7 @@ class ToolExecutor:
                 error=f"Service call failed: {exc}",
             )
         log.info("call_service_executed", domain=domain, service=service)
+        self._pueo_acted = True
         return ToolResult(
             tool_name="call_service",
             success=True,
