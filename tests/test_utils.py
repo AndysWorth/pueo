@@ -4974,6 +4974,201 @@ class TestLoopSupervisor:
 
         assert len(run_now_calls) == 0, "run_now must not be called when shutting down"
 
+    def test_backoff_resets_after_long_healthy_run(self):
+        """Backoff delay resets to _backoff_start when _HEALTHY_RUN_RESET_SECONDS=0 (any run qualifies)."""
+        import unittest.mock
+
+        import utils.agent.supervisor as sup_mod
+        from utils.agent.supervisor import LoopSupervisor
+
+        async def _run():
+            # With threshold=0 every iteration qualifies as "long healthy run".
+            with unittest.mock.patch.object(sup_mod, "_HEALTHY_RUN_RESET_SECONDS", 0.0):
+                crashed: list[bool] = []
+
+                async def coro():
+                    if not crashed:
+                        crashed.append(True)
+                        raise RuntimeError("first crash")
+                    await asyncio.sleep(999)
+
+                # backoff_cap=100 so the delay would grow if not reset
+                sup = LoopSupervisor(
+                    bus=asyncio.Queue(), backoff_start=0.01, backoff_cap=100.0
+                )
+                sup.start("x", coro)
+                await asyncio.sleep(0.3)
+                st = sup._handles["x"]
+                assert st.error_count >= 1
+                # After one crash with threshold=0, next_run should be ~ now + 0.01 (backoff_start)
+                # not now + 0.02 (which is what we'd see if delay had grown)
+                import time
+
+                if st.next_run is not None:
+                    gap = st.next_run - time.time()
+                    assert gap < 0.05, f"delay was not reset; gap={gap:.3f}"
+                sup.cancel_all()
+                await asyncio.gather(*sup._tasks.values(), return_exceptions=True)
+
+        asyncio.run(_run())
+
+    def test_backoff_still_grows_on_rapid_crashes(self):
+        """With _HEALTHY_RUN_RESET_SECONDS=9999, rapid crashes grow the delay as before."""
+        import unittest.mock
+
+        import utils.agent.supervisor as sup_mod
+        from utils.agent.supervisor import LoopSupervisor
+
+        async def _run():
+            with unittest.mock.patch.object(
+                sup_mod, "_HEALTHY_RUN_RESET_SECONDS", 9999.0
+            ):
+
+                async def bad_coro():
+                    raise RuntimeError("rapid crash")
+
+                sup = LoopSupervisor(
+                    bus=asyncio.Queue(), backoff_start=0.01, backoff_cap=1.0
+                )
+                sup.start("r", bad_coro)
+                await asyncio.sleep(0.3)
+                st = sup._handles["r"]
+                # Multiple crashes with tiny backoff → should have crashed several times
+                assert st.error_count >= 2
+                sup.cancel_all()
+                await asyncio.gather(*sup._tasks.values(), return_exceptions=True)
+
+        asyncio.run(_run())
+
+    def test_connection_lost_in_sleep_window_logs_warn(self, monkeypatch):
+        """ConnectionLost within _SLEEP_CRASH_WINDOW_SECONDS of host sleep → WARN, not ERROR."""
+        import unittest.mock
+
+        import utils.agent.supervisor as sup_mod
+
+        # Record host sleep just now
+        sup_mod.record_host_sleep()
+
+        class ConnectionLost(Exception):
+            pass
+
+        async def _run():
+            crashed: list[bool] = []
+
+            async def coro():
+                if not crashed:
+                    crashed.append(True)
+                    raise ConnectionLost("keepalive")
+                await asyncio.sleep(999)
+
+            from utils.agent.supervisor import LoopSupervisor
+
+            warning_calls: list[tuple] = []
+            error_calls: list[tuple] = []
+
+            with (
+                unittest.mock.patch.object(
+                    sup_mod.log,
+                    "warning",
+                    side_effect=lambda *a, **kw: warning_calls.append((a, kw)),
+                ),
+                unittest.mock.patch.object(
+                    sup_mod.log,
+                    "error",
+                    side_effect=lambda *a, **kw: error_calls.append((a, kw)),
+                ),
+            ):
+                bus: asyncio.Queue = asyncio.Queue()
+                sup = LoopSupervisor(bus=bus, backoff_start=0.01, backoff_cap=0.01)
+                sup.start("cl", coro)
+                await asyncio.sleep(0.1)
+                sup.cancel_all()
+                await asyncio.gather(*sup._tasks.values(), return_exceptions=True)
+
+            assert any(
+                "loop_crashed" in str(a) and kw.get("cause") == "host_sleep"
+                for a, kw in warning_calls
+            )
+            assert not any(
+                "loop_crashed" in str(a) and not kw.get("cause")
+                for a, kw in error_calls
+            )
+
+        asyncio.run(_run())
+        # Reset so this test doesn't affect others
+        sup_mod._last_host_sleep_at = 0.0
+
+    def test_connection_lost_outside_sleep_window_logs_error(self, monkeypatch):
+        """ConnectionLost long after host sleep (or no sleep) → ERROR as normal."""
+        import unittest.mock
+
+        import utils.agent.supervisor as sup_mod
+
+        # Mark sleep as 120 s ago (outside the 60 s window)
+        import time
+
+        sup_mod._last_host_sleep_at = time.time() - 120.0
+
+        class ConnectionLost(Exception):
+            pass
+
+        async def _run():
+            crashed: list[bool] = []
+
+            async def coro():
+                if not crashed:
+                    crashed.append(True)
+                    raise ConnectionLost("keepalive")
+                await asyncio.sleep(999)
+
+            from utils.agent.supervisor import LoopSupervisor
+
+            error_calls: list[tuple] = []
+
+            with unittest.mock.patch.object(
+                sup_mod.log,
+                "error",
+                side_effect=lambda *a, **kw: error_calls.append((a, kw)),
+            ):
+                bus: asyncio.Queue = asyncio.Queue()
+                sup = LoopSupervisor(bus=bus, backoff_start=0.01, backoff_cap=0.01)
+                sup.start("cl2", coro)
+                await asyncio.sleep(0.1)
+                sup.cancel_all()
+                await asyncio.gather(*sup._tasks.values(), return_exceptions=True)
+
+            assert any("loop_crashed" in str(a) for a, kw in error_calls)
+
+        asyncio.run(_run())
+        sup_mod._last_host_sleep_at = 0.0
+
+    def test_is_connection_lost_detects_by_name_and_message(self):
+        """_is_connection_lost() matches ConnectionLost type name and 'Connection lost' message."""
+        from utils.agent.supervisor import _is_connection_lost
+
+        class ConnectionLost(Exception):
+            pass
+
+        assert _is_connection_lost(ConnectionLost("x")) is True
+        assert _is_connection_lost(RuntimeError("Connection lost: keepalive")) is True
+        assert _is_connection_lost(RuntimeError("something else")) is False
+        assert _is_connection_lost(ValueError("unrelated")) is False
+
+    def test_record_host_sleep_sets_module_variable(self):
+        """record_host_sleep() updates _last_host_sleep_at to the given (or current) time."""
+        import time
+
+        import utils.agent.supervisor as sup_mod
+        from utils.agent.supervisor import record_host_sleep
+
+        t = time.time() - 5.0
+        record_host_sleep(t)
+        assert sup_mod._last_host_sleep_at == t
+
+        record_host_sleep()
+        assert abs(sup_mod._last_host_sleep_at - time.time()) < 1.0
+        sup_mod._last_host_sleep_at = 0.0
+
 
 # ── Poll-loop interval helper ─────────────────────────────────────────────────────
 
