@@ -231,16 +231,19 @@ async def build_presence_context(
 async def build_twin_context(
     devices: list,  # list[dict] from OfflineFinding.devices
     ws_client: Optional[Any],  # Optional[HAWebSocketClientProtocol]
+    netalertx_api_client: Optional[Any] = None,  # Optional[NetAlertXAPIClient]
 ) -> str:
     """Return a 'Same device via other integrations:' block, or '' if none found.
 
     Fetches device registry, all config entries and entity states from ws_client.
+    When *netalertx_api_client* is provided its IP table augments ip_by_device so
+    the same-IP twin rule can fire for devices that have no HA ip connection.
     Never raises.
     """
     if ws_client is None:
         return ""
     try:
-        from utils.ha.network_identity import find_device_twins
+        from utils.ha.network_identity import find_device_twins, _strip_port
 
         dev_reg = await ws_client.get_device_registry()
         all_entries = await ws_client.get_all_config_entries()
@@ -272,6 +275,43 @@ async def build_twin_context(
         except Exception:  # nosec B110
             pass
 
+        # Build device_id → IP from HA ip connections, then augment from NetAlertX.
+        ip_by_device: dict[str, str] = {}
+        for d in dev_reg:
+            did = d.get("id", "")
+            if not did:
+                continue
+            for conn_type, conn_val in d.get("connections", []):
+                if conn_type == "ip" and conn_val and did not in ip_by_device:
+                    ip_by_device[did] = _strip_port(str(conn_val))
+        if netalertx_api_client is not None and getattr(
+            netalertx_api_client, "has_token", False
+        ):
+            try:
+                from utils.ha.network_identity import _normalise_serial
+
+                nax_devices = await netalertx_api_client.get_devices()
+                # Build MAC → IP from NetAlertX
+                nax_ip_by_mac: dict[str, str] = {}
+                for nax_dev in nax_devices:
+                    mac = _normalise_serial(nax_dev.get("devMac") or "")
+                    ip = nax_dev.get("devLastIP") or ""
+                    if mac and ip:
+                        nax_ip_by_mac[mac] = ip
+                # Map HA devices to NetAlertX IPs via their MAC connections
+                for d in dev_reg:
+                    did = d.get("id", "")
+                    if not did or did in ip_by_device:
+                        continue
+                    for conn_type, conn_val in d.get("connections", []):
+                        if conn_type == "mac" and conn_val:
+                            norm = _normalise_serial(conn_val)
+                            if norm in nax_ip_by_mac:
+                                ip_by_device[did] = nax_ip_by_mac[norm]
+                                break
+            except Exception:  # nosec B110
+                pass
+
         lines: list[str] = []
         for d in devices:
             dev_id = d.get("device_id", "")
@@ -288,6 +328,7 @@ async def build_twin_context(
                 dev_reg,
                 entity_states=None,
                 config_entries=all_entries,
+                ip_by_device=ip_by_device,
             )
             if not twins:
                 continue
@@ -439,7 +480,9 @@ async def run_device_availability_investigation(
     if _unmapped_ids:
         executor.set_unmapped_device_ids(_unmapped_ids)
 
-    twin_block = await build_twin_context(finding.devices, ws_client)
+    twin_block = await build_twin_context(
+        finding.devices, ws_client, netalertx_api_client
+    )
     if twin_block:
         initial_context += twin_block
 

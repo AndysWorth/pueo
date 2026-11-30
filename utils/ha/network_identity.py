@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, TYPE_CHECKING
 
 from utils.core.logging import get_logger
@@ -37,6 +37,9 @@ class DeviceTwin:
     integration: str  # domain of its config entry
     config_entry_id: str
     entity_states: list[dict]  # [{entity_id, state, last_changed}]
+    match_reason: str = field(
+        default=""
+    )  # serial | mac_cross | adjacent_mac | name_model | same_ip
 
 
 def _normalise_serial(value: str) -> str:
@@ -44,18 +47,45 @@ def _normalise_serial(value: str) -> str:
     return value.lower().replace(":", "")
 
 
+def _macs_adjacent(a: str, b: str) -> bool:
+    """True when a and b share the same OUI and their host parts differ by 1 or 2.
+
+    Inputs are normalised (12 hex chars, no colons/separators).
+    """
+    if len(a) != 12 or len(b) != 12:
+        return False
+    if a[:6] != b[:6]:  # different OUI
+        return False
+    try:
+        diff = abs(int(a[6:], 16) - int(b[6:], 16))
+        return 1 <= diff <= 2
+    except ValueError:
+        return False
+
+
+def _device_name(device: dict) -> str:
+    """Return the case-folded user-visible name for *device*."""
+    return (device.get("name_by_user") or device.get("name") or "").strip().lower()
+
+
 def find_device_twins(
     device: dict,
     device_registry: list[dict],
     entity_states: Optional[list[dict]] = None,
     config_entries: Optional[list[dict]] = None,
+    ip_by_device: Optional[dict] = None,
 ) -> list[DeviceTwin]:
     """Return other devices that share the same physical hardware as *device*.
 
-    Matching criteria (either is sufficient):
+    Matching criteria (any one is sufficient):
     - Normalised ``serial_number`` equality (strips colons, lowercases).
     - A MAC connection on one device equals the ``serial_number`` of the other
       (or vice-versa) after normalisation — the LIFX + Matter twin pattern.
+    - Adjacent MAC: same OUI, host bytes differ by 1–2, and both devices share
+      the same user-visible name.
+    - Same name + manufacturer + model, but only when exactly two devices in the
+      registry share that combination (uniqueness guard).
+    - Same IP via ``ip_by_device``, regardless of name.
 
     Name alone is never sufficient to count as a twin.  A device that shares the
     same config entry is excluded (it is a sibling, not a twin).
@@ -68,6 +98,7 @@ def find_device_twins(
         for t, v in device.get("connections", [])
         if t == "mac" and v
     }
+    source_name: str = _device_name(device)
 
     # Build lookup for config entry domain
     entry_domain: dict[str, str] = {}
@@ -85,6 +116,20 @@ def find_device_twins(
             eid = s.get("entity_id", "")
             if eid:
                 state_by_entity[eid] = s
+
+    # Pre-compute (name, manufacturer, model) counts for uniqueness guard (rule b).
+    # Count includes every device in the registry, including source itself.
+    _name_model_counts: dict[tuple, int] = {}
+    for d in device_registry:
+        nm_key = (
+            _device_name(d),
+            (d.get("manufacturer") or "").strip().lower(),
+            (d.get("model") or "").strip().lower(),
+        )
+        if nm_key[0]:  # name must be non-empty
+            _name_model_counts[nm_key] = _name_model_counts.get(nm_key, 0) + 1
+
+    source_ip: str = (ip_by_device or {}).get(source_id, "")
 
     twins: list[DeviceTwin] = []
     for other in device_registry:
@@ -104,14 +149,63 @@ def find_device_twins(
         }
 
         matched = False
+        match_reason = ""
+
+        # --- existing rules ---
         # Serial ↔ serial
         if source_serial and other_serial and source_serial == other_serial:
             matched = True
+            match_reason = "serial"
         # MAC ↔ serial cross-match (d0:73:d5:84:e4:05 ↔ D073D584E405)
         if not matched and source_serial and source_serial in other_macs:
             matched = True
+            match_reason = "mac_cross"
         if not matched and other_serial and other_serial in source_macs:
             matched = True
+            match_reason = "mac_cross"
+
+        # --- new rule (a): adjacent MAC + same name ---
+        if not matched and source_name and source_macs and other_macs:
+            other_name_cmp = _device_name(other)
+            if other_name_cmp and other_name_cmp == source_name:
+                for smac in source_macs:
+                    if matched:
+                        break
+                    for omac in other_macs:
+                        if _macs_adjacent(smac, omac):
+                            matched = True
+                            match_reason = "adjacent_mac"
+                            break
+
+        # --- new rule (b): same name + manufacturer + model (unique pair) ---
+        # Both manufacturer and model must be non-empty to avoid matching on name alone.
+        if not matched:
+            s_nm = (
+                source_name,
+                (device.get("manufacturer") or "").strip().lower(),
+                (device.get("model") or "").strip().lower(),
+            )
+            o_nm = (
+                _device_name(other),
+                (other.get("manufacturer") or "").strip().lower(),
+                (other.get("model") or "").strip().lower(),
+            )
+            if (
+                s_nm[0]
+                and s_nm[1]
+                and s_nm[2]
+                and s_nm == o_nm
+                and _name_model_counts.get(s_nm, 0) == 2
+            ):
+                matched = True
+                match_reason = "name_model"
+
+        # --- new rule (c): same IP via ip_by_device ---
+        if not matched and source_ip:
+            other_ip = (ip_by_device or {}).get(other_id, "")
+            if other_ip and other_ip == source_ip:
+                matched = True
+                match_reason = "same_ip"
 
         if not matched:
             continue
@@ -145,14 +239,17 @@ def find_device_twins(
                     }
                 )
 
-        other_name: str = other.get("name_by_user") or other.get("name") or other_id
+        other_name_disp: str = (
+            other.get("name_by_user") or other.get("name") or other_id
+        )
         twins.append(
             DeviceTwin(
                 device_id=other_id,
-                device_name=other_name,
+                device_name=other_name_disp,
                 integration=integration,
                 config_entry_id=config_entry_id,
                 entity_states=twin_entity_states,
+                match_reason=match_reason,
             )
         )
 

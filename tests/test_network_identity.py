@@ -489,6 +489,46 @@ class TestBuildPresenceContextNewPaths:
 
 
 # ---------------------------------------------------------------------------
+# _macs_adjacent helper
+# ---------------------------------------------------------------------------
+
+
+class TestMacsAdjacent:
+    """_macs_adjacent returns True iff same OUI and host bytes differ by 1 or 2."""
+
+    def test_differ_by_one(self):
+        from utils.ha.network_identity import _macs_adjacent
+
+        assert _macs_adjacent("50ba02a59cba", "50ba02a59cb9") is True
+
+    def test_differ_by_two(self):
+        from utils.ha.network_identity import _macs_adjacent
+
+        assert _macs_adjacent("50ba02a59cba", "50ba02a59cb8") is True
+
+    def test_differ_by_three(self):
+        from utils.ha.network_identity import _macs_adjacent
+
+        assert _macs_adjacent("50ba02a59cba", "50ba02a59cb7") is False
+
+    def test_identical(self):
+        from utils.ha.network_identity import _macs_adjacent
+
+        assert _macs_adjacent("50ba02a59cba", "50ba02a59cba") is False
+
+    def test_different_oui(self):
+        from utils.ha.network_identity import _macs_adjacent
+
+        # Same host bytes, different OUI → False
+        assert _macs_adjacent("50ba02a59cba", "50ba03a59cba") is False
+
+    def test_invalid_length(self):
+        from utils.ha.network_identity import _macs_adjacent
+
+        assert _macs_adjacent("aabbcc", "aabbccdd") is False
+
+
+# ---------------------------------------------------------------------------
 # find_device_twins
 # ---------------------------------------------------------------------------
 
@@ -603,6 +643,229 @@ class TestFindDeviceTwins:
         assert twins[0].integration == "matter"
         assert twins[0].config_entry_id == "entry-matter"
 
+    def test_match_reason_serial(self):
+        from utils.ha.network_identity import find_device_twins
+
+        source = self._reg_entry("dev-a", "Bulb", serial="SER123", entries=["e-a"])
+        other = self._reg_entry("dev-b", "Bulb", serial="ser123", entries=["e-b"])
+        twins = find_device_twins(source, [source, other])
+        assert twins[0].match_reason == "serial"
+
+    def test_match_reason_mac_cross(self):
+        from utils.ha.network_identity import find_device_twins
+
+        source = self._reg_entry(
+            "dev-lifx",
+            "Candle 1",
+            connections=[["mac", "d0:73:d5:84:e4:05"]],
+            entries=["entry-lifx"],
+        )
+        other = self._reg_entry(
+            "dev-matter", "Candle 1", serial="D073D584E405", entries=["entry-matter"]
+        )
+        twins = find_device_twins(source, [source, other])
+        assert twins[0].match_reason == "mac_cross"
+
+
+# ---------------------------------------------------------------------------
+# TestFindDeviceTwinsNewRules — adjacent MAC, name+model, same IP
+# ---------------------------------------------------------------------------
+
+
+class TestFindDeviceTwinsNewRules:
+    """New twin match rules: adjacent MAC, same name+model, same IP."""
+
+    def _dev(
+        self,
+        device_id: str,
+        name: str = "",
+        macs: list[str] | None = None,
+        entries: list[str] | None = None,
+        manufacturer: str = "",
+        model: str = "",
+        serial: str = "",
+    ) -> dict:
+        connections = [["mac", m] for m in (macs or [])]
+        return {
+            "id": device_id,
+            "name": name,
+            "serial_number": serial,
+            "manufacturer": manufacturer,
+            "model": model,
+            "connections": connections,
+            "config_entries": entries or [],
+        }
+
+    # -- GoogVision fixture --
+
+    def _googvision_registry(self):
+        """Three GoogVision registrations: dlna, androidtv_remote, cast (no MAC)."""
+        dlna = self._dev(
+            "dev-dlna",
+            name="GoogVision",
+            macs=["50:ba:02:a5:9c:ba"],
+            entries=["e-dlna"],
+            manufacturer="Hisense",
+            model="SmartTV 4K FFM",
+        )
+        atv = self._dev(
+            "dev-atv",
+            name="GoogVision",
+            macs=["50:ba:02:a5:9c:b9"],
+            entries=["e-atv"],
+            manufacturer="Hisense",
+            model="SmartTV 4K FFM",
+        )
+        cast = self._dev(
+            "dev-cast",
+            name="GoogVision",
+            entries=["e-cast"],
+            manufacturer="Hisense",
+            model="SmartTV 4K FFM",
+        )
+        return dlna, atv, cast
+
+    def test_googvision_dlna_twin_is_atv(self):
+        """dlna (…:ba) and androidtv_remote (…:b9) are adjacent-MAC twins."""
+        from utils.ha.network_identity import find_device_twins
+
+        dlna, atv, cast = self._googvision_registry()
+        twins = find_device_twins(dlna, [dlna, atv, cast])
+        twin_ids = {t.device_id for t in twins}
+        assert "dev-atv" in twin_ids
+        assert "dev-cast" not in twin_ids  # cast: no MAC + 3-way name+model guard
+
+    def test_googvision_atv_twin_is_dlna(self):
+        from utils.ha.network_identity import find_device_twins
+
+        dlna, atv, cast = self._googvision_registry()
+        twins = find_device_twins(atv, [dlna, atv, cast])
+        twin_ids = {t.device_id for t in twins}
+        assert "dev-dlna" in twin_ids
+        assert "dev-cast" not in twin_ids
+
+    def test_googvision_adjacent_mac_match_reason(self):
+        from utils.ha.network_identity import find_device_twins
+
+        dlna, atv, cast = self._googvision_registry()
+        twins = find_device_twins(dlna, [dlna, atv, cast])
+        atv_twin = next(t for t in twins if t.device_id == "dev-atv")
+        assert atv_twin.match_reason == "adjacent_mac"
+
+    def test_name_model_guard_blocks_three_device_match(self):
+        """When 3 devices share name+model, rule (b) never fires."""
+        from utils.ha.network_identity import find_device_twins
+
+        _, _, cast = self._googvision_registry()
+        dlna, atv, _ = self._googvision_registry()
+        # Remove MACs from both so only rule (b) could fire
+        dlna_no_mac = dict(dlna, connections=[])
+        atv_no_mac = dict(atv, connections=[])
+        twins = find_device_twins(dlna_no_mac, [dlna_no_mac, atv_no_mac, cast])
+        assert twins == []
+
+    # -- rule (b): name+model unique pair --
+
+    def test_name_model_unique_pair_matches(self):
+        """Exactly 2 devices with same name+manufacturer+model → rule (b) fires."""
+        from utils.ha.network_identity import find_device_twins
+
+        a = self._dev(
+            "dev-a",
+            name="Projector",
+            entries=["e-a"],
+            manufacturer="Epson",
+            model="EB-2250U",
+        )
+        b = self._dev(
+            "dev-b",
+            name="Projector",
+            entries=["e-b"],
+            manufacturer="Epson",
+            model="EB-2250U",
+        )
+        twins = find_device_twins(a, [a, b])
+        assert len(twins) == 1
+        assert twins[0].device_id == "dev-b"
+        assert twins[0].match_reason == "name_model"
+
+    def test_name_model_requires_non_empty_name(self):
+        """An empty name must not trigger rule (b) even if model matches."""
+        from utils.ha.network_identity import find_device_twins
+
+        a = self._dev("dev-a", name="", entries=["e-a"], model="EB-2250U")
+        b = self._dev("dev-b", name="", entries=["e-b"], model="EB-2250U")
+        twins = find_device_twins(a, [a, b])
+        assert twins == []
+
+    # -- rule (a) negatives --
+
+    def test_adjacent_mac_distant_diff_no_match(self):
+        """MACs with same OUI but diff > 2 → no adjacent_mac match."""
+        from utils.ha.network_identity import find_device_twins
+
+        a = self._dev("dev-a", name="TV", macs=["50:ba:02:a5:9c:ba"], entries=["e-a"])
+        b = self._dev(
+            "dev-b", name="TV", macs=["50:ba:02:a5:9c:b0"], entries=["e-b"]
+        )  # diff = 10
+        twins = find_device_twins(a, [a, b])
+        assert twins == []
+
+    def test_adjacent_mac_different_oui_no_match(self):
+        """MACs with adjacent host bytes but different OUIs → no match."""
+        from utils.ha.network_identity import find_device_twins
+
+        a = self._dev("dev-a", name="TV", macs=["50:ba:02:a5:9c:ba"], entries=["e-a"])
+        b = self._dev(
+            "dev-b", name="TV", macs=["50:ba:03:a5:9c:b9"], entries=["e-b"]
+        )  # OUI differs at byte 3
+        twins = find_device_twins(a, [a, b])
+        assert twins == []
+
+    def test_adjacent_mac_different_name_no_match(self):
+        """Adjacent MACs but different names → no adjacent_mac match."""
+        from utils.ha.network_identity import find_device_twins
+
+        a = self._dev(
+            "dev-a", name="TV One", macs=["50:ba:02:a5:9c:ba"], entries=["e-a"]
+        )
+        b = self._dev(
+            "dev-b", name="TV Two", macs=["50:ba:02:a5:9c:b9"], entries=["e-b"]
+        )
+        twins = find_device_twins(a, [a, b])
+        assert twins == []
+
+    # -- rule (c): same IP --
+
+    def test_same_ip_matches(self):
+        """Two devices mapping to the same IP via ip_by_device are twins."""
+        from utils.ha.network_identity import find_device_twins
+
+        a = self._dev("dev-a", entries=["e-a"])
+        b = self._dev("dev-b", entries=["e-b"])
+        ip_map = {"dev-a": "192.168.1.50", "dev-b": "192.168.1.50"}
+        twins = find_device_twins(a, [a, b], ip_by_device=ip_map)
+        assert len(twins) == 1
+        assert twins[0].device_id == "dev-b"
+        assert twins[0].match_reason == "same_ip"
+
+    def test_different_ips_no_match(self):
+        from utils.ha.network_identity import find_device_twins
+
+        a = self._dev("dev-a", entries=["e-a"])
+        b = self._dev("dev-b", entries=["e-b"])
+        ip_map = {"dev-a": "192.168.1.50", "dev-b": "192.168.1.51"}
+        twins = find_device_twins(a, [a, b], ip_by_device=ip_map)
+        assert twins == []
+
+    def test_no_ip_map_no_same_ip_match(self):
+        from utils.ha.network_identity import find_device_twins
+
+        a = self._dev("dev-a", entries=["e-a"])
+        b = self._dev("dev-b", entries=["e-b"])
+        twins = find_device_twins(a, [a, b])
+        assert twins == []
+
 
 # ---------------------------------------------------------------------------
 # build_twin_context
@@ -698,3 +961,45 @@ class TestBuildTwinContext:
 
         result = asyncio.run(build_twin_context([], None))
         assert result == ""
+
+    def test_adjacent_mac_twin_found_via_build_twin_context(self):
+        """build_twin_context surfaces adjacent-MAC twins (GoogVision pattern)."""
+        import asyncio
+        from utils.ha.device_availability_investigation import build_twin_context
+
+        dlna = {
+            "id": "dev-dlna",
+            "name": "GoogVision",
+            "serial_number": "",
+            "manufacturer": "Hisense",
+            "model": "SmartTV 4K FFM",
+            "connections": [["mac", "50:ba:02:a5:9c:ba"]],
+            "config_entries": ["e-dlna"],
+        }
+        atv = {
+            "id": "dev-atv",
+            "name": "GoogVision",
+            "serial_number": "",
+            "manufacturer": "Hisense",
+            "model": "SmartTV 4K FFM",
+            "connections": [["mac", "50:ba:02:a5:9c:b9"]],
+            "config_entries": ["e-atv"],
+        }
+        states = [
+            {
+                "entity_id": "media_player.googvision",
+                "state": "off",
+                "last_changed": "2026-11-30T04:29:27Z",
+            }
+        ]
+        entity_reg = [{"entity_id": "media_player.googvision", "device_id": "dev-atv"}]
+        all_entries = [
+            {"entry_id": "e-dlna", "domain": "dlna_dmr"},
+            {"entry_id": "e-atv", "domain": "androidtv_remote"},
+        ]
+        ws = self._make_ws([dlna, atv], all_entries, states, entity_reg)
+        devices = [{"device_id": "dev-dlna", "name": "GoogVision", "entity_ids": []}]
+        result = asyncio.run(build_twin_context(devices, ws))
+        assert "Same device via other integrations" in result
+        assert "androidtv_remote" in result
+        assert "off" in result
