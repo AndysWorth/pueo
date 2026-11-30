@@ -715,12 +715,31 @@ def _derive_loop_call_options(model_name: str) -> ModelCallOptions:
 # GLM template: HTTP 500 "incomplete GLM tool call: XML syntax error …").  The
 # request itself is valid, so the call is retried this many times per session.
 _MAX_MALFORMED_TOOL_CALL_RETRIES = 2
+# Per-session cap on retries triggered by host-sleep interruption (applies to both
+# asyncio.TimeoutError and network connection errors detected during sleep).
+_MAX_SLEEP_RETRIES = 2
 
 
 def _is_malformed_tool_call_error(exc: BaseException) -> bool:
     """True when the LLM server failed to parse the model's generated tool call."""
     text = str(exc).lower()
     return "tool call" in text and ("incomplete" in text or "syntax error" in text)
+
+
+def _is_sleep_connection_error(exc: BaseException) -> bool:
+    """True when the exception is an httpx network error that a host sleep can cause.
+
+    When the Mac wakes from sleep the in-flight HTTP connection to Ollama is
+    typically broken; httpx raises ReadError or RemoteProtocolError rather than
+    raising asyncio.TimeoutError.  Catching these here lets the sleep-retry path
+    also handle mid-transfer connection drops.
+    """
+    try:
+        import httpx
+
+        return isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError))
+    except ImportError:  # nosec B110
+        return False
 
 
 class AgentLoop:
@@ -1868,7 +1887,7 @@ class AgentLoop:
         _pending_nudges: list[str] = []  # nudges injected before the next LLM call
         _call_seq = 0
         _cache_only_streak = 0  # consecutive LLM iterations where every call was cached
-        _sleep_retry_done = False  # allow at most one sleep-retry per session
+        _sleep_retry_count = 0  # sleep-interrupted retries used this session
         _malformed_retries = 0  # server rejected the model's own tool call
         # Failed-terminal-call tracking: a failed finish doesn't consume budget and
         # gets a retry; identical failure args twice → outcome "finish_invalid".
@@ -1964,14 +1983,18 @@ class AgentLoop:
                 _slept = host_sleep_seconds(
                     _t0_wall, _t0, time.time(), time.monotonic()
                 )
-                if _slept >= HOST_SLEEP_THRESHOLD_SECONDS and not _sleep_retry_done:
-                    _sleep_retry_done = True
+                if (
+                    _slept >= HOST_SLEEP_THRESHOLD_SECONDS
+                    and _sleep_retry_count < _MAX_SLEEP_RETRIES
+                ):
+                    _sleep_retry_count += 1
                     log.info(
-                        "llm_call_retry_after_sleep",
+                        "agent_loop_call_retried_after_sleep",
                         slept_s=round(_slept, 1),
                         timeout_seconds=round(per_call_secs, 1),
+                        retry=_sleep_retry_count,
                     )
-                    continue  # retry this LLM call once
+                    continue  # retry this LLM call (up to _MAX_SLEEP_RETRIES times)
                 if _slept >= HOST_SLEEP_THRESHOLD_SECONDS:
                     self._stuck_reason = "host_sleep"
                 log.warning(
@@ -1996,6 +2019,30 @@ class AgentLoop:
                         error=str(_call_exc)[:200],
                     )
                     continue
+                # A connection drop from Ollama (httpx.ReadError / RemoteProtocolError)
+                # during host sleep is treated the same as a timeout — retry up to
+                # _MAX_SLEEP_RETRIES times without counting against the tool budget.
+                if (
+                    _is_sleep_connection_error(_call_exc)
+                    and _sleep_retry_count < _MAX_SLEEP_RETRIES
+                ):
+                    from utils.system.sleep_guard import (
+                        HOST_SLEEP_THRESHOLD_SECONDS,
+                        host_sleep_seconds,
+                    )
+
+                    _slept = host_sleep_seconds(
+                        _t0_wall, _t0, time.time(), time.monotonic()
+                    )
+                    if _slept >= HOST_SLEEP_THRESHOLD_SECONDS:
+                        _sleep_retry_count += 1
+                        log.info(
+                            "agent_loop_call_retried_after_sleep",
+                            slept_s=round(_slept, 1),
+                            error=type(_call_exc).__name__,
+                            retry=_sleep_retry_count,
+                        )
+                        continue
                 raise
             _latency_ms = (time.monotonic() - _t0) * 1000.0
             if self._on_llm_call_done is not None:
