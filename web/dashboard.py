@@ -2779,9 +2779,20 @@ async def approve(nid: str, request: Request = None) -> RedirectResponse:  # typ
                 )
 
         if card_type == CARD_TYPE_DEVICE_RECURRING:
-            # "Expected — stop investigating": suppress as a Known Issue and dismiss.
+            # "Routine — stop alerting": mark the device as routine and acknowledge.
             suppression_key = payload.get("suppression_key", "")
             device_name = payload.get("device_name", "device")
+            device_id = payload.get("device_id", "")
+            domain_ = payload.get("domain", "")
+            if device_id:
+                from utils.ha.device_availability import mark_routine as _mark_routine
+
+                _routine_devs = [
+                    {"device_id": device_id, "name": device_name, "domain": domain_}
+                ]
+                await asyncio.to_thread(
+                    _mark_routine, DB_PATH, _routine_devs, nid, "user"
+                )
             if suppression_key:
                 from utils.hitl.hitl_tracker import mark_card_acknowledged as _mk_ack
 
@@ -2789,7 +2800,7 @@ async def approve(nid: str, request: Request = None) -> RedirectResponse:  # typ
                     _hitl_write,
                     _mk_ack,
                     suppression_key,
-                    f"{device_name} recurring offline — expected, stop investigating",
+                    f"{device_name} routine offline — stop alerting",
                 )
             (watch_dir / f"{nid}.approved").touch()
             return RedirectResponse(url="/queue", status_code=303)
@@ -3457,6 +3468,42 @@ async def turned_off(nid: str, request: Request) -> RedirectResponse:
     return RedirectResponse(url=_verdict_return_url(form), status_code=303)
 
 
+@app.post("/routine/{nid}")
+async def mark_device_routine_from_card(nid: str) -> RedirectResponse:
+    """Mark devices on a device_offline card as routine-offline.
+
+    Similar to /off but permanent: Pueo never re-arms them and will only alert
+    again when an outage exceeds the escalation threshold.
+    """
+    from utils.ha.device_availability import mark_routine
+    from utils.hitl.hitl_tracker import mark_card_resolved
+
+    watch_dir = Path(NOTIFY_WATCH_DIR)
+    json_path = watch_dir / f"{nid}.json"
+    if json_path.exists() and _status(nid, watch_dir) == "PENDING":
+        data = json.loads(json_path.read_text())
+        payload = data.get("payload", {})
+        devices = [d for d in payload.get("devices", []) if isinstance(d, dict)]
+        if payload.get("card_type") == "device_offline" and devices:
+            await asyncio.to_thread(mark_routine, DB_PATH, devices, nid, "user")
+            suppression_key = payload.get("suppression_key", "")
+            if suppression_key:
+                await asyncio.to_thread(
+                    _hitl_write, mark_card_resolved, suppression_key
+                )
+            (watch_dir / f"{nid}.approved").touch()
+    return RedirectResponse(url="/queue", status_code=303)
+
+
+@app.post("/routine/{device_id}/unmark")
+async def unmark_device_routine(device_id: str) -> RedirectResponse:
+    """Remove a routine marker so Pueo resumes normal alerting for this device."""
+    from utils.ha.device_availability import unmark_routine
+
+    await asyncio.to_thread(unmark_routine, DB_PATH, device_id)
+    return RedirectResponse(url="/settings", status_code=303)
+
+
 @app.post("/chat/right/{episode_id}")
 async def chat_right(episode_id: str, request: Request) -> JSONResponse:
     """Mark a chat session outcome as success and trigger distillation (S4b).
@@ -4054,6 +4101,41 @@ async def timeline_detail(request: Request, event_id: int) -> HTMLResponse:
     )
 
 
+def _load_routine_devices(db_path: str) -> list[dict]:
+    """Return a list of {device_id, ts, source} dicts for the Settings routine table."""
+    import sqlite3 as _sq
+
+    from utils.ha.device_availability import _ROUTINE_PREFIX, load_snapshot
+
+    try:
+        with _sq.connect(db_path) as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM user_prefs WHERE key LIKE ?",
+                (_ROUTINE_PREFIX + "%",),
+            ).fetchall()
+            snap = load_snapshot(conn)
+    except Exception:  # nosec B110
+        return []
+    result = []
+    for key, val in rows:
+        device_id = key[len(_ROUTINE_PREFIX) :]
+        try:
+            meta = json.loads(val)
+        except Exception:  # nosec B110
+            meta = {}
+        snap_entry = snap.get(device_id, {})
+        result.append(
+            {
+                "device_id": device_id,
+                "ts": meta.get("ts", 0),
+                "source": meta.get("source", ""),
+                "nid": meta.get("nid", ""),
+                "name": snap_entry.get("name", device_id),
+            }
+        )
+    return sorted(result, key=lambda d: d.get("name", ""))
+
+
 def _build_companion_status(profile: Any, cfg: Any) -> list[Any]:
     """Return a list of companion dicts for the Settings UI companion card."""
     from utils.ha.companion_setup import COMPANION_DOMAINS
@@ -4192,6 +4274,8 @@ async def settings_tab(request: Request) -> HTMLResponse:
     else:
         sleep_guard_status = "inactive"
 
+    routine_devices = await asyncio.to_thread(_load_routine_devices, _config.DB_PATH)
+
     return templates.TemplateResponse(
         request,
         "settings.html",
@@ -4212,6 +4296,7 @@ async def settings_tab(request: Request) -> HTMLResponse:
                     for m in sorted(available, key=lambda m: m.size_gb, reverse=True)
                 ],
             },
+            "routine_devices": routine_devices,
         },
     )
 
