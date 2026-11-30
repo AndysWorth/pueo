@@ -1669,6 +1669,9 @@ async def supervisor_main(config_path: Path) -> None:
                         _gl_wd("main").info(
                             "host_sleep_detected", slept_s=round(_slept, 1)
                         )
+                        from utils.agent.supervisor import record_host_sleep
+
+                        record_host_sleep(now)
                     else:
                         _gl_wd("main").info(
                             "ha_event_subscriber_reconnect_catchup",

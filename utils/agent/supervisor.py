@@ -15,6 +15,15 @@ log = get_logger("supervisor")
 
 _BACKOFF_START = 2.0
 _BACKOFF_CAP = 300.0
+_HEALTHY_RUN_RESET_SECONDS = (
+    600.0  # reset backoff after a run lasting at least this long
+)
+_SLEEP_CRASH_WINDOW_SECONDS = (
+    60.0  # ConnectionLost within this window of a host sleep → WARN
+)
+
+# Wall-clock time of the most recent detected host sleep (0 = never seen).
+_last_host_sleep_at: float = 0.0
 
 # Shared event bus — kept for backward compatibility; SSE subscribers use the fan-out below.
 event_bus: asyncio.Queue = asyncio.Queue(maxsize=1000)
@@ -218,6 +227,17 @@ def publish_chat_event(event: dict) -> None:
             pass
 
 
+def record_host_sleep(t: float | None = None) -> None:
+    """Record that the host just woke from sleep.  Called by main.py's dispatcher."""
+    global _last_host_sleep_at
+    _last_host_sleep_at = t if t is not None else time.time()
+
+
+def _is_connection_lost(exc: BaseException) -> bool:
+    """Return True when *exc* looks like a keepalive / transport-drop ConnectionLost."""
+    return type(exc).__name__ == "ConnectionLost" or "Connection lost" in str(exc)
+
+
 def set_supervisor_instance(sv: "LoopSupervisor") -> None:
     """Register the running supervisor so the dashboard can query loop statuses."""
     global _supervisor_instance
@@ -352,6 +372,7 @@ class LoopSupervisor:
             status.last_run = time.time()
             status.last_error = ""
             self._emit(name)
+            _iter_start = time.time()
             try:
                 await coro_factory()
                 break  # Clean return — daemon loops normally run forever
@@ -370,9 +391,13 @@ class LoopSupervisor:
                 self._emit(name)
                 return
             except Exception as exc:
+                _ran_seconds = time.time() - _iter_start
                 status.error_count += 1
                 status.last_error = str(exc)
                 status.status = "error"
+                # Reset backoff when the loop ran healthily for a long time before crashing.
+                if _ran_seconds >= _HEALTHY_RUN_RESET_SECONDS:
+                    delay = self._backoff_start
                 status.next_run = time.time() + delay
                 self._emit(name)
                 _is_transport_drop = False
@@ -381,13 +406,20 @@ class LoopSupervisor:
                         is_ssh_transport_update_in_progress,
                     )
 
-                    if is_ssh_transport_update_in_progress() and (
-                        type(exc).__name__ == "ConnectionLost"
-                        or "Connection lost" in str(exc)
+                    if is_ssh_transport_update_in_progress() and _is_connection_lost(
+                        exc
                     ):
                         _is_transport_drop = True
                 except Exception:  # nosec B110
                     pass
+                # ConnectionLost within the sleep-wakeup window is a benign keepalive
+                # drop caused by the host sleeping — log at WARN, not ERROR.
+                _is_sleep_drop = (
+                    not _is_transport_drop
+                    and _is_connection_lost(exc)
+                    and (time.time() - _last_host_sleep_at)
+                    < _SLEEP_CRASH_WINDOW_SECONDS
+                )
                 if _is_transport_drop:
                     log.info(
                         "expected_transport_drop",
@@ -396,6 +428,32 @@ class LoopSupervisor:
                         detail="SSH add-on restarting during update — connection drop is expected",
                         restart_in=delay,
                     )
+                elif _is_sleep_drop:
+                    log.warning(
+                        "loop_crashed",
+                        loop=name,
+                        exc_type=type(exc).__name__,
+                        error=str(exc),
+                        restart_in=delay,
+                        cause="host_sleep",
+                    )
+                    try:
+                        from utils.core.timeline import write_timeline_event
+
+                        write_timeline_event(
+                            "WARN",
+                            "loop_crash",
+                            f"Loop '{name}' dropped after host sleep — restarting in {delay:.0f}s: {type(exc).__name__}: {exc}",
+                            {
+                                "loop": name,
+                                "exc_type": type(exc).__name__,
+                                "error": str(exc),
+                                "restart_in": delay,
+                                "cause": "host_sleep",
+                            },
+                        )
+                    except Exception:  # nosec B110
+                        pass
                 else:
                     log.error(
                         "loop_crashed",
