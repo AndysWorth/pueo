@@ -214,3 +214,33 @@ asynchronously from the work queue.
 - `web/dashboard.py` — `/keep-watching/` endpoint, `device_recurring` approve handler, `/off/{nid}` disarm
 - `web/templates/index.html` — `device_recurring` card rendering, "I turned these off" button
 - `tests/test_device_availability.py`
+
+---
+
+## Amendments
+
+### #1336 — Stuck `alerted=True` after backoff + recurrence gate ignores Pueo-fixed episodes (2026-11-30)
+
+**Bug 1 — Stuck `alerted=True`:** When a backoff-suppressed poll re-detected the device,
+it saved `alerted=True` to the snapshot before the backoff check, then hit `continue`
+without calling `_mark_investigated`. Once the backoff expired, `alerted=True` in the
+prior snapshot caused `evaluate_device_availability` to skip the device at the
+`if ds.alerted: continue` guard — permanently, until the device came back online or the
+snapshot was manually reset.
+
+**Fix:** In the backoff branch of `poll_device_availability` (after
+`if not should_send_card(conn, backoff_key)`), call
+`await asyncio.to_thread(_mark_investigated, _db, finding, card_key, False)` before
+`continue`. This resets `alerted=False` for each device in the finding, keeping the
+device re-armable throughout the backoff window. When the backoff expires the next poll
+re-detects the device fresh and launches a new investigation.
+
+**Bug 2 — Recurrence gate ignores Pueo-fixed episodes:** `count_self_recovered_in_window`
+counted only `self_recovered=True` episodes. A device Pueo repeatedly fixed had
+`self_recovered=False` on every episode and never reached the `device_recurring` card.
+
+**Fix:** Added `count_episodes_in_window(episodes, device_id, now, window_days)` that
+counts all episodes in the window regardless of `self_recovered`. The recurrence gate now
+triggers when `self_count >= threshold OR total_count >= threshold`. The initial context
+message in the recurrence investigation describes the episode mix (self-recovered,
+Pueo-investigated, or both).

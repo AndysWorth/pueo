@@ -713,6 +713,19 @@ def count_self_recovered_in_window(
     )
 
 
+def count_episodes_in_window(
+    episodes: dict,
+    device_id: str,
+    now: float,
+    window_days: int,
+) -> int:
+    """Count all offline episodes for device_id within window_days, regardless of cause."""
+    cutoff = now - window_days * 86400
+    return sum(
+        1 for e in episodes.get(device_id, []) if e.get("recovered_at", 0) >= cutoff
+    )
+
+
 def build_recurrence_fact(
     device_name: str,
     domain: str,
@@ -1149,6 +1162,13 @@ async def poll_device_availability(
                             "device_offline_backoff",
                             config_entry_id=finding.config_entry_id,
                         )
+                        # Reset alerted so the device is re-detected once the backoff
+                        # expires.  Without this, the next poll re-sets alerted=True in
+                        # the snapshot before the backoff is checked, leaving the device
+                        # permanently stuck after the 30-min window ends.
+                        await asyncio.to_thread(
+                            _mark_investigated, _db, finding, card_key, False
+                        )
                         continue
 
                 # Build a human-readable summary for the timeline.
@@ -1199,10 +1219,20 @@ async def poll_device_availability(
                         now,
                         _cfg.DEVICE_RECURRENCE_WINDOW_DAYS,
                     )
-                    if _self_count >= _cfg.DEVICE_RECURRENCE_COUNT:
+                    _total_count = count_episodes_in_window(
+                        episodes_blob,
+                        _dev_id,
+                        now,
+                        _cfg.DEVICE_RECURRENCE_WINDOW_DAYS,
+                    )
+                    if (
+                        _self_count >= _cfg.DEVICE_RECURRENCE_COUNT
+                        or _total_count >= _cfg.DEVICE_RECURRENCE_COUNT
+                    ):
                         _recurrence_triggered = True
                         _recurring_device = _dev
-                        _recurring_count = _self_count
+                        _recurring_self_count = _self_count
+                        _recurring_count = _total_count
                         break
 
                 if _recurrence_triggered:
@@ -1211,11 +1241,28 @@ async def poll_device_availability(
                         _can_send_recurring = should_send_card(conn, _rec_card_key)
                     if _can_send_recurring:
                         _rec_name = _recurring_device["name"]
-                        _rec_msg = (
-                            f"{_rec_name} ({finding.domain}) has gone offline and"
-                            f" self-recovered {_recurring_count}× in"
-                            f" {_cfg.DEVICE_RECURRENCE_WINDOW_DAYS} days."
-                        )
+                        _rec_pueo_count = _recurring_count - _recurring_self_count
+                        if _rec_pueo_count == 0:
+                            _rec_msg = (
+                                f"{_rec_name} ({finding.domain}) has gone offline and"
+                                f" self-recovered {_recurring_count}× in"
+                                f" {_cfg.DEVICE_RECURRENCE_WINDOW_DAYS} days."
+                            )
+                        elif _recurring_self_count == 0:
+                            _rec_msg = (
+                                f"{_rec_name} ({finding.domain}) has gone offline"
+                                f" {_recurring_count}× in"
+                                f" {_cfg.DEVICE_RECURRENCE_WINDOW_DAYS} days;"
+                                f" Pueo investigated each time but it kept recurring."
+                            )
+                        else:
+                            _rec_msg = (
+                                f"{_rec_name} ({finding.domain}) has gone offline"
+                                f" {_recurring_count}× in"
+                                f" {_cfg.DEVICE_RECURRENCE_WINDOW_DAYS} days"
+                                f" ({_recurring_self_count} self-recovered,"
+                                f" {_rec_pueo_count} Pueo-investigated)."
+                            )
                         await asyncio.to_thread(
                             write_timeline_event,
                             "INFO",
