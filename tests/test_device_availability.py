@@ -6613,3 +6613,167 @@ class TestRecordEpisodePueoActed:
         )
         reloaded = json.loads(json.dumps(episodes))
         assert reloaded["dev1"][0].get("pueo_acted") is True
+
+
+class TestPueoActedNotSelfRecovered:
+    """Recovery: pueo_acted=True must never produce self_recovered=True."""
+
+    def _arm_alerted(self, db: str):
+        """Arm dev-A with alerted=True and investigated=True (card was sent)."""
+        snap = {
+            "dev-A": {
+                "last_online_ts": _NOW - 3600.0,
+                "alerted": True,
+                "investigated": True,
+                "offline_since": _NOW,
+                "pueo_acted": True,
+            }
+        }
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                ("device_availability:state", json.dumps(snap)),
+            )
+
+    def _run_poll_to_recovery(self, db, ws, monkeypatch, now):
+        import utils.ha.device_availability as da_mod
+        import utils.core.timeline as _tl_mod
+
+        timeline_calls: list = []
+
+        async def _fake_investigate(finding, **_):
+            return False, False
+
+        def _fake_timeline(level, source, msg, payload=None):
+            timeline_calls.append((level, msg))
+
+        monkeypatch.setattr(
+            da_mod, "get_work_queue_or_none", lambda: None, raising=False
+        )
+        monkeypatch.setattr(
+            da_mod, "_run_device_availability_investigation", _fake_investigate
+        )
+        monkeypatch.setattr(_tl_mod, "write_timeline_event", _fake_timeline)
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = now
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db)
+                )
+            )
+
+    def test_recovery_with_pueo_acted_is_not_self_recovered(
+        self, tmp_path, monkeypatch
+    ):
+        """An episode where Pueo acted should not be recorded as self_recovered."""
+        from utils.ha.device_availability import load_episodes
+
+        db = _make_poll_db(tmp_path)
+        self._arm_alerted(db)
+
+        # Second poll: device is online → triggers recovery branch
+        ws = _make_online_ws()
+        self._run_poll_to_recovery(db, ws, monkeypatch, _NOW + 3700.0)
+
+        with sqlite3.connect(db) as conn:
+            eps = load_episodes(conn)
+        ep_list = eps.get("dev-A", [])
+        assert ep_list, "No episodes recorded"
+        ep = ep_list[-1]
+        assert (
+            ep.get("self_recovered") is not True
+        ), "Episode should not be self_recovered when pueo_acted=True"
+        assert ep.get("pueo_acted") is True
+
+
+class TestStaleInvestigationGuard:
+    """_investigate_coro: skip investigation when device recovered before session starts."""
+
+    def _arm_new_offline(self, db: str):
+        """Put dev-A in alerted=False state so the poll sees a new offline finding."""
+        snap = {
+            "dev-A": {
+                "last_online_ts": _NOW - 3600.0,
+                "alerted": False,
+                "offline_since": _NOW,
+            }
+        }
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                ("device_availability:state", json.dumps(snap)),
+            )
+
+    def _run_poll(self, db, ws, monkeypatch, now):
+        import utils.ha.device_availability as da_mod
+        import utils.core.timeline as _tl_mod
+
+        investigations: list = []
+        timeline_calls: list = []
+
+        async def _fake_investigate(finding, **_):
+            investigations.append(finding)
+            return False, False
+
+        def _fake_timeline(level, source, msg, payload=None):
+            timeline_calls.append((level, msg))
+
+        monkeypatch.setattr(
+            da_mod, "get_work_queue_or_none", lambda: None, raising=False
+        )
+        monkeypatch.setattr(
+            da_mod, "_run_device_availability_investigation", _fake_investigate
+        )
+        monkeypatch.setattr(_tl_mod, "write_timeline_event", _fake_timeline)
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = now
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db)
+                )
+            )
+        return investigations, timeline_calls
+
+    def test_investigation_skipped_when_device_recovered_before_session(
+        self, tmp_path, monkeypatch
+    ):
+        """When entity is online at investigation time, skip the LLM session."""
+        db = _make_poll_db(tmp_path)
+        self._arm_new_offline(db)
+
+        # Offline at detection time, online when coro runs (get_states returns online).
+        # Use the same ws for both phases; since we monkeypatch _run_device_availability_
+        # investigation and the coro calls get_states() first, we can track call order.
+        # Build a ws where get_states() returns online (coro will see online and skip).
+        ws = _make_offline_ws()
+        # Override get_states to return online state on subsequent calls
+        call_count = [0]
+        original_states = list(ws._states)
+        online_state = [_state("water_heater.hp", "on")]
+
+        async def _patched_get_states():
+            call_count[0] += 1
+            # First call: poll detection (offline); subsequent: coro check (online)
+            if call_count[0] == 1:
+                return original_states
+            return online_state
+
+        ws.get_states = _patched_get_states
+
+        investigations, _ = self._run_poll(db, ws, monkeypatch, _NOW + 700.0)
+        assert (
+            investigations == []
+        ), "Investigation should be skipped when device recovered before session"
+
+    def test_investigation_runs_when_still_offline_at_session_start(
+        self, tmp_path, monkeypatch
+    ):
+        """Investigation runs normally when device is still offline at session start."""
+        db = _make_poll_db(tmp_path)
+        self._arm_new_offline(db)
+        ws = _make_offline_ws()
+
+        investigations, _ = self._run_poll(db, ws, monkeypatch, _NOW + 700.0)
+        assert len(investigations) == 1

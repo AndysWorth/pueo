@@ -2947,6 +2947,17 @@ class ToolExecutor:
         suffix = f" (+{len(entity_ids) - 3} more)" if len(entity_ids) > 3 else ""
         return "still unavailable after reload: " + ", ".join(pairs) + suffix
 
+    async def _subject_device_entity_ids(self) -> list[str]:
+        """Return entity ids for all subject devices from the device-availability finding."""
+        finding = self._device_availability_finding
+        if finding is None:
+            return []
+        return [
+            eid
+            for dev in getattr(finding, "devices", [])
+            for eid in (dev.get("entity_ids") or [])
+        ]
+
     async def _reload_integration(
         self, domain_or_entry_id: str, reason: str
     ) -> ToolResult:
@@ -2975,6 +2986,41 @@ class ToolExecutor:
                 error=ambig_error
                 or f"No config entry found for {domain_or_entry_id!r}",
             )
+
+        # Stale-finding guard: if every subject-device entity is already online,
+        # a reload would only disrupt the now-working integration.
+        if (
+            self._ws_client is not None
+            and self._device_availability_finding is not None
+        ):
+            _subject_eids = await self._subject_device_entity_ids()
+            if _subject_eids:
+                try:
+                    _live = await self._ws_client.get_states()
+                    _live_by_id = {s["entity_id"]: s for s in _live}
+                    _not_real = frozenset({"unavailable", "unknown"})
+                    if all(
+                        _live_by_id.get(eid, {}).get("state", "") not in _not_real
+                        for eid in _subject_eids
+                    ):
+                        _recovered_at = max(
+                            (
+                                _live_by_id[eid].get("last_changed", "")
+                                for eid in _subject_eids
+                                if eid in _live_by_id
+                            ),
+                            default="",
+                        )
+                        return ToolResult(
+                            tool_name="reload_integration",
+                            success=False,
+                            output="",
+                            error=(
+                                f"device recovered at {_recovered_at}; reload not needed"
+                            ),
+                        )
+                except Exception:  # nosec B110
+                    pass
 
         from utils.agent.autonomy import RiskLevel
         from utils.hitl.card_types import CARD_TYPE_CONFIG_ENTRY_RELOAD
@@ -8642,6 +8688,33 @@ class ToolExecutor:
                 success=True,
                 output=summary or "Device availability investigation complete.",
             )
+
+        # Stale-finding guard: if every subject entity is now online, skip the card.
+        # The session outcome is still recorded; only the notification is suppressed.
+        if self._ws_client is not None:
+            _subject_eids = await self._subject_device_entity_ids()
+            if _subject_eids:
+                try:
+                    _live = await self._ws_client.get_states()
+                    _live_by_id = {s["entity_id"]: s for s in _live}
+                    _not_real = frozenset({"unavailable", "unknown"})
+                    if all(
+                        _live_by_id.get(eid, {}).get("state", "") not in _not_real
+                        for eid in _subject_eids
+                    ):
+                        log.info(
+                            "device_offline_recovered_before_finish",
+                            domain=finding.domain,
+                            config_entry_id=finding.config_entry_id,
+                        )
+                        return ToolResult(
+                            tool_name="finish_device_availability",
+                            success=True,
+                            output=summary
+                            or "Device already recovered; card not sent.",
+                        )
+                except Exception:  # nosec B110
+                    pass
 
         card_key = f"device_offline:{finding.config_entry_id}"
         _db = self._db_path

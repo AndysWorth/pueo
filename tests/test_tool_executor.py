@@ -4545,6 +4545,81 @@ class TestReloadIntegration:
         assert "setup_error" in (result.error or result.output)
         assert entry_id in fake_rest.reloaded
 
+    def test_stale_guard_skips_reload_when_device_already_recovered(self):
+        """reload_integration returns an error (not a reload) when subject entities are online."""
+        from utils.agent.tool_registry import ToolCall
+        from utils.ha.device_availability import OfflineFinding
+        from utils.ha.ha_rest_client import FakeHARestClient
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        entry_id = "entry-wiz"
+        fake_rest = FakeHARestClient()
+        fake_ws = FakeHAWebSocketClient(
+            config_entries=[{"domain": "wiz", "entry_id": entry_id, "state": "loaded"}],
+            states=[
+                {
+                    "entity_id": "light.masthead",
+                    "state": "on",
+                    "last_changed": "2023-11-16T09:22:03Z",
+                }
+            ],
+        )
+        executor = self._make_executor(
+            rest_client=fake_rest, ws_client=fake_ws, auto_execute=True
+        )
+        # Attach a finding whose entity_ids are all online in fake_ws
+        finding = OfflineFinding(
+            domain="wiz",
+            config_entry_id=entry_id,
+            devices=[
+                {
+                    "name": "Masthead",
+                    "device_id": "dev-wiz",
+                    "offline_since": 0.0,
+                    "entity_ids": ["light.masthead"],
+                }
+            ],
+        )
+        executor.set_device_availability_finding(finding)
+        result = asyncio.run(
+            executor.execute(
+                ToolCall(
+                    name="reload_integration",
+                    arguments={"domain_or_entry_id": "wiz", "reason": "offline"},
+                )
+            )
+        )
+        assert not result.success
+        assert "recovered" in result.error
+        assert fake_rest.reloaded == []
+
+    def test_stale_guard_does_not_skip_when_no_finding(self):
+        """When no finding is set, the stale guard is a no-op and reload proceeds."""
+        from utils.agent.tool_registry import ToolCall
+        from utils.ha.ha_rest_client import FakeHARestClient
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        entry_id = "entry-hue"
+        fake_rest = FakeHARestClient()
+        fake_ws = FakeHAWebSocketClient(
+            config_entries=[{"domain": "hue", "entry_id": entry_id, "state": "loaded"}],
+            states=[{"entity_id": "light.office", "state": "on", "last_changed": ""}],
+        )
+        executor = self._make_executor(
+            rest_client=fake_rest, ws_client=fake_ws, auto_execute=True
+        )
+        # No finding set → stale guard does not fire
+        result = asyncio.run(
+            executor.execute(
+                ToolCall(
+                    name="reload_integration",
+                    arguments={"domain_or_entry_id": "hue", "reason": "test"},
+                )
+            )
+        )
+        assert result.success
+        assert entry_id in fake_rest.reloaded
+
 
 # TestCallService
 # ---------------------------------------------------------------------------
@@ -6593,6 +6668,116 @@ class TestHitlCardQueuedFlag:
             )
         )
         assert ex._hitl_card_queued is False
+
+
+class TestFinishDeviceAvailabilityStaleGuard:
+    """_finish_device_availability: skip card when subject entities already recovered."""
+
+    def _make_executor(self, db_path, ws_client=None):
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.hitl.notify import FakeNotifier
+
+        ex = ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(),
+            notifier=FakeNotifier(),
+            db_path=db_path,
+        )
+        if ws_client is not None:
+            ex.set_ws_client(ws_client)
+        return ex
+
+    def _make_db(self, tmp_path):
+        import agents.ha_agent_advanced as adv
+
+        db_path = str(tmp_path / "test.db")
+        original = adv.DB_PATH
+        adv.DB_PATH = db_path  # type: ignore[assignment]
+        try:
+            adv.init_local_database()
+        finally:
+            adv.DB_PATH = original  # type: ignore[assignment]
+        return db_path
+
+    def test_card_suppressed_when_all_entities_online(self, tmp_path):
+        """Card is not sent when every subject entity is online at finish time."""
+        from utils.ha.device_availability import OfflineFinding
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        fake_ws = FakeHAWebSocketClient(
+            states=[
+                {
+                    "entity_id": "light.masthead",
+                    "state": "on",
+                    "last_changed": "2023-11-16T09:22:03Z",
+                }
+            ]
+        )
+        ex = self._make_executor(self._make_db(tmp_path), ws_client=fake_ws)
+        finding = OfflineFinding(
+            domain="wiz",
+            config_entry_id="e-wiz",
+            devices=[
+                {
+                    "name": "Masthead",
+                    "device_id": "d-wiz",
+                    "offline_since": 0.0,
+                    "entity_ids": ["light.masthead"],
+                }
+            ],
+        )
+        ex.set_device_availability_finding(finding)
+        result = asyncio.run(
+            ex._finish_device_availability(
+                summary="All good now",
+                root_cause="Flap",
+                outcome="monitoring",
+                recommended_actions=[],
+            )
+        )
+        assert result.success
+        assert ex._hitl_card_queued is False
+
+    def test_card_sent_when_entity_still_unavailable(self, tmp_path):
+        """Card is sent normally when subject entity is still unavailable at finish."""
+        from utils.ha.device_availability import OfflineFinding
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        fake_ws = FakeHAWebSocketClient(
+            states=[
+                {
+                    "entity_id": "light.masthead",
+                    "state": "unavailable",
+                    "last_changed": "",
+                }
+            ]
+        )
+        ex = self._make_executor(self._make_db(tmp_path), ws_client=fake_ws)
+        finding = OfflineFinding(
+            domain="wiz",
+            config_entry_id="e-wiz",
+            devices=[
+                {
+                    "name": "Masthead",
+                    "device_id": "d-wiz",
+                    "offline_since": 0.0,
+                    "entity_ids": ["light.masthead"],
+                }
+            ],
+        )
+        ex.set_device_availability_finding(finding)
+        result = asyncio.run(
+            ex._finish_device_availability(
+                summary="Still offline",
+                root_cause="Unknown",
+                outcome="monitoring",
+                recommended_actions=[],
+            )
+        )
+        assert result.success
+        assert ex._hitl_card_queued is True
 
 
 class TestFinishLogInvestigation:
