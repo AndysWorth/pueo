@@ -12516,6 +12516,155 @@ class TestCoreReleaseReport:
         e2 = BCEntry.model_validate_json(e.model_dump_json())
         assert e2 == e
 
+    # ── ENTITY_PLATFORM_DOMAINS and _add_bc_entries matching ───────────────
+
+    def _make_multi_domain_blog_html(
+        self, bc_sections: list[tuple[str, list[str], str]]
+    ) -> str:
+        """Build blog HTML with multiple doc-link domains per BC entry.
+
+        bc_sections: [(heading, [domain, ...], body_text), ...]
+        """
+        parts = ["<html><article><h2>Backward-incompatible changes</h2>"]
+        for heading, domains, body in bc_sections:
+            parts.append("<details class='details-block-item'>")
+            parts.append(f"<summary>{heading}</summary>")
+            parts.append(f"<p>{body}</p>")
+            for domain in domains:
+                parts.append(
+                    f'<p>(<a href="/integrations/{domain}/">'
+                    f"{domain.replace('_', ' ').title()} documentation</a>)</p>"
+                )
+            parts.append("</details>")
+        parts.append("</article></html>")
+        return "\n".join(parts)
+
+    def test_platform_bc_with_specific_integration_not_installed(
+        self, tmp_path, pueo_dirs
+    ):
+        # BC listing cover + lutron_caseta is NOT installed when lutron absent.
+        import asyncio
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        from utils.knowledge.ha_release_report import (
+            ENTITY_PLATFORM_DOMAINS,
+            build_core_release_report,
+        )
+
+        assert "cover" in ENTITY_PLATFORM_DOMAINS
+        assert "lutron_caseta" not in ENTITY_PLATFORM_DOMAINS
+
+        blog_html = self._make_multi_domain_blog_html(
+            [
+                (
+                    "Cover and Lutron Caseta / Overkiz",
+                    ["cover", "lutron_caseta", "overkiz"],
+                    "Method removed.",
+                )
+            ]
+        )
+        stub = "[release notes](https://www.home-assistant.io/blog/2026/12/x/)."
+
+        report = asyncio.run(
+            build_core_release_report(
+                version="2026.12.0",
+                installed_integrations=["cover", "sensor"],
+                ws_client=FakeHAWebSocketClient(),
+                cache_dir=str(tmp_path / "cache"),
+                state_dir=tmp_path / "state",
+                _github_fetcher=lambda v: stub,
+                _blog_fetcher=lambda url: blog_html.encode(),
+                _changelog_fetcher=lambda url: "",
+            )
+        )
+
+        # cover and sensor are platform domains; lutron_caseta/overkiz not installed,
+        # so this BC must NOT appear in bc_installed.
+        assert not any("lutron_caseta" in e.domains for e in report.bc_installed)
+        assert not any("overkiz" in e.domains for e in report.bc_installed)
+        assert len(report.bc_other_names) > 0
+
+    def test_platform_bc_with_specific_integration_installed(self, tmp_path, pueo_dirs):
+        # BC listing cover + lutron_caseta IS installed when lutron_caseta is present.
+        import asyncio
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        from utils.knowledge.ha_release_report import build_core_release_report
+
+        blog_html = self._make_multi_domain_blog_html(
+            [("Cover and Lutron Caseta", ["cover", "lutron_caseta"], "Method removed.")]
+        )
+        stub = "[release notes](https://www.home-assistant.io/blog/2026/12/x/)."
+
+        report = asyncio.run(
+            build_core_release_report(
+                version="2026.12.0",
+                installed_integrations=["cover", "lutron_caseta"],
+                ws_client=FakeHAWebSocketClient(),
+                cache_dir=str(tmp_path / "cache"),
+                state_dir=tmp_path / "state",
+                _github_fetcher=lambda v: stub,
+                _blog_fetcher=lambda url: blog_html.encode(),
+                _changelog_fetcher=lambda url: "",
+            )
+        )
+
+        assert any("lutron_caseta" in e.domains for e in report.bc_installed)
+
+    def test_platform_only_bc_uses_platform_match(self, tmp_path, pueo_dirs):
+        # BC listing only a platform domain (cover alone) keeps the current rule.
+        import asyncio
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        from utils.knowledge.ha_release_report import build_core_release_report
+
+        blog_html = self._make_multi_domain_blog_html(
+            [("Cover", ["cover"], "Platform method removed.")]
+        )
+        stub = "[release notes](https://www.home-assistant.io/blog/2026/12/x/)."
+
+        report = asyncio.run(
+            build_core_release_report(
+                version="2026.12.0",
+                installed_integrations=["cover"],
+                ws_client=FakeHAWebSocketClient(),
+                cache_dir=str(tmp_path / "cache"),
+                state_dir=tmp_path / "state",
+                _github_fetcher=lambda v: stub,
+                _blog_fetcher=lambda url: blog_html.encode(),
+                _changelog_fetcher=lambda url: "",
+            )
+        )
+
+        assert any(e.domains == ["cover"] for e in report.bc_installed)
+
+    def test_duplicate_domains_are_deduped(self, tmp_path, pueo_dirs):
+        # Duplicate domain slugs in a BC entry are deduplicated.
+        import asyncio
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        from utils.knowledge.ha_release_report import build_core_release_report
+
+        # Both domains resolve to the same slug 'matter'.
+        blog_html = self._make_multi_domain_blog_html(
+            [("Matter", ["matter", "matter"], "Schema changed.")]
+        )
+        stub = "[release notes](https://www.home-assistant.io/blog/2026/12/x/)."
+
+        report = asyncio.run(
+            build_core_release_report(
+                version="2026.12.0",
+                installed_integrations=["matter"],
+                ws_client=FakeHAWebSocketClient(),
+                cache_dir=str(tmp_path / "cache"),
+                state_dir=tmp_path / "state",
+                _github_fetcher=lambda v: stub,
+                _blog_fetcher=lambda url: blog_html.encode(),
+                _changelog_fetcher=lambda url: "",
+            )
+        )
+
+        for entry in report.bc_installed + report.bc_general:
+            if "matter" in entry.domains:
+                assert entry.domains.count("matter") == 1
+                break
+
     def test_core_release_report_valid_construction(self):
         from utils.knowledge.ha_release_report import BCEntry, CoreReleaseReport
 

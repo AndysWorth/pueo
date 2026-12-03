@@ -48,6 +48,44 @@ _PATCH_TRAIL_RE = re.compile(
 )
 
 
+# HA entity-platform domains present on nearly every HA instance.
+# A BC whose domain list is *only* platform domains is matched normally.
+# When a BC names at least one non-platform domain alongside platform domains,
+# it counts as "installed" only if a non-platform domain is in the installed
+# set — so "Cover and Lutron Caséta / Overkiz / Qbus" is not assigned to every
+# instance just because `cover` is universally loaded.
+ENTITY_PLATFORM_DOMAINS: frozenset[str] = frozenset(
+    {
+        "binary_sensor",
+        "button",
+        "climate",
+        "cover",
+        "device_tracker",
+        "event",
+        "fan",
+        "image",
+        "lawn_mower",
+        "light",
+        "lock",
+        "media_player",
+        "notify",
+        "number",
+        "remote",
+        "scene",
+        "select",
+        "sensor",
+        "siren",
+        "switch",
+        "text",
+        "todo",
+        "vacuum",
+        "valve",
+        "wake_word",
+        "water_heater",
+    }
+)
+
+
 class ChangeEntry(BaseModel):
     text: str
     prs: list[str] = []
@@ -732,19 +770,30 @@ async def build_core_release_report(
 
     def _add_bc_entries(bc_entries: list, release_label: str) -> None:
         for name, domains, body in bc_entries:
+            # Dedupe domains (some BCs repeat the same slug via multiple links).
+            unique_domains = list(dict.fromkeys(domains))
             entry = BCEntry(
-                name=name, domains=domains, body=body, release=release_label
+                name=name, domains=unique_domains, body=body, release=release_label
             )
-            if not domains:
+            if not unique_domains:
                 if _matches_name_installed(name, installed_set):
                     report.bc_installed.append(entry)
                 else:
                     report.bc_general.append(entry)
-            elif installed_set.intersection(domains):
-                report.bc_installed.append(entry)
             else:
-                if name not in report.bc_other_names:
-                    report.bc_other_names.append(name)
+                # Only count a BC as "installed" when a specific integration
+                # domain (non-platform) is installed, or when every domain in
+                # the BC is a platform domain (platform-only BCs keep the old
+                # rule because they have no specific integration to filter on).
+                specific = [
+                    d for d in unique_domains if d not in ENTITY_PLATFORM_DOMAINS
+                ]
+                match_set = set(specific) if specific else set(unique_domains)
+                if installed_set.intersection(match_set):
+                    report.bc_installed.append(entry)
+                else:
+                    if name not in report.bc_other_names:
+                        report.bc_other_names.append(name)
 
     # ── 1. Blog and BCs ───────────────────────────────────────────────────
     if months:
