@@ -3660,6 +3660,39 @@ class TestHacsUnloadedCardBody:
         assert "No action required; this is informational." not in src
         assert "it isn't running." in src
 
+    def test_description_is_human_readable(self, tmp_path, monkeypatch):
+        """mark_card_sent stores 'HACS integration not loaded: <domain>', not the raw key."""
+        import sqlite3
+
+        from agents import ha_agent_advanced
+
+        from utils.hitl.card_types import CARD_TYPE_INTEGRATION_SETUP
+        from utils.hitl.hitl_tracker import mark_card_sent
+
+        db = tmp_path / "test.db"
+        monkeypatch.setattr(ha_agent_advanced, "DB_PATH", str(db))
+        ha_agent_advanced.init_local_database()
+
+        # Simulate main.py's _mark_sent lambda for a non-companion domain.
+        domain = "noaa_it_all"
+        k = f"hacs_unloaded:{domain}"
+        _d = k.removeprefix("hacs_unloaded:")
+        with sqlite3.connect(str(db)) as conn:
+            mark_card_sent(
+                conn,
+                k,
+                CARD_TYPE_INTEGRATION_SETUP,
+                f"HACS integration not loaded: {_d}",
+            )
+
+        with sqlite3.connect(str(db)) as conn:
+            row = conn.execute(
+                "SELECT description FROM hitl_suppression WHERE card_key = ?",
+                (k,),
+            ).fetchone()
+        assert row is not None
+        assert row[0] == f"HACS integration not loaded: {domain}"
+
 
 # ── check_ha_version ─────────────────────────────────────────────────────────────
 
@@ -16433,6 +16466,49 @@ class TestLogTriageDB:
         assert row is not None
         assert row[0] >= 1
         assert row[1] is None  # not yet acted on
+
+    def test_description_stored_when_provided(self, db_path):
+        """description kwarg is stored as the hitl_suppression description."""
+        import sqlite3
+        import time
+
+        from agents.ha_agent_advanced import (
+            mark_log_triage_hitl_sent,
+            record_log_triage_seen,
+        )
+
+        now = time.time()
+        desc = "Zigbee coordinator disconnected unexpectedly"
+        with sqlite3.connect(db_path) as conn:
+            record_log_triage_seen(conn, "fp8", now)
+            mark_log_triage_hitl_sent(conn, "fp8", now, description=desc)
+            row = conn.execute(
+                "SELECT description FROM hitl_suppression"
+                " WHERE card_key='log_triage:fp8'"
+            ).fetchone()
+        assert row is not None
+        assert row[0] == desc
+
+    def test_description_falls_back_to_fingerprint_when_empty(self, db_path):
+        """Without a description, the stored value includes the fingerprint."""
+        import sqlite3
+        import time
+
+        from agents.ha_agent_advanced import (
+            mark_log_triage_hitl_sent,
+            record_log_triage_seen,
+        )
+
+        now = time.time()
+        with sqlite3.connect(db_path) as conn:
+            record_log_triage_seen(conn, "fp9", now)
+            mark_log_triage_hitl_sent(conn, "fp9", now)
+            row = conn.execute(
+                "SELECT description FROM hitl_suppression"
+                " WHERE card_key='log_triage:fp9'"
+            ).fetchone()
+        assert row is not None
+        assert "fp9" in row[0]
 
 
 class TestRepairCardDedup:

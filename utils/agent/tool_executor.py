@@ -369,6 +369,23 @@ _BACKUP_INVARIANT_SYMBOLS: tuple[str, ...] = (
 )
 
 
+_HOST_KIND_LABELS: dict[str, str] = {
+    "resolution_issue": "Supervisor resolution issue",
+    "memory_low": "Low memory",
+    "disk_low": "Low disk space",
+}
+
+
+def _host_health_description(kind: str, summary: str) -> str:
+    """Return a one-line description for a host health card."""
+    if summary:
+        dot = summary.find(".")
+        first = summary[:dot].strip() if 0 < dot < 100 else summary[:100].strip()
+        return f"Host health: {first}"
+    label = _HOST_KIND_LABELS.get(kind, kind.replace("_", " ").capitalize())
+    return f"Host health: {label}"
+
+
 def _parse_ha_version_tuple(version: str) -> tuple[int, int] | None:
     """Parse an HA version string (YYYY.M[.N][bX]) to (year, month).
 
@@ -8589,7 +8606,7 @@ class ToolExecutor:
                 _conn,
                 card_key,
                 CARD_TYPE_HOST_HEALTH,
-                f"Host health: {finding.kind}",
+                _host_health_description(finding.kind, summary or ""),
             )
 
         import hashlib as _hashlib
@@ -8717,16 +8734,19 @@ class ToolExecutor:
                     pass
 
         card_key = f"device_offline:{finding.config_entry_id}"
+        device_names = [d["name"] for d in finding.devices]
+        _first = device_names[0] if device_names else finding.domain
+        _extra = f" +{len(device_names) - 1} more" if len(device_names) > 1 else ""
+        _offline_desc = f"Device offline: {_first}{_extra} ({finding.domain})"
         _db = self._db_path
         with _sqlite3.connect(_db) as _conn:
             mark_card_sent(
                 _conn,
                 card_key,
                 CARD_TYPE_DEVICE_OFFLINE,
-                f"Device offline: {finding.domain}",
+                _offline_desc,
             )
 
-        device_names = [d["name"] for d in finding.devices]
         _payload: dict = {
             "notification_id": stable_nid(card_key),
             "card_type": CARD_TYPE_DEVICE_OFFLINE,

@@ -8135,3 +8135,42 @@ class TestCheckEntityStatus:
             e["state"] for e in entity_states if e["entity_id"] == "light.candle_matter"
         )
         assert matter_state == "on"
+
+
+# ---------------------------------------------------------------------------
+# _host_health_description — human-readable one-liner for host health cards
+# ---------------------------------------------------------------------------
+
+
+class TestHostHealthDescription:
+    def test_uses_first_sentence_of_summary(self):
+        from utils.agent.tool_executor import _host_health_description
+
+        result = _host_health_description(
+            "resolution_issue", "EEPROM update blocked. See docs."
+        )
+        assert result == "Host health: EEPROM update blocked"
+
+    def test_falls_back_to_humanised_kind_when_no_summary(self):
+        from utils.agent.tool_executor import _host_health_description
+
+        assert _host_health_description("resolution_issue", "") == (
+            "Host health: Supervisor resolution issue"
+        )
+
+    def test_humanises_known_kind_memory_low(self):
+        from utils.agent.tool_executor import _host_health_description
+
+        assert _host_health_description("memory_low", "") == "Host health: Low memory"
+
+    def test_humanises_unknown_kind_with_capitalise(self):
+        from utils.agent.tool_executor import _host_health_description
+
+        assert _host_health_description("disk_wear", "") == "Host health: Disk wear"
+
+    def test_summary_longer_than_100_chars_is_truncated(self):
+        from utils.agent.tool_executor import _host_health_description
+
+        long_sentence = "A" * 150
+        result = _host_health_description("memory_pressure", long_sentence)
+        assert result == f"Host health: {'A' * 100}"

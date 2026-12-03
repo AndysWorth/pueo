@@ -1253,8 +1253,14 @@ async def supervisor_main(config_path: Path) -> None:
                     def _mark_sent(k: str = card_key, _ct: str = ct) -> None:
                         import sqlite3 as _sqlite3
 
+                        _domain = k.removeprefix("hacs_unloaded:")
                         with _sqlite3.connect(cfg.DB_PATH) as conn:
-                            mark_card_sent(conn, k, _ct, f"hacs_unloaded:{k}")
+                            mark_card_sent(
+                                conn,
+                                k,
+                                _ct,
+                                f"HACS integration not loaded: {_domain}",
+                            )
 
                     await asyncio.to_thread(_mark_sent)
             except Exception as exc:  # pragma: no cover  # nosec B110

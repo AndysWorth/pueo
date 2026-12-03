@@ -6777,3 +6777,120 @@ class TestStaleInvestigationGuard:
 
         investigations, _ = self._run_poll(db, ws, monkeypatch, _NOW + 700.0)
         assert len(investigations) == 1
+
+
+# ---------------------------------------------------------------------------
+# Card description — stored descriptions are human-readable
+# ---------------------------------------------------------------------------
+
+
+class TestCardDescriptions:
+    """finish_device_availability stores a device-name-based description."""
+
+    def _make_db(self, tmp_path):
+        return _make_poll_db(tmp_path)
+
+    def test_device_offline_description_names_first_device(self, tmp_path):
+        import asyncio
+        import sqlite3
+
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.hitl.notify import FakeNotifier
+
+        db = self._make_db(tmp_path)
+        ex = ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(),
+            notifier=FakeNotifier(),
+            db_path=db,
+        )
+        ex.set_device_availability_finding(
+            OfflineFinding(
+                config_entry_id="entry-tuya",
+                domain="tuya",
+                devices=[
+                    {"name": "Kitchen plug", "device_id": "d1", "offline_since": 0},
+                    {"name": "Bedroom lamp", "device_id": "d2", "offline_since": 0},
+                ],
+            )
+        )
+        asyncio.run(
+            ex._finish_device_availability(
+                summary="Two tuya devices offline.",
+                root_cause="Cloud API outage.",
+                outcome="monitoring",
+                recommended_actions=[],
+            )
+        )
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT description FROM hitl_suppression"
+                " WHERE card_key LIKE 'device_offline:%'"
+            ).fetchone()
+        assert row is not None
+        assert "Kitchen plug" in row[0]
+        assert "+1 more" in row[0]
+        assert "(tuya)" in row[0]
+
+    def test_device_recurring_description_stored(self, tmp_path, monkeypatch):
+        """poll_device_availability stores a human-readable description for recurring cards."""
+        import asyncio
+        import sqlite3
+
+        import config as _cfg
+
+        import utils.ha.device_availability as da_mod
+        from utils.ha.device_availability import record_episode, save_episodes
+
+        db = _make_poll_db(tmp_path)
+        monkeypatch.setattr(_cfg, "DEVICE_RECURRENCE_COUNT", 2, raising=False)
+        monkeypatch.setattr(_cfg, "DEVICE_RECURRENCE_WINDOW_DAYS", 14, raising=False)
+
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?,?)",
+                (
+                    "device_availability:state",
+                    json.dumps(
+                        {"dev-A": {"last_online_ts": _NOW - 3600.0, "alerted": False}}
+                    ),
+                ),
+            )
+            eps: dict = {}
+            for i in range(2):
+                t = _NOW - (i + 1) * 3600.0
+                eps = record_episode(eps, "dev-A", t - 300, t, True, False)
+            save_episodes(conn, eps)
+
+        ws = _make_offline_ws()
+        monkeypatch.setattr(
+            da_mod, "get_work_queue_or_none", lambda: None, raising=False
+        )
+        monkeypatch.setattr(
+            da_mod,
+            "_run_device_availability_investigation",
+            mock.AsyncMock(return_value=False),
+        )
+        import utils.core.timeline as _tl_mod
+
+        monkeypatch.setattr(_tl_mod, "write_timeline_event", lambda *a, **kw: None)
+
+        with mock.patch("utils.ha.device_availability.time") as mock_time:
+            mock_time.time.return_value = _NOW + 3600.0
+            asyncio.run(
+                _run_one_iteration(
+                    lambda: da_mod.poll_device_availability(ws_client=ws, db_path=db)
+                )
+            )
+
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT description FROM hitl_suppression"
+                " WHERE card_key LIKE 'device_recurring:%'"
+            ).fetchone()
+        assert row is not None
+        # Description must name the device and domain, not be empty.
+        assert row[0] != ""
+        assert "econet" in row[0] or "offline" in row[0]

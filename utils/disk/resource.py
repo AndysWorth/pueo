@@ -1576,12 +1576,14 @@ class ResourcePoller:
             f"Host health issue detected: {finding.kind} ({finding.severity}).\n"
             f"Evidence: {evidence_text}"
         )
+        from utils.agent.tool_executor import _host_health_description
+
         with _sqlite3.connect(db_path) as _conn:
             mark_card_sent(
                 _conn,
                 card_key,
                 CARD_TYPE_HOST_HEALTH,
-                f"Host health: {finding.kind}",
+                _host_health_description(finding.kind, ""),
             )
         await self._notifier.send(
             subject=f"Pueo WARNING: Host health — {finding.kind}",

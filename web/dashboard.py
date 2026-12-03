@@ -4367,9 +4367,15 @@ async def companion_setup_card(domain: str, request: Request) -> RedirectRespons
     def _mark(k: str = card_key) -> None:
         import sqlite3 as _sqlite3
 
+        _domain = k.removeprefix("hacs_unloaded:")
         with _sqlite3.connect(_config.DB_PATH) as conn:
             if should_send_card(conn, k):
-                mark_card_sent(conn, k, CARD_TYPE_COMPANION_SETUP, f"hacs_unloaded:{k}")
+                mark_card_sent(
+                    conn,
+                    k,
+                    CARD_TYPE_COMPANION_SETUP,
+                    f"HACS integration not loaded: {_domain}",
+                )
 
     await asyncio.to_thread(_mark)
     return RedirectResponse(url="/queue", status_code=303)
