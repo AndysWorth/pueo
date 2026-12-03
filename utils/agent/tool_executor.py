@@ -544,6 +544,38 @@ def _is_dev_flag_no_action(flag: Any, flag_verdicts: list[dict]) -> bool:
     return False
 
 
+def _user_flag_verdict(flag: Any, flag_verdicts: list[dict]) -> Optional[str]:
+    """Return the YAML-scan verdict for a user-audience flag, or None if no verdict."""
+    if getattr(flag, "audience", "user") != "user":
+        return None
+    change = flag.change
+    for v in flag_verdicts:
+        if v.get("flag") == change:
+            return v.get("verdict")
+    return None
+
+
+def _include_screening_flag(flag: Any, flag_verdicts: list[dict]) -> bool:
+    """Return True when this screening flag should appear on the update card.
+
+    Developer flags: shown when the custom-component scan found a hit (or no scan ran).
+    User flags: always shown for user_check verdict; always hidden for no_action verdict;
+    severity filter (high/medium) when no YAML-scan verdict is available.
+    """
+    audience = getattr(flag, "audience", "user")
+    if audience == "developer":
+        return flag.severity in ("high", "medium") and not _is_dev_flag_no_action(
+            flag, flag_verdicts
+        )
+    # user audience
+    verdict = _user_flag_verdict(flag, flag_verdicts)
+    if verdict == "user_check":
+        return True
+    if verdict == "no_action":
+        return False
+    return flag.severity in ("high", "medium")
+
+
 def _normalize_flag_verdicts(
     flag_verdicts_raw: Optional[list],
     all_flag_changes: list[str],
@@ -8411,8 +8443,10 @@ class ToolExecutor:
             "pueo_verdicts": _pueo_verdicts_list,
             "heads_up_items": list(_rpt.heads_up_items) if _rpt else [],
             "os_applicability": self._derive_os_applicability(),
-            # High/medium screening flags for informational collapsed display on the card.
-            # Developer flags (audience=="developer") are shown only when scan found a hit.
+            # Screening flags for the card.
+            # - Developer flags: shown only when scan found a hit (no_action → hidden).
+            # - User flags: shown when user_check verdict (regardless of severity);
+            #   hidden when no_action verdict; severity filter (high/medium) otherwise.
             "screening_flags": [
                 {
                     "domain": f.domain,
@@ -8421,10 +8455,7 @@ class ToolExecutor:
                     "audience": getattr(f, "audience", "user"),
                 }
                 for f in (_rpt.screening_flags if _rpt else [])
-                if f.severity in ("high", "medium")
-                and not _is_dev_flag_no_action(
-                    f, list(_rpt.flag_verdicts) if _rpt else []
-                )
+                if _include_screening_flag(f, list(_rpt.flag_verdicts) if _rpt else [])
             ],
         }
         # Deterministic patch-fix list from the CoreReleaseReport — core first,
