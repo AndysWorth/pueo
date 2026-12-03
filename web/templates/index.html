@@ -111,6 +111,8 @@
       {% set _no_vds     = r.payload.bc_verdicts | selectattr("verdict", "eq", "no_action") | list %}
       {% set _hu_vds     = r.payload.bc_verdicts | selectattr("verdict", "eq", "heads_up") | list %}
       {% set _hu_items   = r.payload.get("heads_up_items", []) %}
+      {% set _no_action_bcs = _no_vds | map(attribute="bc") | list %}
+      {% set _hu_items = _hu_items | rejectattr("heading", "in", _no_action_bcs) | list %}
       {% if _before_vds %}
       <p style="font-weight:600;color:var(--red,#b91c1c);margin:0.4rem 0 0.3rem;">🚫 Do before updating</p>
       <ul style="margin:0 0 0.5rem 1.25rem;">{% for v in _before_vds %}<li style="margin-bottom:0.2rem;"><strong>{{ v.bc }}</strong>{% if v.action %} — {{ v.action }}{% elif v.reason %} — {{ v.reason }}{% endif %}</li>{% endfor %}</ul>

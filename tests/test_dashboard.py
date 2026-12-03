@@ -13048,6 +13048,79 @@ class TestUpdateReportRoute:
         html = client.get("/updates/report/core_2026.11.0").text
         assert "Patch Fixes" not in html
 
+    def test_update_card_heads_up_items_dedup_no_action(self, tmp_path, monkeypatch):
+        """heads_up_items whose heading matches a no_action BC are hidden from 'What you'll notice'."""
+        import json as _json
+        import time as _time
+
+        import web.dashboard as dashboard
+        from fastapi.testclient import TestClient
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+        nid = "upd_hudedup_test"
+        (tmp_path / f"{nid}.json").write_text(
+            _json.dumps(
+                {
+                    "notification_id": nid,
+                    "subject": "Update available: core 2026.12.0",
+                    "body": "Core 2026.11.3 → 2026.12.0",
+                    "payload": {
+                        "card_type": "update",
+                        "component": "homeassistant",
+                        "installed_version": "2026.11.3",
+                        "latest_version": "2026.12.0",
+                        "bc_verdicts": [
+                            {
+                                "bc": "Overkiz",
+                                "verdict": "no_action",
+                                "reason": "not installed",
+                            },
+                            {
+                                "bc": "Lutron",
+                                "verdict": "user_check",
+                                "reason": "lutron installed",
+                                "user_question": "Check your Lutron config?",
+                            },
+                        ],
+                        # Overkiz also appears as a blog section heads_up_item
+                        "heads_up_items": [
+                            {
+                                "heading": "Overkiz",
+                                "note": "platform renamed",
+                                "source": "blog:2026.12",
+                                "matched_domain": "overkiz",
+                            },
+                            {
+                                "heading": "New dashboard type",
+                                "note": "sections dashboards are now default",
+                                "source": "blog:2026.12",
+                                "matched_domain": "frontend",
+                            },
+                        ],
+                        "breaking_changes": [],
+                    },
+                    "sent_at": int(_time.time()) - 30,
+                }
+            )
+        )
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        html = client.get("/queue").text
+        # "New dashboard type" should appear (not in no_action BCs)
+        assert "New dashboard type" in html
+        # "Overkiz" heading should NOT appear in "What you'll notice" (no_action BC)
+        # It may appear elsewhere (e.g. "Not affected" section), but not in the
+        # heads_up_items list inside the "What you'll notice" details block.
+        import re as _re
+
+        # Find the "What you'll notice" section
+        wyn_match = _re.search(
+            r"What you.ll notice.*?</details>", html, _re.DOTALL | _re.IGNORECASE
+        )
+        if wyn_match:
+            wyn_html = wyn_match.group()
+            # Overkiz should not be in the heads-up list
+            assert "Overkiz" not in wyn_html or "platform renamed" not in wyn_html
+
 
 # ── /sensor-stats/{nid}/ignore-all route ─────────────────────────────────────
 

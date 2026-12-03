@@ -5457,6 +5457,68 @@ class TestCompletenessGateAndHonestCard:
         assert executor._release_notes_completeness == "complete"
         assert executor._installed_bc_found is False
 
+    def test_combined_advisory_bc_gap_and_screening_gap(self, tmp_path, pueo_dirs):
+        """Both bc_assessment_gap and screening_partial → both messages in advisory."""
+        db_path = _make_db(tmp_path)
+        executor, notifier = self._make_executor(db_path, "complete")
+        executor.set_update_status(self._make_update())
+        executor._bc_assessment_gap = True
+        executor._screening_gap = (2, 5)
+        payloads = []
+        notifier.send = __import__("unittest.mock", fromlist=["AsyncMock"]).AsyncMock(
+            side_effect=lambda **kw: payloads.append(kw.get("payload", {}))
+        )
+        self._finish(executor)
+        assert payloads
+        advisory = payloads[0].get("advisory", "")
+        assert "BC assessments could not complete" in advisory
+        assert "screening" in advisory.lower() or "2 of 5" in advisory
+
+    def test_combined_advisory_pueo_not_assessed(self, tmp_path, pueo_dirs):
+        """pueo_impact session that didn't complete → advisory note about pueo impact."""
+        db_path = _make_db(tmp_path)
+        executor, notifier = self._make_executor(db_path, "complete")
+        executor.set_update_status(self._make_update())
+        executor._pueo_verdicts = {
+            "hacs": {
+                "dependency": "hacs",
+                "verdict": "dev_check",
+                "quote": "",
+                "reason": "assessment did not complete",
+            }
+        }
+        payloads = []
+        notifier.send = __import__("unittest.mock", fromlist=["AsyncMock"]).AsyncMock(
+            side_effect=lambda **kw: payloads.append(kw.get("payload", {}))
+        )
+        self._finish(executor)
+        assert payloads
+        advisory = payloads[0].get("advisory", "")
+        assert "Pueo dependency impact could not be fully assessed" in advisory
+
+    def test_pueo_dev_check_no_message_when_complete(self, tmp_path, pueo_dirs):
+        """pueo_impact dev_check with reason other than 'did not complete' → no note."""
+        db_path = _make_db(tmp_path)
+        executor, notifier = self._make_executor(db_path, "complete")
+        executor.set_update_status(self._make_update())
+        executor._pueo_verdicts = {
+            "frontend": {
+                "dependency": "frontend",
+                "verdict": "dev_check",
+                "quote": "",
+                "reason": "minor UI changes detected",
+            }
+        }
+        payloads = []
+        notifier.send = __import__("unittest.mock", fromlist=["AsyncMock"]).AsyncMock(
+            side_effect=lambda **kw: payloads.append(kw.get("payload", {}))
+        )
+        self._finish(executor)
+        assert payloads
+        advisory = payloads[0].get("advisory", "")
+        # dev_check with a normal reason does NOT produce the pueo advisory note
+        assert "Pueo dependency impact could not be fully assessed" not in advisory
+
 
 # ---------------------------------------------------------------------------
 # S3 Item 6 — _update_type classification
