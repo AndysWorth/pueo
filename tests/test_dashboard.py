@@ -12968,3 +12968,179 @@ class TestSensorStatsIgnoreAll:
         resp = client.post("/sensor-stats/ss2/ignore-all", follow_redirects=False)
         assert resp.status_code == 303
         assert resp.headers["location"] == "/queue"
+
+
+# ── Card history ───────────────────────────────────────────────────────────────
+
+
+class TestCardHistory:
+    """Tests for _load_history_cards, GET /history, and GET /history/{nid}."""
+
+    def _write_card(
+        self,
+        watch_dir: Path,
+        nid: str,
+        *,
+        sent_at: int | None = None,
+        card_type: str = "repair",
+        subject: str = "Test subject",
+        signal: str | None = None,
+    ) -> None:
+        import time as _time
+
+        payload: dict = {"card_type": card_type}
+        (watch_dir / f"{nid}.json").write_text(
+            json.dumps(
+                {
+                    "notification_id": nid,
+                    "subject": subject,
+                    "body": "body text",
+                    "payload": payload,
+                    "sent_at": (
+                        sent_at if sent_at is not None else int(_time.time()) - 60
+                    ),
+                }
+            )
+        )
+        if signal:
+            (watch_dir / f"{nid}.{signal}").touch()
+
+    def test_pending_cards_excluded(self, tmp_path):
+        from web.dashboard import _load_history_cards
+
+        self._write_card(tmp_path, "p1")  # no signal → PENDING
+        assert _load_history_cards(tmp_path) == []
+
+    def test_non_pending_cards_included(self, tmp_path):
+        from web.dashboard import _load_history_cards
+
+        self._write_card(tmp_path, "a1", signal="approved")
+        self._write_card(tmp_path, "r1", signal="rejected")
+        self._write_card(tmp_path, "d1", signal="resolved")
+        result = _load_history_cards(tmp_path)
+        assert len(result) == 3
+
+    def test_sorted_newest_first(self, tmp_path):
+        import time as _time
+        from web.dashboard import _load_history_cards
+
+        now = int(_time.time())
+        self._write_card(tmp_path, "old", sent_at=now - 1000, signal="approved")
+        self._write_card(tmp_path, "new", sent_at=now - 10, signal="approved")
+        result = _load_history_cards(tmp_path)
+        assert result[0].notification_id == "new"
+        assert result[1].notification_id == "old"
+
+    def test_cards_older_than_30_days_excluded(self, tmp_path):
+        import time as _time
+        from web.dashboard import _load_history_cards
+
+        old_ts = int(_time.time()) - 31 * 86400
+        self._write_card(tmp_path, "old", sent_at=old_ts, signal="approved")
+        self._write_card(tmp_path, "recent", signal="approved")
+        result = _load_history_cards(tmp_path)
+        assert len(result) == 1
+        assert result[0].notification_id == "recent"
+
+    def test_type_filter_matches_card_type(self, tmp_path):
+        from web.dashboard import _load_history_cards
+
+        self._write_card(tmp_path, "h1", card_type="host_health", signal="approved")
+        self._write_card(tmp_path, "r1", card_type="repair", signal="approved")
+        result = _load_history_cards(tmp_path, type_filter="host_health")
+        assert len(result) == 1
+        assert result[0].notification_id == "h1"
+
+    def test_type_filter_empty_returns_all(self, tmp_path):
+        from web.dashboard import _load_history_cards
+
+        self._write_card(tmp_path, "h1", card_type="host_health", signal="approved")
+        self._write_card(tmp_path, "r1", card_type="repair", signal="approved")
+        result = _load_history_cards(tmp_path, type_filter="")
+        assert len(result) == 2
+
+    def test_history_route_returns_200(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+        self._write_card(tmp_path, "a1", signal="approved")
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.get("/history")
+        assert resp.status_code == 200
+        assert "History" in resp.text
+
+    def test_history_route_type_filter(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+        self._write_card(
+            tmp_path,
+            "h1",
+            card_type="host_health",
+            subject="HH card",
+            signal="approved",
+        )
+        self._write_card(
+            tmp_path, "r1", card_type="repair", subject="Repair card", signal="approved"
+        )
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.get("/history?type=host_health")
+        assert resp.status_code == 200
+        assert "HH card" in resp.text
+        assert "Repair card" not in resp.text
+
+    def test_history_detail_returns_404_for_unknown_nid(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.get("/history/no-such-nid")
+        assert resp.status_code == 404
+
+    def test_history_detail_renders_card(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+        self._write_card(
+            tmp_path,
+            "abc123",
+            card_type="host_health",
+            subject="Host health card",
+            signal="approved",
+        )
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.get("/history/abc123")
+        assert resp.status_code == 200
+        assert "Host health card" in resp.text
+
+    def test_history_detail_renders_host_health_root_cause(self, tmp_path, monkeypatch):
+        import time as _time
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+        (tmp_path / "hh1.json").write_text(
+            json.dumps(
+                {
+                    "notification_id": "hh1",
+                    "subject": "Host health",
+                    "body": "Memory pressure detected",
+                    "payload": {
+                        "card_type": "host_health",
+                        "root_cause": "Swap memory exhausted",
+                        "recommended_actions": ["Restart recorder", "Free memory"],
+                    },
+                    "sent_at": int(_time.time()) - 60,
+                }
+            )
+        )
+        (tmp_path / "hh1.approved").touch()
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.get("/history/hh1")
+        assert resp.status_code == 200
+        assert "Swap memory exhausted" in resp.text
+        assert "Restart recorder" in resp.text

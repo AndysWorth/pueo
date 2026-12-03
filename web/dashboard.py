@@ -440,7 +440,8 @@ def _count_pending_notification_cards(watch_dir: Path) -> int:
     return count
 
 
-def _load_requests(watch_dir: Path) -> list[HITLRequest]:
+def _load_all_cards(watch_dir: Path) -> list[HITLRequest]:
+    """Load every card JSON in watch_dir, regardless of status."""
     requests: list[HITLRequest] = []
     now = int(time.time())
     for json_file in watch_dir.glob("*.json"):
@@ -465,7 +466,11 @@ def _load_requests(watch_dir: Path) -> list[HITLRequest]:
             )
         except Exception:  # nosec B112 — intentionally skip malformed JSON
             continue
+    return requests
 
+
+def _load_requests(watch_dir: Path) -> list[HITLRequest]:
+    requests = _load_all_cards(watch_dir)
     pending = sorted(
         [
             r
@@ -4115,6 +4120,67 @@ async def timeline_detail(request: Request, event_id: int) -> HTMLResponse:
         request,
         "timeline_detail.html",
         {"event": event},
+    )
+
+
+_HISTORY_MAX_AGE_DAYS = 30
+
+
+def _load_history_cards(watch_dir: Path, type_filter: str = "") -> list[HITLRequest]:
+    """Return non-pending cards from the last 30 days, newest first."""
+    cutoff = int(time.time()) - _HISTORY_MAX_AGE_DAYS * 86400
+    cards = [
+        r
+        for r in _load_all_cards(watch_dir)
+        if r.status != "PENDING" and r.sent_at >= cutoff
+    ]
+    if type_filter:
+        cards = [r for r in cards if r.payload.get("card_type", "") == type_filter]
+    return sorted(cards, key=lambda r: r.sent_at, reverse=True)
+
+
+@app.get("/history", response_class=HTMLResponse)
+async def history(request: Request, type: str = Query(default="")) -> HTMLResponse:
+    watch_dir = Path(NOTIFY_WATCH_DIR)
+    watch_dir.mkdir(parents=True, exist_ok=True)
+    cards = await asyncio.to_thread(_load_history_cards, watch_dir, type)
+    return templates.TemplateResponse(
+        request,
+        "history.html",
+        {"cards": cards, "type_filter": type, "total": len(cards)},
+    )
+
+
+@app.get("/history/{nid}", response_class=HTMLResponse)
+async def history_detail(request: Request, nid: str) -> HTMLResponse:
+    from fastapi.responses import Response as _Response
+
+    watch_dir = Path(NOTIFY_WATCH_DIR)
+    card_file = watch_dir / f"{nid}.json"
+    if not card_file.exists():
+        return _Response(content="Card not found", status_code=404)  # type: ignore[return-value]
+    try:
+        data = json.loads(await asyncio.to_thread(card_file.read_text))
+    except Exception:  # nosec B110
+        return _Response(content="Card not found", status_code=404)  # type: ignore[return-value]
+    now = int(time.time())
+    sent_at = int(data.get("sent_at", now))
+    card = HITLRequest(
+        notification_id=data.get("notification_id", nid),
+        subject=str(data.get("subject", "")),
+        body=str(data.get("body", "")),
+        payload=data.get("payload", {}),
+        sent_at=sent_at,
+        status=_status(nid, watch_dir),
+        elapsed_seconds=now - sent_at,
+        in_progress=(watch_dir / f"{nid}.in_progress").exists(),
+        fix_error=str(data.get("fix_error", "")),
+        fix_error_at=int(data.get("fix_error_at", 0)),
+    )
+    return templates.TemplateResponse(
+        request,
+        "history_detail.html",
+        {"card": card},
     )
 
 
