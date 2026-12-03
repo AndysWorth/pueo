@@ -47,7 +47,9 @@ class OpenAICompatClient:
         messages: list[dict],
         options: dict,
         format: dict,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
     ) -> Any:
         """Structured one-shot call; returns {"message": {"content": "<json>"}}."""
         t0 = time.monotonic()
@@ -95,7 +97,9 @@ class OpenAICompatClient:
         messages: list[dict],
         tools: list[dict],
         options: dict | None = None,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
         keep_alive: int | str | None = None,
     ) -> dict:
         """Tool-calling call; normalises response to Ollama-compatible shape."""
@@ -270,7 +274,9 @@ class FakeOpenAICompatClient:
         messages: list[dict],
         options: dict,
         format: dict,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
     ) -> dict:
         self.calls.append({"model": model, "messages": messages, "type": "chat"})
         return {"message": {"content": "{}"}}
@@ -281,7 +287,9 @@ class FakeOpenAICompatClient:
         messages: list[dict],
         tools: list[dict],
         options: dict | None = None,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
         keep_alive: int | str | None = None,
     ) -> dict:
         self.calls.append(

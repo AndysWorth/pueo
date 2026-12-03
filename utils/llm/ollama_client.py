@@ -14,6 +14,42 @@ from utils.core.logging import get_logger
 log = get_logger("llm.ollama")
 
 
+def _resolve_think(model: str, think: Any) -> Any:
+    """Return the effective think value for *model*.
+
+    When ``think is False`` and the model's probe result is a level string
+    (e.g. ``"minimal"``), substitutes that level so the caller never passes
+    ``False`` to a model that ignores it.
+    """
+    if think is not False:
+        return think
+    from utils.disk.hardware import get_think_off_resolved
+
+    resolved = get_think_off_resolved(model)
+    if resolved is False:
+        return False
+    # resolved is a level string — substitute it.
+    log.debug("think_off_substituted", model=model, resolved=resolved)
+    return resolved
+
+
+def _scale_num_predict(
+    options: dict | None, requested_think: Any, effective_think: Any
+) -> dict | None:
+    """Double ``num_predict`` when think was substituted from False to a level.
+
+    A model that needs explicit thinking tokens requires roughly 2× the
+    ``num_predict`` budget to produce the same visible output.
+    """
+    if requested_think is not False:
+        return options
+    if effective_think is False or effective_think is None:
+        return options
+    if not options or options.get("num_predict") is None:
+        return options
+    return {**options, "num_predict": options["num_predict"] * 2}
+
+
 class OllamaClient:
     """Wraps ollama.chat behind the LLMClientProtocol interface."""
 
@@ -26,7 +62,9 @@ class OllamaClient:
         messages: list[dict],
         options: dict,
         format: dict,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
     ) -> Any:
         t0 = time.monotonic()
         log.debug(
@@ -45,11 +83,13 @@ class OllamaClient:
         )
         if log._logger.isEnabledFor(logging.DEBUG):
             log.debug("llm_request_full", messages=messages, tools=[])
+        effective_think = _resolve_think(model, think)
+        effective_options = _scale_num_predict(options, think, effective_think)
         call_kwargs: dict = dict(
-            model=model, messages=messages, options=options, format=format
+            model=model, messages=messages, options=effective_options, format=format
         )
-        if think is not None:
-            call_kwargs["think"] = think
+        if effective_think is not None:
+            call_kwargs["think"] = effective_think
         resp = await self._client.chat(**call_kwargs)
         content = str(getattr(getattr(resp, "message", None), "content", "") or "")
         duration_ms = round((time.monotonic() - t0) * 1000)
@@ -93,7 +133,9 @@ class OllamaClient:
         messages: list[dict],
         tools: list[dict],
         options: dict | None = None,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
         keep_alive: int | str | None = None,
     ) -> dict:
         t0 = time.monotonic()
@@ -117,14 +159,18 @@ class OllamaClient:
                 messages=messages,
                 tools=[t["function"]["name"] for t in (tools or [])],
             )
+        effective_think = _resolve_think(model, think)
+        effective_options = _scale_num_predict(
+            options or {"temperature": 0.0}, think, effective_think
+        )
         call_kwargs: dict[str, Any] = dict(
             model=model,
             messages=messages,
             tools=tools,
-            options=options or {"temperature": 0.0},
+            options=effective_options,
         )
-        if think is not None:
-            call_kwargs["think"] = think
+        if effective_think is not None:
+            call_kwargs["think"] = effective_think
         if keep_alive is not None:
             call_kwargs["keep_alive"] = keep_alive
         resp = await self._client.chat(**call_kwargs)
@@ -212,7 +258,9 @@ class FakeLLMClient:
         messages: list[dict],
         options: dict,
         format: dict,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
     ) -> dict:
         self.calls.append({"model": model, "messages": messages, "think": think})
         return {"message": {"content": self._response_json}}
@@ -223,7 +271,9 @@ class FakeLLMClient:
         messages: list[dict],
         tools: list[dict],
         options: dict | None = None,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
         keep_alive: int | str | None = None,
     ) -> dict:
         self.calls.append({"model": model, "messages": messages, "think": think})
@@ -252,7 +302,9 @@ class FakeToolCallingLLMClient:
         messages: list[dict],
         options: dict,
         format: dict,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
     ) -> dict:
         self.calls.append({"model": model, "messages": messages, "think": think})
         return {"message": {"content": "{}"}}
@@ -263,7 +315,9 @@ class FakeToolCallingLLMClient:
         messages: list[dict],
         tools: list[dict],
         options: dict | None = None,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
         keep_alive: int | str | None = None,
     ) -> dict:
         self.calls.append(

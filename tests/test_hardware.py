@@ -17,11 +17,16 @@ from utils.disk.hardware import (
     _check_model_caps,
     _extract_param_count_b,
     _parse_size_from_parts,
+    _parse_think_levels,
     _score_model,
+    _think_off_resolved,
     apply_model_selection,
     detect_local_hardware,
+    get_think_off_resolved,
     list_ollama_models,
+    probe_think_off,
     recommend_model,
+    run_think_probe,
     select_best_model,
 )
 
@@ -170,7 +175,7 @@ class TestCheckModelCaps:
         with patch(
             "utils.disk.hardware.subprocess.check_output", return_value=show_out
         ):
-            has_tools, ctx, has_thinking, rec_temp = _check_model_caps(
+            has_tools, ctx, has_thinking, rec_temp, _ = _check_model_caps(
                 "qwen2.5-coder:7b"
             )
         assert has_tools is True
@@ -181,7 +186,7 @@ class TestCheckModelCaps:
         with patch(
             "utils.disk.hardware.subprocess.check_output", return_value=show_out
         ):
-            has_tools, ctx, has_thinking, rec_temp = _check_model_caps(
+            has_tools, ctx, has_thinking, rec_temp, _ = _check_model_caps(
                 "some-model:latest"
             )
         assert has_tools is False
@@ -191,7 +196,9 @@ class TestCheckModelCaps:
         with patch(
             "utils.disk.hardware.subprocess.check_output", side_effect=FileNotFoundError
         ):
-            has_tools, ctx, has_thinking, rec_temp = _check_model_caps("missing:model")
+            has_tools, ctx, has_thinking, rec_temp, _ = _check_model_caps(
+                "missing:model"
+            )
         assert has_tools is False
         assert ctx == 0
         assert has_thinking is False
@@ -206,7 +213,7 @@ class TestCheckModelCaps:
         with patch(
             "utils.disk.hardware.subprocess.check_output", return_value=show_out
         ):
-            has_tools, ctx, has_thinking, rec_temp = _check_model_caps("qwen3:32b")
+            has_tools, ctx, has_thinking, rec_temp, _ = _check_model_caps("qwen3:32b")
         assert has_thinking is True
         assert rec_temp == pytest.approx(0.6)
 
@@ -215,7 +222,7 @@ class TestCheckModelCaps:
         with patch(
             "utils.disk.hardware.subprocess.check_output", return_value=show_out
         ):
-            has_tools, ctx, has_thinking, rec_temp = _check_model_caps(
+            has_tools, ctx, has_thinking, rec_temp, _ = _check_model_caps(
                 "qwen2.5-coder:7b"
             )
         assert has_thinking is False
@@ -230,7 +237,7 @@ class TestCheckModelCaps:
         with patch(
             "utils.disk.hardware.subprocess.check_output", return_value=show_out
         ):
-            _, _, _, rec_temp = _check_model_caps("qwen3:32b")
+            _, _, _, rec_temp, _ = _check_model_caps("qwen3:32b")
         assert rec_temp == pytest.approx(0.6)
 
     def test_recommended_temperature_absent(self):
@@ -238,7 +245,7 @@ class TestCheckModelCaps:
         with patch(
             "utils.disk.hardware.subprocess.check_output", return_value=show_out
         ):
-            _, _, _, rec_temp = _check_model_caps("qwen2.5-coder:7b")
+            _, _, _, rec_temp, _ = _check_model_caps("qwen2.5-coder:7b")
         assert rec_temp is None
 
 
@@ -528,3 +535,326 @@ class TestApplyModelSelection:
         assert config.OLLAMA_MODEL == "qwen2.5-coder:32b"
         written = yaml.safe_load(isolated_config.read_text())
         assert written["ollama"]["model"] == "qwen2.5-coder:32b"
+
+
+# ---------------------------------------------------------------------------
+# _parse_think_levels
+# ---------------------------------------------------------------------------
+
+
+class TestParseThinkLevels:
+    def test_levels_line_parsed(self):
+        raw = (
+            "  Capabilities\n    completion\n    tools\n    thinking\n"
+            "  Thinking\n    Levels    minimal    low    medium    high\n"
+        )
+        assert _parse_think_levels(raw) == ["minimal", "low", "medium", "high"]
+
+    def test_levels_line_filtered_to_known(self):
+        # 'default' is not a recognised level
+        raw = "  Thinking levels: minimal default low medium high\n"
+        assert _parse_think_levels(raw) == ["minimal", "low", "medium", "high"]
+
+    def test_no_levels_line(self):
+        raw = "  Capabilities\n    completion\n    tools\n"
+        assert _parse_think_levels(raw) == []
+
+    def test_levels_in_thinking_section(self):
+        raw = "  thinking\n  Level minimal\n"
+        assert _parse_think_levels(raw) == ["minimal"]
+
+    def test_check_model_caps_parses_think_levels(self):
+        show_out = (
+            "  Capabilities:\n    completion  tools  thinking\n"
+            "  Thinking\n    Levels    minimal    low    medium    high\n"
+            "  context length: 32768\n"
+        )
+        with patch(
+            "utils.disk.hardware.subprocess.check_output", return_value=show_out
+        ):
+            _, _, has_thinking, _, think_levels = _check_model_caps(
+                "inkling-2-mini:latest"
+            )
+        assert has_thinking is True
+        assert think_levels == ["minimal", "low", "medium", "high"]
+
+    def test_check_model_caps_no_levels_for_non_thinking(self):
+        show_out = "  Capabilities:\n    completion  tools\n  context length: 32768\n"
+        with patch(
+            "utils.disk.hardware.subprocess.check_output", return_value=show_out
+        ):
+            _, _, _, _, think_levels = _check_model_caps("qwen2.5-coder:7b")
+        assert think_levels == []
+
+
+# ---------------------------------------------------------------------------
+# get_think_off_resolved / probe_think_off
+# ---------------------------------------------------------------------------
+
+
+class TestThinkOffProbe:
+    @pytest.fixture(autouse=True)
+    def clear_cache(self):
+        import utils.disk.hardware as hw
+
+        hw._think_off_resolved.clear()
+        yield
+        hw._think_off_resolved.clear()
+
+    def test_get_returns_false_before_probe(self):
+        assert get_think_off_resolved("unknown-model") is False
+
+    def test_get_returns_cached_value(self):
+        import utils.disk.hardware as hw
+
+        hw._think_off_resolved["my-model"] = "minimal"
+        assert get_think_off_resolved("my-model") == "minimal"
+
+    def test_probe_honours_think_false(self):
+        """When think=False produces a tool call, probe returns False."""
+        import asyncio
+        import types
+
+        fake_msg = types.SimpleNamespace(
+            tool_calls=[types.SimpleNamespace()],
+            content="",
+        )
+        fake_resp = types.SimpleNamespace(
+            message=fake_msg,
+            done_reason="stop",
+            eval_count=5,
+        )
+
+        class FakeAsyncClient:
+            async def chat(self, **kwargs):
+                return fake_resp
+
+        with patch("utils.disk.hardware.ollama") as mock_ollama:
+            mock_ollama.AsyncClient.return_value = FakeAsyncClient()
+            result = asyncio.run(
+                probe_think_off("qwen3:32b", [], "http://localhost:11434")
+            )
+
+        assert result is False
+
+    def test_probe_detects_hidden_thinking_and_falls_back(self):
+        """When think=False is ignored (length done_reason, no output), probe tries minimal."""
+        import asyncio
+        import types
+
+        truncated_msg = types.SimpleNamespace(tool_calls=None, content="")
+        truncated_resp = types.SimpleNamespace(
+            message=truncated_msg,
+            done_reason="length",
+            eval_count=256,
+        )
+        minimal_msg = types.SimpleNamespace(
+            tool_calls=[types.SimpleNamespace()],
+            content="",
+        )
+        minimal_resp = types.SimpleNamespace(
+            message=minimal_msg,
+            done_reason="stop",
+            eval_count=50,
+        )
+
+        class FakeAsyncClient:
+            async def chat(self, **kwargs):
+                if kwargs.get("think") is False:
+                    return truncated_resp
+                return minimal_resp
+
+        with patch("utils.disk.hardware.ollama") as mock_ollama:
+            mock_ollama.AsyncClient.return_value = FakeAsyncClient()
+            result = asyncio.run(
+                probe_think_off(
+                    "inkling-2-mini:26b",
+                    ["minimal", "low", "medium", "high"],
+                    "http://localhost:11434",
+                )
+            )
+
+        assert result == "minimal"
+
+    def test_probe_connection_error_returns_false(self):
+        """A connection failure returns False (safe default)."""
+        import asyncio
+
+        class FakeAsyncClient:
+            async def chat(self, **kwargs):
+                raise ConnectionError("connection refused")
+
+        with patch("utils.disk.hardware.ollama") as mock_ollama:
+            mock_ollama.AsyncClient.return_value = FakeAsyncClient()
+            result = asyncio.run(
+                probe_think_off("missing:model", [], "http://localhost:11434")
+            )
+
+        assert result is False
+
+    def test_run_think_probe_stores_result(self, tmp_path, pueo_dirs):
+        """run_think_probe writes result to in-process cache and user_prefs."""
+        import asyncio
+        import sqlite3
+        import types
+        import utils.disk.hardware as hw
+
+        db_path = str(tmp_path / "state.db")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE user_prefs (key TEXT PRIMARY KEY, value TEXT)")
+            conn.commit()
+
+        truncated_msg = types.SimpleNamespace(tool_calls=None, content="")
+        truncated_resp = types.SimpleNamespace(
+            message=truncated_msg, done_reason="length", eval_count=256
+        )
+        minimal_msg = types.SimpleNamespace(
+            tool_calls=[types.SimpleNamespace()], content=""
+        )
+        minimal_resp = types.SimpleNamespace(
+            message=minimal_msg, done_reason="stop", eval_count=50
+        )
+
+        class FakeAsyncClient:
+            async def chat(self, **kwargs):
+                if kwargs.get("think") is False:
+                    return truncated_resp
+                return minimal_resp
+
+        show_out = (
+            "  Capabilities:\n    completion  tools  thinking\n"
+            "  Thinking\n    Levels    minimal    low    medium    high\n"
+            "  context length: 32768\n"
+        )
+
+        def fake_check_output(cmd, **kwargs):
+            if cmd == ["ollama", "list"]:
+                return "NAME                     ID         SIZE    MODIFIED\ninkling:latest           abc123     16 GB   1 day ago\n"
+            return show_out
+
+        with patch(
+            "utils.disk.hardware.subprocess.check_output", side_effect=fake_check_output
+        ):
+            hw._models_cache = []
+            hw._models_cache_at = 0.0
+
+            with patch("utils.disk.hardware.ollama") as mock_ollama:
+                mock_ollama.AsyncClient.return_value = FakeAsyncClient()
+                with patch("utils.disk.hardware.config") as mock_cfg:
+                    mock_cfg.LLM_PROVIDER = "ollama"
+                    mock_cfg.OLLAMA_ENDPOINT = "http://localhost:11434"
+                    asyncio.run(run_think_probe("inkling:latest", db_path))
+
+        assert hw._think_off_resolved.get("inkling:latest") == "minimal"
+
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT value FROM user_prefs WHERE key LIKE 'model_think_off:inkling:latest:%'"
+            ).fetchone()
+        assert row is not None
+        assert row[0] == "minimal"
+
+    def test_run_think_probe_skips_openai_compat(self, tmp_path):
+        """run_think_probe does nothing for openai_compat provider."""
+        import asyncio
+        import utils.disk.hardware as hw
+
+        with patch("utils.disk.hardware.config") as mock_cfg:
+            mock_cfg.LLM_PROVIDER = "openai_compat"
+            asyncio.run(run_think_probe("any-model", str(tmp_path / "state.db")))
+
+        assert "any-model" not in hw._think_off_resolved
+
+    def test_run_think_probe_uses_db_cache(self, tmp_path, pueo_dirs):
+        """run_think_probe loads a cached result from user_prefs without re-probing."""
+        import asyncio
+        import sqlite3
+        import utils.disk.hardware as hw
+
+        db_path = str(tmp_path / "state.db")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE user_prefs (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("model_think_off:my-model:", "minimal"),
+            )
+            conn.commit()
+
+        probe_called = [False]
+
+        async def fake_probe(*args, **kwargs):
+            probe_called[0] = True
+            return False
+
+        with patch("utils.disk.hardware.config") as mock_cfg:
+            mock_cfg.LLM_PROVIDER = "ollama"
+            mock_cfg.OLLAMA_ENDPOINT = "http://localhost:11434"
+            with patch("utils.disk.hardware.list_ollama_models", return_value=[]):
+                with patch("utils.disk.hardware.probe_think_off", fake_probe):
+                    asyncio.run(run_think_probe("my-model", db_path))
+
+        assert hw._think_off_resolved.get("my-model") == "minimal"
+        assert not probe_called[0]
+
+
+# ---------------------------------------------------------------------------
+# _scale_num_predict / _resolve_think (via ollama_client helpers)
+# ---------------------------------------------------------------------------
+
+
+class TestOllamaClientThinkSubstitution:
+    def test_resolve_think_false_no_substitution(self):
+        """When probe result is False, _resolve_think returns False unchanged."""
+        import utils.disk.hardware as hw
+        from utils.llm.ollama_client import _resolve_think, _scale_num_predict
+
+        hw._think_off_resolved["m"] = False
+        assert _resolve_think("m", False) is False
+
+    def test_resolve_think_false_substitutes_level(self):
+        """When probe result is 'minimal', _resolve_think substitutes it."""
+        import utils.disk.hardware as hw
+        from utils.llm.ollama_client import _resolve_think
+
+        hw._think_off_resolved["m"] = "minimal"
+        assert _resolve_think("m", False) == "minimal"
+
+    def test_resolve_think_non_false_passthrough(self):
+        """Non-False think values pass through unchanged."""
+        from utils.llm.ollama_client import _resolve_think
+
+        assert _resolve_think("m", "low") == "low"
+        assert _resolve_think("m", None) is None
+        assert _resolve_think("m", True) is True
+
+    def test_scale_num_predict_doubles_on_substitution(self):
+        """When think=False was substituted to a level, num_predict is doubled."""
+        from utils.llm.ollama_client import _scale_num_predict
+
+        opts = {"temperature": 0.0, "num_predict": 1000}
+        result = _scale_num_predict(opts, False, "minimal")
+        assert result["num_predict"] == 2000
+
+    def test_scale_num_predict_no_change_when_honoured(self):
+        """When think=False is honoured, num_predict is not changed."""
+        from utils.llm.ollama_client import _scale_num_predict
+
+        opts = {"temperature": 0.0, "num_predict": 1000}
+        result = _scale_num_predict(opts, False, False)
+        assert result["num_predict"] == 1000
+
+    def test_scale_num_predict_no_change_when_no_num_predict(self):
+        """When options has no num_predict, it stays absent after substitution."""
+        from utils.llm.ollama_client import _scale_num_predict
+
+        opts = {"temperature": 0.0}
+        result = _scale_num_predict(opts, False, "minimal")
+        assert "num_predict" not in result
+
+    def test_scale_num_predict_no_change_when_requested_not_false(self):
+        """When caller did not request think=False, options are unchanged."""
+        from utils.llm.ollama_client import _scale_num_predict
+
+        opts = {"temperature": 0.0, "num_predict": 500}
+        result = _scale_num_predict(opts, "low", "low")
+        assert result["num_predict"] == 500
