@@ -309,7 +309,7 @@
       {% else %}
       {% set ct = r.payload.get("card_type", "") %}
       {% set has_fix = r.payload.get("pending_fix_yaml") %}
-      {% set is_actionable = ct in ("repair", "update", "netalertx_heal", "netalertx_setup", "netalertx_uninstall", "netalertx_migrate", "netalertx_switch", "resource_action", "disk_recovery", "code_proposal", "open_pr", "ha_repair", "cloud_escalation", "dashboard_entity", "unregistered_entity", "config_entry_reload", "ha_command", "service_call", "automation_create", "companion_setup", "device_recurring", "sensor_stats") or (ct == "host_health" and not r.payload.get("informational")) or (ct == "device_offline" and r.payload.get("has_fix")) or (ct == "integration_setup" and not r.payload.get("informational") and r.payload.get("outcome") == "plan_ready" and not r.payload.get("needs_user_input")) or has_fix %}
+      {% set is_actionable = ct in ("repair", "update", "netalertx_heal", "netalertx_setup", "netalertx_uninstall", "netalertx_migrate", "netalertx_switch", "resource_action", "disk_recovery", "code_proposal", "open_pr", "ha_repair", "cloud_escalation", "dashboard_entity", "unregistered_entity", "config_entry_reload", "ha_command", "service_call", "automation_create", "companion_setup", "device_recurring", "sensor_stats", "known_issue_reminder") or (ct == "host_health" and not r.payload.get("informational")) or (ct == "device_offline" and r.payload.get("has_fix")) or (ct == "integration_setup" and not r.payload.get("informational") and r.payload.get("outcome") == "plan_ready" and not r.payload.get("needs_user_input")) or has_fix %}
       {% if r.payload.get("prediction_text") %}
       <p style="font-size:0.8rem;color:#555;margin:0 0 0.5rem;">Pueo predicts this will <strong>{{ r.payload.get("prediction_text") }}</strong> and will check that itself.</p>
       {% endif %}
@@ -838,6 +838,9 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
         {% elif ct == "device_recurring" %}
           {% set hint_approve = "Mark as routine — Pueo stops alerting on this device; only escalates when an outage is unusually long" %}
           {% set hint_reject = "Keep watching — re-ask after 30 days" %}
+        {% elif ct == "known_issue_reminder" %}
+          {% set hint_approve = "Keep suppressed — reset the reminder clock" %}
+          {% set hint_reject = "Un-suppress — remove from Known Issues; Pueo will alert again if the condition recurs" %}
         {% else %}
           {% set hint_approve = "Execute this action" %}
           {% set hint_reject = "Discard; no changes made" %}
@@ -854,6 +857,31 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
       </form>
       <form method="POST" action="/keep-watching/{{ r.notification_id }}">
         <button class="btn btn-defer" type="submit">Keep watching</button>
+      </form>
+      {% elif ct == "known_issue_reminder" %}
+      {% set _ki_key = r.payload.get("card_key", "") %}
+      {% set _ki_key_enc = _ki_key | urlencode %}
+      {% set _ki_orig_nid = r.payload.get("card_nid", "") %}
+      {% set _ki_summary = r.payload.get("summary", "") %}
+      {% if _ki_summary %}
+      <div style="margin:0.6rem 0;padding:0.65rem 0.75rem;background:#f8f8f8;border:1px solid #e0e0e0;border-radius:4px;font-size:0.85rem;color:#333;white-space:pre-wrap;">{{ _ki_summary }}</div>
+      {% endif %}
+      {% if _ki_orig_nid %}
+      <p style="font-size:0.78rem;margin:0.3rem 0 0.5rem;"><a href="/history/{{ _ki_orig_nid }}" style="color:#6366f1;">View original card</a></p>
+      {% endif %}
+      <p style="font-size:0.78rem;color:#666;margin-top:0.6rem;">
+        <strong style="color:#222;">Keep suppressed</strong> — {{ hint_approve }} &nbsp;·&nbsp;
+        <strong style="color:#222;">Un-suppress</strong> — {{ hint_reject }} &nbsp;·&nbsp;
+        <strong style="color:#222;">Stop reminding</strong> — Mute future reminders for this issue
+      </p>
+      <form method="POST" action="/known-issues/keep/{{ _ki_key_enc }}">
+        <button class="btn btn-approve" type="submit">Keep suppressed</button>
+      </form>
+      <form method="POST" action="/known-issues/resolve/{{ _ki_key_enc }}">
+        <button class="btn btn-reject" type="submit">Un-suppress</button>
+      </form>
+      <form method="POST" action="/known-issues/mute/{{ _ki_key_enc }}">
+        <button class="btn" style="background:#6c757d;color:#fff;border:none;padding:0.35rem 0.9rem;border-radius:4px;cursor:pointer;font-size:0.875rem;" type="submit">Stop reminding</button>
       </form>
       {% else %}
       <p style="font-size:0.78rem;color:#666;margin-top:0.6rem;">
@@ -911,7 +939,7 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
         <button class="btn" style="background:#6c757d;color:#fff;border:none;padding:0.35rem 0.9rem;border-radius:4px;cursor:pointer;font-size:0.875rem;" type="submit">Suppress (Known Issue)</button>
       </form>
       {% endif %}
-      {% endif %}{# end device_recurring else block #}
+      {% endif %}{# end device_recurring/known_issue_reminder/else block #}
       {% if r.payload.get("episode_id") and r.payload.get("user_verdict") == "right" %}
       <p style="font-size:0.78rem;color:#2e7d32;margin:0.35rem 0 0;">✓ You marked Pueo's analysis as right</p>
       {% elif ct != "update" and r.payload.get("episode_id") and r.payload.get("verification_question") %}

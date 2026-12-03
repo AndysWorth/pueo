@@ -3659,9 +3659,33 @@ async def known_issues() -> JSONResponse:
 @app.post("/known-issues/resolve/{card_key:path}")
 async def resolve_known_issue(card_key: str) -> RedirectResponse:
     """Clear a Known Issue; next occurrence will start fresh."""
-    from utils.hitl.hitl_tracker import mark_card_resolved
+    from utils.hitl.hitl_tracker import close_known_issue_reminder, mark_card_resolved
 
     await asyncio.to_thread(_hitl_write, mark_card_resolved, card_key)
+    await asyncio.to_thread(close_known_issue_reminder, NOTIFY_WATCH_DIR, card_key)
+    return RedirectResponse(url="/queue", status_code=303)
+
+
+@app.post("/known-issues/keep/{card_key:path}")
+async def keep_known_issue(card_key: str) -> RedirectResponse:
+    """Keep the Known Issue suppressed and reset the reminder clock."""
+    from utils.hitl.hitl_tracker import close_known_issue_reminder, touch_reminder_sent
+
+    await asyncio.to_thread(_hitl_write, touch_reminder_sent, card_key)
+    await asyncio.to_thread(close_known_issue_reminder, NOTIFY_WATCH_DIR, card_key)
+    return RedirectResponse(url="/queue", status_code=303)
+
+
+@app.post("/known-issues/mute/{card_key:path}")
+async def mute_known_issue(card_key: str) -> RedirectResponse:
+    """Stop sending reminder cards for this Known Issue."""
+    from utils.hitl.hitl_tracker import close_known_issue_reminder, set_reminders_off
+
+    def _mute(conn: sqlite3.Connection, key: str) -> None:
+        set_reminders_off(conn, key, True)
+
+    await asyncio.to_thread(_hitl_write, _mute, card_key)
+    await asyncio.to_thread(close_known_issue_reminder, NOTIFY_WATCH_DIR, card_key)
     return RedirectResponse(url="/queue", status_code=303)
 
 

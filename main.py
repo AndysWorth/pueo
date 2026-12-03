@@ -748,57 +748,158 @@ async def _rag_refresh_loop(knowledge_store: Any, interval_hours: int) -> None:
             set_rag_refreshing(False)
 
 
+async def send_due_reminders(
+    db_path: str,
+    watch_dir: str,
+    notifier: Any,
+    reminder_days: int,
+) -> int:
+    """Send one reminder card per due Known Issue; returns the count sent.
+
+    Uses a stable notification_id (ki_reminder:<card_key>) so the FileNotifier
+    overwrites the same file each time instead of accumulating UUID-named cards.
+    Old UUID-based reminders for the same key are closed the first time a stable
+    reminder is sent for that key.
+    """
+    import sqlite3
+    import time as _time
+    from pathlib import Path as _Path
+
+    from utils.hitl.hitl_tracker import (
+        backfill_summary,
+        check_reminders_due,
+        close_known_issue_reminder,
+        stable_nid,
+        touch_reminder_sent,
+    )
+
+    def _fetch_due() -> list:
+        with sqlite3.connect(db_path) as conn:
+            return check_reminders_due(conn, reminder_days)
+
+    def _touch_and_backfill(_key: str) -> None:
+        with sqlite3.connect(db_path) as conn:
+            backfill_summary(conn, _key, watch_dir)
+            touch_reminder_sent(conn, _key)
+
+    due = await asyncio.to_thread(_fetch_due)
+    for issue in due:
+        card_key = issue["card_key"]
+        reminder_nid = stable_nid(f"ki_reminder:{card_key}")
+
+        # Ensure summary is populated (backfill from original card JSON if needed).
+        await asyncio.to_thread(_touch_and_backfill, card_key)
+
+        # Re-fetch to get backfilled summary.
+        def _get_summary(_key: str) -> str:
+            with sqlite3.connect(db_path) as conn:
+                row = conn.execute(
+                    "SELECT summary FROM hitl_suppression WHERE card_key = ?", (_key,)
+                ).fetchone()
+            return (row[0] or "") if row else ""
+
+        summary = await asyncio.to_thread(_get_summary, card_key)
+
+        # Close any old UUID-based pending reminders for this key (one-time cleanup).
+        _hitl_path = _Path(watch_dir)
+        for _json_path in _hitl_path.glob("*.json"):
+            _nid = _json_path.stem
+            if _nid == reminder_nid:
+                continue
+            try:
+                import json as _json
+
+                _card = _json.loads(_json_path.read_text())
+                _pl = _card.get("payload", {}) or {}
+                if (
+                    _pl.get("card_type") == "known_issue_reminder"
+                    and _pl.get("card_key") == card_key
+                ):
+                    (_hitl_path / f"{_nid}.resolved").touch()
+            except Exception:  # nosec B110
+                pass
+
+        suppressed_since = ""
+        if issue.get("first_sent_at"):
+            import datetime as _dt
+
+            ts = float(issue["first_sent_at"])
+            suppressed_since = _dt.datetime.fromtimestamp(
+                ts, tz=_dt.timezone.utc
+            ).strftime("%Y-%m-%d")
+        last_action = issue.get("last_action") or "suppressed"
+        rejection_count = issue.get("rejection_count", 0)
+
+        body_parts = []
+        if summary:
+            body_parts.append(summary)
+        body_parts.append(
+            f"Suppressed since {suppressed_since} ({last_action}). "
+            f"Rejected {rejection_count} time(s) before suppression."
+        )
+        body_parts.append(
+            f"This issue has been suppressed for over {reminder_days} day(s). "
+            "Use the buttons below to keep suppressing it, resolve it, or stop receiving reminders."
+        )
+        body = "\n\n".join(body_parts)
+
+        original_card_nid = issue.get("card_nid") or ""
+        payload: dict = {
+            "card_type": "known_issue_reminder",
+            "notification_id": reminder_nid,
+            "card_key": card_key,
+            "card_nid": original_card_nid,
+            "summary": summary,
+            "suppressed_at": issue.get("first_sent_at") or 0,
+            "original_card_type": issue["card_type"],
+            "description": issue["description"],
+        }
+        if issue.get("card_nid"):
+            payload["episode_nid"] = issue["card_nid"]
+
+        # Clear old resolved/approved/rejected sentinels so the reminder re-appears.
+        for _suffix in (
+            ".approved",
+            ".rejected",
+            ".deferred",
+            ".resolved",
+            ".in_progress",
+        ):
+            (_hitl_path / f"{reminder_nid}{_suffix}").unlink(missing_ok=True)
+
+        await notifier.send(
+            subject=f"Pueo: Known Issue reminder — {issue['description']}",
+            body=body,
+            payload=payload,
+        )
+
+    return len(due)
+
+
 async def _known_issues_poll_loop(
-    db_path: str, reminder_days: int, notifier: Any
+    db_path: str, reminder_days: int, notifier: Any, watch_dir: str = ""
 ) -> None:
     """Hourly: fire one reminder card for each Known Issue older than reminder_days."""
-    import sqlite3
-
     from utils.agent.supervisor import get_supervisor_instance
-    from utils.hitl.hitl_tracker import check_reminders_due, touch_reminder_sent
     from utils.core.logging import get_logger as _gl
+    import config as _cfg
 
     _log = _gl("main")
+    _watch = watch_dir or _cfg.NOTIFY_WATCH_DIR
     while True:
         from utils.agent.supervisor import supervised_sleep as _sup_sleep_ki
 
         await _sup_sleep_ki("known_issues_poll", 3600)
         try:
-
-            def _fetch_due() -> list:
-                with sqlite3.connect(db_path) as conn:
-                    return check_reminders_due(conn, reminder_days)
-
-            due = await asyncio.to_thread(_fetch_due)
-            for issue in due:
-                await notifier.send(
-                    subject=f"Pueo: Known Issue reminder — {issue['description']}",
-                    body=(
-                        f"This issue has been suppressed for over {reminder_days} day(s).\n"
-                        f"Type: {issue['card_type']}\n"
-                        f"Rejected {issue['rejection_count']} time(s) before suppression.\n"
-                        f"Resolve it from the Known Issues section in the approval queue."
-                    ),
-                    payload={
-                        "card_type": "known_issue_reminder",
-                        "card_key": issue["card_key"],
-                        "original_card_type": issue["card_type"],
-                        "description": issue["description"],
-                    },
-                )
-
-                def _touch(_key: str) -> None:
-                    with sqlite3.connect(db_path) as conn:
-                        touch_reminder_sent(conn, _key)
-
-                await asyncio.to_thread(_touch, issue["card_key"])
+            sent = await send_due_reminders(db_path, _watch, notifier, reminder_days)
+            due_len = sent
         except Exception as exc:
             _log.warning("known_issues_poll_failed", error=str(exc))
-            due = []
+            due_len = 0
         _sv = get_supervisor_instance()
         if _sv:
             _ki_outcome = (
-                "No reminders due" if not due else f"{len(due)} reminder(s) sent"
+                "No reminders due" if not due_len else f"{due_len} reminder(s) sent"
             )
             _sv.touch("known_issues_poll", outcome=_ki_outcome)
 
@@ -1735,7 +1836,7 @@ async def supervisor_main(config_path: Path) -> None:
     supervisor.start(
         "known_issues_poll",
         lambda: _known_issues_poll_loop(
-            cfg.DB_PATH, cfg.KNOWN_ISSUE_REMINDER_DAYS, notifier
+            cfg.DB_PATH, cfg.KNOWN_ISSUE_REMINDER_DAYS, notifier, cfg.NOTIFY_WATCH_DIR
         ),
         interval_seconds=3600,
     )

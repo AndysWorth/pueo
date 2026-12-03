@@ -23660,3 +23660,131 @@ class TestSensorStatsSeedRegistered:
         # Signed seeds derive family from signature first segment, not SEED_FAMILIES.
         result = strategy_family({"signature": "repair:sensor:statistics"})
         assert result == "repair"
+
+
+# ---------------------------------------------------------------------------
+# send_due_reminders
+# ---------------------------------------------------------------------------
+
+
+class TestSendDueReminders:
+    """Tests for main.send_due_reminders — uses a tmp SQLite DB and FakeNotifier."""
+
+    _HITL_DDL = (
+        "CREATE TABLE IF NOT EXISTS hitl_suppression ("
+        "card_key TEXT PRIMARY KEY, card_type TEXT NOT NULL DEFAULT '', "
+        "description TEXT NOT NULL DEFAULT '', first_sent_at REAL NOT NULL DEFAULT 0, "
+        "last_sent_at REAL NOT NULL DEFAULT 0, send_count INTEGER NOT NULL DEFAULT 1, "
+        "last_action TEXT, last_action_at REAL, rejection_count INTEGER NOT NULL DEFAULT 0, "
+        "next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0, "
+        "known_issue_note TEXT, resolved_at REAL, "
+        "summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
+    )
+
+    def _make_db(self, tmp_path):
+        import sqlite3
+
+        db = str(tmp_path / "state.db")
+        with sqlite3.connect(db) as c:
+            c.execute(self._HITL_DDL)
+        return db
+
+    def _suppress_issue(self, db, key, description="CM4 firmware blocked"):
+        import sqlite3
+
+        from utils.hitl.hitl_tracker import mark_card_acknowledged, mark_card_sent
+
+        with sqlite3.connect(db) as conn:
+            mark_card_sent(conn, key, "host_health", description)
+            mark_card_acknowledged(conn, key, summary="CM4 EEPROM explanation text")
+            # Push last_action_at far into the past so it's immediately due.
+            conn.execute(
+                "UPDATE hitl_suppression SET last_action_at = 0 WHERE card_key = ?",
+                (key,),
+            )
+
+    def test_send_due_reminders_uses_stable_nid(self, tmp_path):
+        import asyncio
+        from utils.hitl.notify import FakeNotifier
+        from utils.hitl.hitl_tracker import stable_nid
+        from main import send_due_reminders
+
+        db = self._make_db(tmp_path)
+        self._suppress_issue(db, "host_health:test:ki1")
+        notifier = FakeNotifier()
+        sent = asyncio.run(
+            send_due_reminders(db, str(tmp_path), notifier, reminder_days=0)
+        )
+        assert sent == 1
+        assert len(notifier.sent) == 1
+        expected_nid = stable_nid("ki_reminder:host_health:test:ki1")
+        assert notifier.sent[0]["payload"]["notification_id"] == expected_nid
+
+    def test_send_due_reminders_includes_summary_in_body(self, tmp_path):
+        import asyncio
+        from utils.hitl.notify import FakeNotifier
+        from main import send_due_reminders
+
+        db = self._make_db(tmp_path)
+        self._suppress_issue(db, "host_health:test:ki2", "Disk full")
+        notifier = FakeNotifier()
+        asyncio.run(send_due_reminders(db, str(tmp_path), notifier, reminder_days=0))
+        assert len(notifier.sent) == 1
+        assert "CM4 EEPROM explanation text" in notifier.sent[0]["body"]
+
+    def test_send_due_reminders_closes_old_uuid_reminders(self, tmp_path):
+        import asyncio
+        import json
+        import time
+        from utils.hitl.notify import FakeNotifier
+        from utils.hitl.hitl_tracker import stable_nid
+        from main import send_due_reminders
+
+        db = self._make_db(tmp_path)
+        key = "host_health:test:ki3"
+        self._suppress_issue(db, key)
+
+        # Write an old UUID-named reminder card for the same card_key.
+        old_nid = "deadbeefdeadbeef"
+        (tmp_path / f"{old_nid}.json").write_text(
+            json.dumps(
+                {
+                    "notification_id": old_nid,
+                    "subject": "s",
+                    "body": "b",
+                    "payload": {
+                        "card_type": "known_issue_reminder",
+                        "card_key": key,
+                    },
+                    "sent_at": int(time.time()) - 10,
+                }
+            )
+        )
+
+        notifier = FakeNotifier()
+        asyncio.run(send_due_reminders(db, str(tmp_path), notifier, reminder_days=0))
+        # Old UUID reminder should now have a .resolved sentinel.
+        assert (tmp_path / f"{old_nid}.resolved").exists()
+        # New stable-nid reminder was sent.
+        new_nid = stable_nid(f"ki_reminder:{key}")
+        assert notifier.sent[0]["payload"]["notification_id"] == new_nid
+
+    def test_send_due_reminders_skips_muted_rows(self, tmp_path):
+        import asyncio
+        import sqlite3
+        from utils.hitl.hitl_tracker import set_reminders_off
+        from utils.hitl.notify import FakeNotifier
+        from main import send_due_reminders
+
+        db = self._make_db(tmp_path)
+        key = "host_health:test:ki_muted"
+        self._suppress_issue(db, key)
+        with sqlite3.connect(db) as conn:
+            set_reminders_off(conn, key, True)
+
+        notifier = FakeNotifier()
+        sent = asyncio.run(
+            send_due_reminders(db, str(tmp_path), notifier, reminder_days=0)
+        )
+        assert sent == 0
+        assert notifier.sent == []

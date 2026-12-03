@@ -51,7 +51,6 @@ A critical log fingerprint seen `LOG_RECURRENCE_THRESHOLD` times in 7 days skips
 
 ## Stuck-loop backoff
 Every `_run_*_investigation` caller writes a 30-minute suppression row (`mark_investigation_backoff` in `utils/hitl/hitl_tracker.py`) for any `outcome != "success"`, preventing re-triggering the same session after a timeout or budget exhaustion. The backoff key format is `<session_type>_backoff:<entity_or_issue_key>`. `poll_for_updates` checks `update_analysis_backoff:<entity>` with `should_send_card` before re-analyzing, and skips (without resolving any `update:`/`update_analyzed:` rows) entities whose state is `unavailable`/`unknown` (`UpdateStatus.state_known=False`) so an HA restart blip never forces a re-analysis; the blocked core/OS auto-apply card uses the stable `update:<entity>` nid and a pending suppression row (#976). The lovelace benign gate uses `should_send_card` (not a raw SQL check) so it respects both permanent benign suppression and the time-limited stuck backoff. Recurring log errors use `log_recurrence_backoff:<fp>` alongside the `log_recurrence:<fp>` card/cooldown row (`_log_recurrence_should_investigate`).
-
 ## Token budget management
 `estimate_tokens()` and `truncate_to_budget()` in `utils/core/context.py` enforce the 8,000-token constraint. Every Ollama call site must trim content to `MAX_PROMPT_TOKENS` — never pass unbounded YAML or log content.
 
