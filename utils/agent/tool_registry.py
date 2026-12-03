@@ -2899,7 +2899,7 @@ FINISH_CHANGE_SCREENING = ToolDefinition(
                         },
                         "symbol": {
                             "type": "string",
-                            "description": "For developer flags only: the exact Python identifier or constant being removed/renamed (e.g. 'async_forward_entry_setups', 'suggest_area'). Omit for user flags.",
+                            "description": "For developer flags: the exact Python identifier/constant being removed/renamed (e.g. 'async_forward_entry_setups'). For low-severity user flags that deprecate a YAML option key: the deprecated key name (e.g. 'availability_template', 'attributes'). Omit when the change does not name a specific key or identifier.",
                         },
                     },
                     "required": ["domain", "change", "concern", "severity", "audience"],

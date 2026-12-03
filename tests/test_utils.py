@@ -14324,6 +14324,150 @@ class TestDevFlagCardFiltering:
         assert _is_dev_flag_no_action(flag, []) is False
 
 
+class TestScanUserConfig:
+    """Tests for scan_user_config in utils/ha/update_bc_evidence.py (S5)."""
+
+    def _make_ssh(self, run_responses: dict):
+        class _FakeSSH:
+            async def run(self, command: str, check: bool = False):
+                # Match on command key (the full sh -c ... string)
+                for key, val in run_responses.items():
+                    if key in command:
+                        return val
+                return (1, "", "not found")
+
+        return _FakeSSH()
+
+    def test_yaml_key_hit(self):
+        import asyncio
+        from utils.ha.update_bc_evidence import scan_user_config
+
+        ssh = self._make_ssh(
+            {
+                "attributes:": (
+                    0,
+                    "/config/configuration.yaml:47:  attributes:\n",
+                    "",
+                )
+            }
+        )
+        result = asyncio.run(scan_user_config(["attributes"], ssh))
+        assert "attributes" in result
+        assert len(result["attributes"]) == 1
+        assert "configuration.yaml" in result["attributes"][0]
+
+    def test_yaml_key_miss(self):
+        import asyncio
+        from utils.ha.update_bc_evidence import scan_user_config
+
+        ssh = self._make_ssh({"availability_template:": (1, "", "")})
+        result = asyncio.run(scan_user_config(["availability_template"], ssh))
+        assert result["availability_template"] == []
+
+    def test_yaml_key_invalid_symbol_skipped(self):
+        import asyncio
+        from utils.ha.update_bc_evidence import scan_user_config
+
+        ssh = self._make_ssh({})
+        result = asyncio.run(scan_user_config(["bad; rm -rf /"], ssh))
+        assert result.get("bad; rm -rf /") == []
+
+    def test_yaml_key_ssh_error_returns_empty(self):
+        import asyncio
+        from utils.ha.update_bc_evidence import scan_user_config
+
+        class _ErrSSH:
+            async def run(self, command: str, check: bool = False):
+                raise OSError("connection lost")
+
+        result = asyncio.run(scan_user_config(["attributes"], _ErrSSH()))
+        assert result["attributes"] == []
+
+    def test_yaml_key_none_ssh_returns_empty(self):
+        import asyncio
+        from utils.ha.update_bc_evidence import scan_user_config
+
+        result = asyncio.run(scan_user_config(["attributes"], None))
+        assert result == {"attributes": []}
+
+
+class TestUserFlagCardFiltering:
+    """User flags with YAML-scan verdicts are filtered on the card (S5)."""
+
+    def _make_user_flag(
+        self, change: str, severity: str = "low", symbol: str = "attributes"
+    ):
+        from utils.knowledge.ha_release_report import ScreeningFlag
+
+        return ScreeningFlag(
+            domain="template",
+            change=change,
+            concern="deprecated YAML key",
+            severity=severity,
+            audience="user",
+            symbol=symbol,
+        )
+
+    def test_user_check_verdict_shown_regardless_of_severity(self):
+        from utils.agent.tool_executor import _include_screening_flag
+
+        flag = self._make_user_flag("template attributes deprecated", severity="low")
+        verdicts = [{"flag": "template attributes deprecated", "verdict": "user_check"}]
+        assert _include_screening_flag(flag, verdicts) is True
+
+    def test_no_action_verdict_hidden(self):
+        from utils.agent.tool_executor import _include_screening_flag
+
+        flag = self._make_user_flag("template attributes deprecated", severity="medium")
+        verdicts = [{"flag": "template attributes deprecated", "verdict": "no_action"}]
+        assert _include_screening_flag(flag, verdicts) is False
+
+    def test_no_verdict_uses_severity_filter_medium_shown(self):
+        from utils.agent.tool_executor import _include_screening_flag
+
+        flag = self._make_user_flag("some medium change", severity="medium")
+        assert _include_screening_flag(flag, []) is True
+
+    def test_no_verdict_uses_severity_filter_low_hidden(self):
+        from utils.agent.tool_executor import _include_screening_flag
+
+        flag = self._make_user_flag("template attributes deprecated", severity="low")
+        assert _include_screening_flag(flag, []) is False
+
+    def test_dev_flag_behaviour_unchanged(self):
+        from utils.agent.tool_executor import _include_screening_flag
+        from utils.knowledge.ha_release_report import ScreeningFlag
+
+        flag = ScreeningFlag(
+            domain="core",
+            change="suggest_area removed",
+            concern="dev break",
+            severity="low",
+            audience="developer",
+            symbol="suggest_area",
+        )
+        verdicts = [{"flag": "suggest_area removed", "verdict": "no_action"}]
+        # Dev flag with no_action verdict and low severity: hidden.
+        assert _include_screening_flag(flag, verdicts) is False
+
+    def test_dev_flag_hit_low_severity_still_hidden(self):
+        """Dev flags with user_check verdict but low severity are still hidden."""
+        from utils.agent.tool_executor import _include_screening_flag
+        from utils.knowledge.ha_release_report import ScreeningFlag
+
+        flag = ScreeningFlag(
+            domain="core",
+            change="suggest_area removed",
+            concern="dev break",
+            severity="low",
+            audience="developer",
+            symbol="suggest_area",
+        )
+        verdicts = [{"flag": "suggest_area removed", "verdict": "user_check"}]
+        # Dev flags require high/medium severity regardless of verdict.
+        assert _include_screening_flag(flag, verdicts) is False
+
+
 class TestAgentLoopUnregisteredTool:
     """AgentLoop rejects tool calls whose name is not in the registry."""
 

@@ -19,6 +19,10 @@ Focus on:
   and add `symbol` with the exact Python identifier being removed (e.g. `"suggest_area"`,
   `"async_forward_entry_setups"`).
 
+For low-severity `"user"` flags that deprecate a named YAML option key (e.g. a template
+attribute like `availability_template` or a config key like `attributes`), set `symbol`
+to the deprecated key name so the system can check whether the user's config uses it.
+
 Judge each entry from the text alone — do not reference this instance's config,
 automations, or entities.  Call `{terminal_tool}` once when done.
 

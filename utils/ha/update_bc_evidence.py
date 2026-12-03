@@ -959,6 +959,55 @@ async def scan_custom_components(
     return results
 
 
+async def scan_user_config(
+    symbols: list[str],
+    ssh_client: Any,
+) -> dict[str, list[str]]:
+    """grep /config/*.yaml for each deprecated YAML option key (symbol).
+
+    Returns {symbol: [matched lines]} for each symbol.  An empty list means the
+    key was not found in the user's YAML config files under /config/.
+    Excludes secrets.yaml and the .storage directory.
+    """
+    import re as _re
+
+    _ident_re = _re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    results: dict[str, list[str]] = {}
+    if ssh_client is None or not symbols:
+        return {sym: [] for sym in symbols}
+
+    for symbol in symbols:
+        if not _ident_re.match(symbol):
+            log.warning("scan_user_config_skipped_invalid_symbol", symbol=symbol[:80])
+            results[symbol] = []
+            continue
+        # grep for 'symbol:' (YAML key pattern) across config YAML files.
+        # -F fixed string prevents regex injection; excludes secrets and .storage.
+        script = (
+            "set -f\n"
+            "files=$(find /config -type f -name '*.yaml'"
+            " ! -name 'secrets.yaml' ! -path '*/.storage/*' 2>/dev/null)\n"
+            '[ -z "$files" ] && exit 1\n'
+            f"grep -nHF {shlex.quote(symbol + ':')} -- $files 2>/dev/null\n"
+        )
+        try:
+            rc, stdout, _stderr = await ssh_client.run(
+                f"sh -c {shlex.quote(script)}", check=False
+            )
+            if rc == 0 and stdout.strip():
+                results[symbol] = [
+                    line.strip()
+                    for line in stdout.strip().splitlines()[:10]
+                    if line.strip()
+                ]
+            else:
+                results[symbol] = []
+        except Exception as exc:  # nosec B110
+            log.warning("scan_user_config_error", symbol=symbol[:80], error=str(exc))
+            results[symbol] = []
+    return results
+
+
 async def build_bc_evidence(
     report: Any,  # CoreReleaseReport
     ws_client: Optional[Any] = None,
@@ -1181,6 +1230,59 @@ async def build_bc_evidence(
                     total=len(new_verdicts),
                     user_check=sum(
                         1 for v in new_verdicts if v["verdict"] == "user_check"
+                    ),
+                )
+
+    # ── User-flag YAML grep ───────────────────────────────────────────────────
+    if ssh_client is not None:
+        user_flags_with_sym = [
+            f
+            for f in list(getattr(report, "screening_flags", []))
+            if getattr(f, "audience", "user") == "user" and getattr(f, "symbol", None)
+        ]
+        if user_flags_with_sym:
+            symbols_to_scan = list({f.symbol for f in user_flags_with_sym})  # type: ignore[union-attr]
+            scan = await scan_user_config(symbols_to_scan, ssh_client)
+            existing_verdict_flags = {
+                v.get("flag", "") for v in getattr(report, "flag_verdicts", [])
+            }
+            new_user_verdicts: list[dict] = []
+            for flag in user_flags_with_sym:
+                sym = flag.symbol
+                if flag.change in existing_verdict_flags:
+                    continue
+                hits = scan.get(sym, [])
+                if hits:
+                    new_user_verdicts.append(
+                        {
+                            "flag": flag.change,
+                            "verdict": "user_check",
+                            "reason": (
+                                f"Your config uses '{sym}' which is deprecated. "
+                                f"Check: {hits[0][:100]}"
+                            ),
+                            "hits": hits[:5],
+                        }
+                    )
+                    log.info("user_flag_yaml_hit", symbol=sym, hit_count=len(hits))
+                else:
+                    new_user_verdicts.append(
+                        {
+                            "flag": flag.change,
+                            "verdict": "no_action",
+                            "reason": f"'{sym}' not found in your YAML config.",
+                            "hits": [],
+                        }
+                    )
+            if new_user_verdicts and hasattr(report, "flag_verdicts"):
+                report.flag_verdicts = (
+                    list(getattr(report, "flag_verdicts", [])) + new_user_verdicts
+                )
+                log.info(
+                    "user_flag_verdicts_built",
+                    total=len(new_user_verdicts),
+                    user_check=sum(
+                        1 for v in new_user_verdicts if v["verdict"] == "user_check"
                     ),
                 )
 
