@@ -8066,36 +8066,26 @@ class ToolExecutor:
             )
         )
         _screening_partial = not _notes_incomplete and self._screening_gap is not None
+        _pueo_not_assessed = any(
+            v.get("verdict") == "dev_check"
+            and "assessment did not complete" in v.get("reason", "")
+            for v in _pueo_verdicts_list
+        )
         _unverified = (
             _notes_incomplete
             or _bc_unchecked
             or _screening_partial
             or self._bc_assessment_gap
+            or _pueo_not_assessed
         )
         if self._pending_update_status is not None and _unverified:
             create_hitl_card = True
             if confidence is not None and confidence > 0.5:
                 confidence = 0.5
-            if self._bc_assessment_gap and not _bc_unchecked:
-                _unverified_prefix = "Some BC assessments could not complete — results may be incomplete. "
-                log.warning(
-                    "update_analysis_bc_assessment_gap",
-                    component=self._pending_update_status.component,
-                    version=self._pending_update_status.latest_version,
-                )
-            elif _screening_partial and not _bc_unchecked:
-                _unverified_prefix = _screening_gap_prefix(
-                    self._screening_gap,
-                    self._screening_unscreened_domains or None,
-                )
-                log.warning(
-                    "update_analysis_screening_partial",
-                    component=self._pending_update_status.component,
-                    version=self._pending_update_status.latest_version,
-                    screening_gap=self._screening_gap,
-                )
-            elif _notes_incomplete:
-                _unverified_prefix = (
+            # Build advisory from all applicable gaps, not just the first.
+            _advisory_parts: list[str] = []
+            if _notes_incomplete:
+                _advisory_parts.append(
                     "Release notes could not be retrieved — verdict not verified against"
                     " the changelog. "
                 )
@@ -8104,22 +8094,48 @@ class ToolExecutor:
                     component=self._pending_update_status.component,
                     version=self._pending_update_status.latest_version,
                 )
-            else:
-                _unverified_prefix = (
+            if _bc_unchecked:
+                _advisory_parts.append(
                     "Breaking changes found for installed integrations but no config"
                     " check was performed — impact unconfirmed. "
                 )
-                if _screening_partial:
-                    _unverified_prefix += _screening_gap_prefix(
-                        self._screening_gap,
-                        self._screening_unscreened_domains or None,
-                    )
                 log.warning(
                     "update_analysis_bc_not_checked",
                     component=self._pending_update_status.component,
                     version=self._pending_update_status.latest_version,
                 )
-            recommendation = _unverified_prefix + recommendation
+            if self._bc_assessment_gap:
+                _advisory_parts.append(
+                    "Some BC assessments could not complete — results may be incomplete. "
+                )
+                log.warning(
+                    "update_analysis_bc_assessment_gap",
+                    component=self._pending_update_status.component,
+                    version=self._pending_update_status.latest_version,
+                )
+            if _screening_partial:
+                _advisory_parts.append(
+                    _screening_gap_prefix(
+                        self._screening_gap,
+                        self._screening_unscreened_domains or None,
+                    )
+                )
+                log.warning(
+                    "update_analysis_screening_partial",
+                    component=self._pending_update_status.component,
+                    version=self._pending_update_status.latest_version,
+                    screening_gap=self._screening_gap,
+                )
+            if _pueo_not_assessed:
+                _advisory_parts.append(
+                    "Pueo dependency impact could not be fully assessed. "
+                )
+                log.warning(
+                    "update_analysis_pueo_not_assessed",
+                    component=self._pending_update_status.component,
+                    version=self._pending_update_status.latest_version,
+                )
+            recommendation = "".join(_advisory_parts) + recommendation
 
         # Gate override: the user's autonomy level may require approval even if the LLM
         # decided create_hitl_card=False. Updates are always at least MEDIUM risk.
