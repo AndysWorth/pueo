@@ -148,6 +148,13 @@ class BCEvidence(BaseModel):
     sensor_device_class_counts: dict[str, int] = {}
     # Per-part key tokens for multi-part BC reason-coverage validation
     bc_part_tokens: list[list[str]] = []
+    # Custom-integration BC scan (S4): populated only for BCs whose name/body
+    # mentions "custom integration".  False means the scan was not run.
+    custom_integration_scanned: bool = False
+    # Directory names found under /config/custom_components when the scan ran.
+    custom_component_dirs: list[str] = []
+    # {symbol: [matched lines]} — non-empty only for symbols that had hits.
+    custom_component_hits: dict[str, list[str]] = {}
 
 
 class PueoDependencyHit(BaseModel):
@@ -1162,6 +1169,33 @@ def _evidence_lines(evidence: "BCEvidence") -> list[str]:
                 f"Searched automations/dashboards for"
                 f" {searched} token(s): {', '.join(evidence.tokens[:8])} — 0 hits"
             )
+    # Custom-integration scan results (S4)
+    if evidence.custom_integration_scanned:
+        dirs = evidence.custom_component_dirs
+        hits = evidence.custom_component_hits
+        n_dirs = len(dirs)
+        dirs_str = ", ".join(dirs[:8]) + ("…" if n_dirs > 8 else "")
+        if n_dirs == 0:
+            ev_lines.append("Custom integrations installed: none")
+        elif hits:
+            # Collect unique integration names from hit paths
+            integrations: set[str] = set()
+            for lines in hits.values():
+                for line in lines:
+                    parts = line.split("/")
+                    if "custom_components" in parts:
+                        idx = parts.index("custom_components")
+                        if idx + 1 < len(parts):
+                            integrations.add(parts[idx + 1])
+            int_str = ", ".join(sorted(integrations)) if integrations else "unknown"
+            sym_summary = "; ".join(
+                f"{sym} ×{len(lines)}" for sym, lines in list(hits.items())[:5]
+            )
+            ev_lines.append(f"Custom integrations ({n_dirs}): {dirs_str}")
+            ev_lines.append(f"Custom component hits in {int_str}: {sym_summary}")
+        else:
+            ev_lines.append(f"Custom integrations ({n_dirs}): {dirs_str}")
+            ev_lines.append("No custom_components use the removed API pattern")
     return ev_lines
 
 

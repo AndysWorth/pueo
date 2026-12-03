@@ -112,6 +112,13 @@ _OUTSIDE_EVIDENCE_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
 # Backtick-quoted identifiers (Markdown inline code): captures attribute names like `friendly_name`
 _BACKTICK_IDENT_RE = re.compile(r"`([a-z][a-z0-9_]{2,30})`")
 
+# Custom-integration BC detection: name/body mentions "custom integration(s)"
+_CUSTOM_INTEGRATION_RE = re.compile(r"\bcustom[- ]integrations?\b", re.IGNORECASE)
+# CamelCase class/enum names with 2+ uppercase letters (FlowResultType, StepType)
+_CAMEL_CASE_IDENT_RE = re.compile(r"\b([A-Z][a-zA-Z0-9]{5,})\b")
+# snake_case identifiers with 2+ underscores (async_show_form, _create_config_flow)
+_SNAKE_MULTI_UNDER_RE = re.compile(r"\b([a-z][a-z0-9]+(?:_[a-z0-9]+){2,})\b")
+
 # YAML keys too generic to search for usefully
 _SKIP_KEYS = frozenset(
     {
@@ -861,6 +868,59 @@ def _iso_to_ts(s: str) -> float:
     return dt.timestamp()
 
 
+def _extract_custom_integration_symbols(bc_body: str) -> list[str]:
+    """Extract Python API identifiers from a custom-integration BC body.
+
+    Returns identifiers likely to appear in custom-component source code:
+    CamelCase class/enum names, snake_case function names with 2+ underscores,
+    and backtick-quoted identifiers.  All are validated as plain Python identifiers.
+    Capped at _MAX_TOKENS entries.
+    """
+    import re as _re
+
+    _ident_re = _re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    symbols: set[str] = set()
+
+    # Backtick-quoted identifiers containing underscores or starting uppercase
+    for m in _BACKTICK_IDENT_RE.finditer(bc_body):
+        sym = m.group(1)
+        if "_" in sym or (sym[0].isupper() and len(sym) >= 5):
+            symbols.add(sym)
+
+    # CamelCase class/enum names with 2+ uppercase letters
+    for m in _CAMEL_CASE_IDENT_RE.finditer(bc_body):
+        sym = m.group(1)
+        if sum(1 for c in sym if c.isupper()) >= 2:
+            symbols.add(sym)
+
+    # snake_case with 2+ underscores (long enough to be specific)
+    for m in _SNAKE_MULTI_UNDER_RE.finditer(bc_body):
+        sym = m.group(1)
+        if sym not in _STATE_WORDS and sym not in _SKIP_KEYS and len(sym) >= 8:
+            symbols.add(sym)
+
+    valid = sorted(s for s in symbols if _ident_re.match(s))
+    return valid[:_MAX_TOKENS]
+
+
+async def _list_custom_component_dirs(ssh_client: Any) -> list[str]:
+    """Return directory names under /config/custom_components via SSH.
+
+    Returns an empty list when the directory is absent, unreadable, or SSH fails.
+    """
+    if ssh_client is None:
+        return []
+    try:
+        rc, stdout, _stderr = await ssh_client.run(
+            "ls /config/custom_components 2>/dev/null", check=False
+        )
+        if rc == 0 and stdout.strip():
+            return sorted(d.strip() for d in stdout.strip().splitlines() if d.strip())
+    except Exception:  # nosec B110
+        pass
+    return []
+
+
 async def scan_custom_components(
     symbols: list[str],
     ssh_client: Any,
@@ -996,6 +1056,43 @@ async def build_bc_evidence(
             automation_hits=len(ev.automation_hits),
             found=ev.found,
         )
+
+    # ── Custom-integration general BC scan (S4) ──────────────────────────
+    # For general BCs whose name or body mentions "custom integration", list
+    # /config/custom_components and grep it for API identifiers from the BC.
+    if ssh_client is not None:
+        custom_int_bcs = [
+            bc
+            for bc in list(report.bc_general)
+            if _CUSTOM_INTEGRATION_RE.search(bc.name + " " + (bc.body or ""))
+        ]
+        if custom_int_bcs:
+            dirs = await _list_custom_component_dirs(ssh_client)
+            for bc in custom_int_bcs:
+                name = bc.name
+                bc_symbols = _extract_custom_integration_symbols(bc.body or "")
+                custom_hits: dict[str, list[str]] = {}
+                if bc_symbols:
+                    scan = await scan_custom_components(bc_symbols, ssh_client)
+                    custom_hits = {k: v for k, v in scan.items() if v}
+                ev = bc_result.get(name)
+                if ev is not None:
+                    # Update evidence in place via model_copy
+                    bc_result[name] = ev.model_copy(
+                        update={
+                            "custom_integration_scanned": True,
+                            "custom_component_dirs": dirs,
+                            "custom_component_hits": custom_hits,
+                            "found": ev.found or bool(custom_hits),
+                        }
+                    )
+                    log.info(
+                        "custom_integration_bc_scanned",
+                        bc=name,
+                        dirs=len(dirs),
+                        symbols_searched=len(bc_symbols),
+                        symbols_hit=len(custom_hits),
+                    )
 
     # ── Per-flag evidence ─────────────────────────────────────────────────
     flag_result: dict[str, Any] = {}
