@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block content %}
+<style>
+  .filter-bar { display: flex; gap: 0.75rem; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; }
+  .filter-bar label { font-size: 0.82rem; color: #555; }
+  .filter-bar input { font-size: 0.82rem; padding: 0.25rem 0.5rem; border: 1px solid #ccc; border-radius: 4px; }
+  .filter-bar .btn-filter { padding: 0.3rem 0.9rem; font-size: 0.82rem; background: #6366f1; color: #fff; border: none; border-radius: 4px; cursor: pointer; font-weight: 600; }
+  .filter-bar .btn-filter:hover { background: #4f46e5; }
+  .filter-bar .btn-clear { padding: 0.3rem 0.7rem; font-size: 0.82rem; background: #e9ecef; color: #444; border: none; border-radius: 4px; cursor: pointer; }
+  .filter-bar .btn-clear:hover { background: #dee2e6; }
+  table.hist-table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+  table.hist-table th { text-align: left; padding: 0.3rem 0.6rem; color: #888; font-weight: 600;
+    font-size: 0.72rem; text-transform: uppercase; border-bottom: 2px solid #eee; }
+  table.hist-table td { padding: 0.4rem 0.6rem; border-bottom: 1px solid #f0f0f0; color: #333; vertical-align: top; }
+  table.hist-table tr:hover td { background: #fafafa; }
+  table.hist-table .subj-cell a { color: #222; text-decoration: none; }
+  table.hist-table .subj-cell a:hover { text-decoration: underline; }
+  .empty { color: #888; font-size: 0.9rem; text-align: center; padding: 2.5rem; }
+</style>
+
+<div class="card">
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.75rem;">
+    <h2 style="font-size:1rem;font-weight:700;color:#333;">Card History</h2>
+    <span style="font-size:0.8rem;color:#888;">{{ total }} card{{ '' if total == 1 else 's' }} · last 30 days</span>
+  </div>
+
+  <form class="filter-bar" method="get" action="/history">
+    <label>Type
+      <input type="text" name="type" value="{{ type_filter }}" placeholder="e.g. host_health" style="width:14rem;">
+    </label>
+    <button type="submit" class="btn-filter">Filter</button>
+    {% if type_filter %}
+    <a href="/history" class="btn-clear">Clear</a>
+    {% endif %}
+  </form>
+
+  {% if cards %}
+  <table class="hist-table">
+    <thead>
+      <tr>
+        <th>Sent</th>
+        <th>Type</th>
+        <th>Status</th>
+        <th>Subject</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in cards %}
+      <tr>
+        <td style="white-space:nowrap;color:#888;font-size:0.78rem;">{{ r.sent_at | localtime }}</td>
+        <td style="color:#666;font-size:0.82rem;">{{ r.payload.get("card_type", "—") }}</td>
+        <td><span class="badge badge-{{ r.status | lower }}">{{ r.status }}</span></td>
+        <td class="subj-cell"><a href="/history/{{ r.notification_id }}">{{ r.subject }}</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="empty">No resolved cards{% if type_filter %} of type "{{ type_filter }}"{% endif %} in the last 30 days.</p>
+  {% endif %}
+</div>
+{% endblock %}

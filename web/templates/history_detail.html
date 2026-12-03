@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block content %}
+<style>
+  .meta-row { font-size: 0.82rem; color: #666; margin-bottom: 0.3rem; }
+  .meta-row strong { color: #333; }
+  .section-label { display: inline-block; font-size: 0.68rem; font-weight: 700; padding: 0.15rem 0.45rem;
+    border-radius: 3px; text-transform: uppercase; letter-spacing: 0.06em; margin-right: 0.4rem; }
+  .label-detail { background: #dbeafe; color: #1d4ed8; }
+  .label-health { background: #dcfce7; color: #166534; }
+  details { margin-bottom: 0.75rem; }
+  summary { font-size: 0.82rem; color: #555; cursor: pointer; }
+  pre { font-size: 0.78rem; background: #f8f8f8; border: 1px solid #e0e0e0; border-radius: 4px;
+    padding: 0.6rem; overflow-x: auto; margin-top: 0.4rem; white-space: pre-wrap; word-break: break-word; }
+  .kv-grid { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.75rem;
+    font-size: 0.82rem; margin-top: 0.5rem; }
+  .kv-grid .k { color: #555; font-weight: 600; }
+  .kv-grid .v { color: #222; word-break: break-word; }
+  .back-link { font-size: 0.85rem; color: #1a73e8; text-decoration: none; display: inline-block; margin-bottom: 1rem; }
+  .back-link:hover { text-decoration: underline; }
+  .body { font-size: 0.9rem; color: #444; margin-bottom: 0.5rem; white-space: pre-wrap; }
+</style>
+
+<a href="/history" class="back-link">← Back to History</a>
+
+<div class="card">
+  <div style="display:flex;align-items:center;gap:0.75rem;margin-bottom:0.5rem;">
+    <span class="badge badge-{{ card.status | lower }}">{{ card.status }}</span>
+    <span style="font-size:0.82rem;color:#666;">{{ card.payload.get("card_type", "—") }}</span>
+    <span style="font-size:0.78rem;color:#aaa;margin-left:auto;">{{ card.sent_at | localtime }}</span>
+  </div>
+  <div style="font-size:1.05rem;font-weight:700;color:#222;margin:0.5rem 0 0.4rem;">{{ card.subject }}</div>
+
+  {% if card.payload.get("episode_id") and (debug_level_enabled or dev_mode) %}
+  <p style="margin:0 0 0.75rem;"><a href="/episodes/{{ card.payload.get('episode_id') }}"
+     style="font-size:0.85rem;color:#1a73e8;text-decoration:none;">Open episode transcript →</a></p>
+  {% endif %}
+
+  <p class="body">{{ card.body }}</p>
+
+  {% set ct = card.payload.get("card_type", "") %}
+  {% if ct == "host_health" %}
+  {% set rc = card.payload.get("root_cause", "") %}
+  {% set actions = card.payload.get("recommended_actions", []) %}
+  {% set evidence = card.payload.get("evidence", {}) %}
+  {% set vq = card.payload.get("verification_question", "") %}
+  {% if rc or actions or evidence %}
+  <details open>
+    <summary><span class="section-label label-health">Host Health</span>Analysis</summary>
+    {% if rc %}
+    <p style="font-size:0.88rem;margin:0.5rem 0 0.4rem;"><strong>Root cause:</strong> {{ rc }}</p>
+    {% endif %}
+    {% if actions %}
+    <p style="font-size:0.82rem;margin:0 0 0.2rem;color:#555;"><strong>Recommended actions:</strong></p>
+    <ul style="font-size:0.85rem;margin:0 0 0.5rem 1.2rem;padding:0;">
+      {% for a in actions %}<li>{{ a }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    {% if evidence %}
+    <div class="kv-grid" style="margin-top:0.4rem;">
+      {% for k, v in evidence.items() %}
+      <span class="k">{{ k }}</span>
+      <span class="v">{{ v }}</span>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if vq %}
+    <p style="font-size:0.82rem;margin:0.5rem 0 0;color:#555;font-style:italic;">{{ vq }}</p>
+    {% endif %}
+  </details>
+  {% endif %}
+  {% endif %}
+
+  <details>
+    <summary><span class="section-label label-detail">Payload</span>Raw JSON</summary>
+    <pre>{{ card.payload | tojson(indent=2) }}</pre>
+  </details>
+</div>
+{% endblock %}
