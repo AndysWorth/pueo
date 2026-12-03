@@ -248,13 +248,32 @@ def mark_card_resolved(
 
 
 def close_known_issue_reminder(watch_dir: str, card_key: str) -> None:
-    """Write a .resolved sentinel for the stable reminder card of this key."""
+    """Write .resolved sentinels for all pending reminder cards for this key.
+
+    Handles both the current scheme (stable nid = sha256 of ki_reminder:{key})
+    and legacy UUID-nid cards written before the stable-nid migration.
+    """
+    _dir = Path(watch_dir)
     reminder_nid = stable_nid(f"ki_reminder:{card_key}")
-    resolved_path = Path(watch_dir) / f"{reminder_nid}.resolved"
     try:
-        resolved_path.touch()
+        (_dir / f"{reminder_nid}.resolved").touch()
     except Exception:  # nosec B110
         pass
+    # Close any legacy UUID-nid cards with the same card_key still pending.
+    for json_path in _dir.glob("*.json"):
+        if json_path.stem == reminder_nid:
+            continue
+        try:
+            pl = json.loads(json_path.read_text()).get("payload", {}) or {}
+            if (
+                pl.get("card_type") == "known_issue_reminder"
+                and pl.get("card_key") == card_key
+                and not (_dir / f"{json_path.stem}.resolved").exists()
+                and not (_dir / f"{json_path.stem}.approved").exists()
+            ):
+                (_dir / f"{json_path.stem}.resolved").touch()
+        except Exception:  # nosec B110
+            pass
 
 
 def resolve_card(

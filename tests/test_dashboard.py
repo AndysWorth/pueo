@@ -12172,15 +12172,47 @@ class TestSpookDigestRoutes:
         assert resp.status_code == 303
         assert "busy=1" in resp.headers["location"]
 
-    def test_spook_dispatch_wired(self):
+    def test_spook_digest_not_in_card_dispatch(self):
+        # _execute_spook_item needs 6 args; the generic dispatch lambda passes
+        # only 4 — keeping spook_digest in _CARD_DISPATCH would leave
+        # .in_progress permanently set on Acknowledge (#1379).
         import web.dashboard as dashboard
         from utils.hitl.card_types import CARD_TYPE_SPOOK_DIGEST
 
-        assert CARD_TYPE_SPOOK_DIGEST in dashboard._CARD_DISPATCH
-        assert (
-            dashboard._CARD_DISPATCH[CARD_TYPE_SPOOK_DIGEST]
-            is dashboard._execute_spook_item
-        )
+        assert CARD_TYPE_SPOOK_DIGEST not in dashboard._CARD_DISPATCH
+
+    def test_approve_spook_digest_acknowledge_clears_card(
+        self, tmp_path, monkeypatch, watch_dir
+    ):
+        """Acknowledge on a spook_digest card writes .approved without leaving .in_progress."""
+        import time
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+        import utils.agent.work_queue as wq_mod
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        monkeypatch.setattr(wq_mod, "_work_queue", None)
+        nid = "spk-ack1"
+        card = {
+            "notification_id": nid,
+            "subject": "Spook: empty_areas",
+            "body": "1 item",
+            "payload": {
+                "card_type": "spook_digest",
+                "translation_key": "empty_areas",
+                # No suppression_key: keeps the test free of DB setup.
+                "description": "Empty areas",
+                "items": [],
+            },
+            "sent_at": int(time.time()),
+        }
+        (watch_dir / f"{nid}.json").write_text(json.dumps(card))
+
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post(f"/approve/{nid}", follow_redirects=False)
+        assert resp.status_code == 303
+        assert (watch_dir / f"{nid}.approved").exists()
+        assert not (watch_dir / f"{nid}.in_progress").exists()
 
 
 class TestExecuteSpookItem:

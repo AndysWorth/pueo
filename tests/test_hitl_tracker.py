@@ -787,3 +787,85 @@ def test_mark_card_resolved_without_watch_dir_no_file(conn, tmp_path):
     mark_card_resolved(conn, key)
     reminder_nid = stable_nid(f"ki_reminder:{key}")
     assert not (tmp_path / f"{reminder_nid}.resolved").exists()
+
+
+def test_close_known_issue_reminder_closes_uuid_nid_card(tmp_path):
+    """UUID-nid cards (pre-stable-nid migration) are also resolved."""
+    import json
+
+    from utils.hitl.hitl_tracker import close_known_issue_reminder
+
+    key = "host_health:resolution_issue:abc123"
+    uuid_nid = "ef68be75-fb03-4f20-8beb-3452bc207d4a"
+    card = {
+        "notification_id": uuid_nid,
+        "subject": "Pueo: Known Issue reminder",
+        "body": "",
+        "payload": {
+            "card_type": "known_issue_reminder",
+            "card_key": key,
+            "original_card_type": "host_health",
+            "description": "Host health: resolution_issue",
+        },
+        "sent_at": 0,
+    }
+    (tmp_path / f"{uuid_nid}.json").write_text(json.dumps(card))
+
+    close_known_issue_reminder(str(tmp_path), key)
+
+    assert (tmp_path / f"{uuid_nid}.resolved").exists()
+
+
+def test_close_known_issue_reminder_skips_already_resolved_uuid_nid(tmp_path):
+    """Already-resolved UUID-nid cards are left alone (no double-touch error)."""
+    import json
+
+    from utils.hitl.hitl_tracker import close_known_issue_reminder
+
+    key = "host_health:resolution_issue:def456"
+    uuid_nid = "fb3a8576-e5b2-442d-85a3-3f24d5ce6b90"
+    card = {
+        "notification_id": uuid_nid,
+        "subject": "Pueo: Known Issue reminder",
+        "body": "",
+        "payload": {
+            "card_type": "known_issue_reminder",
+            "card_key": key,
+            "original_card_type": "host_health",
+            "description": "Host health: resolution_issue",
+        },
+        "sent_at": 0,
+    }
+    (tmp_path / f"{uuid_nid}.json").write_text(json.dumps(card))
+    (tmp_path / f"{uuid_nid}.resolved").touch()  # already resolved
+
+    close_known_issue_reminder(str(tmp_path), key)  # must not raise
+    assert (tmp_path / f"{uuid_nid}.resolved").exists()
+
+
+def test_close_known_issue_reminder_ignores_different_card_key(tmp_path):
+    """UUID-nid cards with a different card_key are not touched."""
+    import json
+
+    from utils.hitl.hitl_tracker import close_known_issue_reminder
+
+    key = "host_health:resolution_issue:ghi789"
+    other_key = "host_health:something_else:zzz"
+    uuid_nid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    card = {
+        "notification_id": uuid_nid,
+        "subject": "Pueo: Known Issue reminder",
+        "body": "",
+        "payload": {
+            "card_type": "known_issue_reminder",
+            "card_key": other_key,
+            "original_card_type": "host_health",
+            "description": "Host health: something else",
+        },
+        "sent_at": 0,
+    }
+    (tmp_path / f"{uuid_nid}.json").write_text(json.dumps(card))
+
+    close_known_issue_reminder(str(tmp_path), key)
+
+    assert not (tmp_path / f"{uuid_nid}.resolved").exists()
