@@ -1857,6 +1857,104 @@ class TestSuppressAndKnownIssues:
         reminder_nid = stable_nid("ki_reminder:resource:disk_critical")
         assert (tmp_path / f"{reminder_nid}.resolved").exists()
 
+    def test_known_issues_returns_summary_and_card_nid(self, tmp_path, monkeypatch):
+        """GET /known-issues includes summary, card_nid, reminders_off fields."""
+        import sqlite3
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+        from utils.hitl.hitl_tracker import mark_card_acknowledged, mark_card_sent
+
+        db = self._setup(tmp_path, monkeypatch)
+        with sqlite3.connect(db) as conn:
+            mark_card_sent(conn, "resource:disk_critical", "disk_recovery", "Disk full")
+            mark_card_acknowledged(
+                conn,
+                "resource:disk_critical",
+                summary="Root cause: low disk",
+                card_nid="abc123",
+            )
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        response = client.get("/known-issues")
+        assert response.status_code == 200
+        issues = response.json()
+        assert len(issues) == 1
+        assert issues[0]["summary"] == "Root cause: low disk"
+        assert issues[0]["card_nid"] == "abc123"
+        assert issues[0]["reminders_off"] is False
+
+    def test_known_issues_backfills_empty_summary(self, tmp_path, monkeypatch):
+        """GET /known-issues calls backfill_summary for rows with no summary."""
+        import json as _j
+        import sqlite3
+        import time as _t
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+        from utils.hitl.hitl_tracker import (
+            mark_card_acknowledged,
+            mark_card_sent,
+            stable_nid,
+        )
+
+        db = self._setup(tmp_path, monkeypatch)
+        card_key = "resource:disk_critical"
+        with sqlite3.connect(db) as conn:
+            mark_card_sent(conn, card_key, "disk_recovery", "Disk full")
+            mark_card_acknowledged(conn, card_key)
+        # Write the card JSON file at the stable-nid path so backfill can find it.
+        nid = stable_nid(card_key)
+        (tmp_path / f"{nid}.json").write_text(
+            _j.dumps(
+                {
+                    "notification_id": nid,
+                    "subject": "Disk full",
+                    "body": "Backfilled body",
+                    "payload": {
+                        "card_type": "disk_recovery",
+                        "root_cause": "Drive at 95%",
+                    },
+                    "sent_at": int(_t.time()) - 60,
+                }
+            )
+        )
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        response = client.get("/known-issues")
+        assert response.status_code == 200
+        issues = response.json()
+        assert len(issues) == 1
+        # backfill should have populated summary from the card file
+        assert (
+            "Backfilled body" in issues[0]["summary"]
+            or "Drive at 95%" in issues[0]["summary"]
+        )
+
+    def test_unmute_known_issue_clears_reminders_off(self, tmp_path, monkeypatch):
+        """POST /known-issues/unmute/{key} sets reminders_off=0."""
+        import sqlite3
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+        from utils.hitl.hitl_tracker import (
+            mark_card_acknowledged,
+            mark_card_sent,
+            set_reminders_off,
+        )
+
+        db = self._setup(tmp_path, monkeypatch)
+        with sqlite3.connect(db) as conn:
+            mark_card_sent(conn, "resource:disk_critical", "disk_recovery", "Disk full")
+            mark_card_acknowledged(conn, "resource:disk_critical")
+            set_reminders_off(conn, "resource:disk_critical", True)
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post(
+            "/known-issues/unmute/resource:disk_critical", follow_redirects=False
+        )
+        assert resp.status_code == 303
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT reminders_off FROM hitl_suppression WHERE card_key = ?",
+                ("resource:disk_critical",),
+            ).fetchone()
+        assert row[0] == 0
+
 
 class TestDismissNotificationRoute:
     """Tests for the /dismiss-notification/{card_id} POST route."""
@@ -2270,7 +2368,8 @@ class TestDismissNotificationRoute:
         client = TestClient(dashboard.app, raise_server_exceptions=True)
         response = client.get("/queue")
         assert "Acknowledge" in response.text
-        assert "Reject" not in response.text
+        # check for the action button text, not just the substring
+        assert "/reject/" not in response.text
         assert "Defer" not in response.text
 
 

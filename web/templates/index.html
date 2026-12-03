@@ -85,6 +85,11 @@
       {% if r.payload.get("last_suppressed_at") %}&nbsp;·&nbsp; last recurrence {{ r.payload.last_suppressed_at | localtime }}{% endif %}
     </p>
     {% endif %}
+    {% if ct == "host_health" %}
+    {% with payload = r.payload, open_detail = True %}
+    {% include "_host_health_detail.html" %}
+    {% endwith %}
+    {% endif %}
     {% if r.payload.get("bc_verdicts") or r.payload.get("breaking_changes") or r.payload.get("pueo_verdicts") %}
     <details open>
       <summary><span class="section-label label-diagnosis">Breaking Changes</span>Advisory — review before updating</summary>
@@ -1088,12 +1093,30 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
     }
     var rows = issues.map(function(iss) {
       var key = encodeURIComponent(iss.card_key);
+      var muteLabel = iss.reminders_off ? 'Unmute reminders' : 'Mute reminders';
+      var muteAction = iss.reminders_off ? '/known-issues/unmute/' + key : '/known-issues/mute/' + key;
+      var expandHtml = '<details style="margin-top:0.3rem;">' +
+        '<summary style="font-size:0.78rem;color:#888;cursor:pointer;">Details</summary>' +
+        '<div style="padding:0.4rem 0 0.1rem;">';
+      if (iss.summary) {
+        expandHtml += '<div style="font-size:0.82rem;color:#333;white-space:pre-wrap;margin-bottom:0.4rem;padding:0.5rem 0.6rem;background:#f8f8f8;border:1px solid #e0e0e0;border-radius:4px;">' + iss.summary.replace(/</g,'&lt;').replace(/>/g,'&gt;') + '</div>';
+      }
+      var whySuppressed = iss.last_action === 'acknowledged' ? 'Acknowledged' : 'Suppressed after ' + (iss.rejection_count || 0) + ' rejection(s)';
+      expandHtml += '<p style="font-size:0.78rem;color:#666;margin:0 0 0.3rem;"><strong>Why suppressed:</strong> ' + whySuppressed + '</p>';
+      expandHtml += '<p style="font-size:0.78rem;color:#666;margin:0 0 0.3rem;"><strong>Reminders:</strong> ' + (iss.reminders_off ? 'Muted' : 'Active') + ' &nbsp;' +
+        '<form method="POST" action="' + muteAction + '" style="display:inline;">' +
+          '<button type="submit" style="font-size:0.75rem;padding:0.1rem 0.45rem;background:#fff;border:1px solid #aaa;border-radius:3px;cursor:pointer;color:#555;">' + muteLabel + '</button>' +
+        '</form></p>';
+      if (iss.card_nid) {
+        expandHtml += '<p style="font-size:0.78rem;margin:0 0 0.2rem;"><a href="/history/' + iss.card_nid + '" style="color:#6366f1;">View original card</a></p>';
+      }
+      expandHtml += '</div></details>';
       return '<tr>' +
-        '<td style="padding:0.4rem 0.6rem;"><span style="background:#e9ecef;border-radius:3px;padding:0.1rem 0.4rem;font-size:0.78rem;">' + (iss.card_type || '—') + '</span></td>' +
-        '<td style="padding:0.4rem 0.6rem;font-size:0.88rem;">' + (iss.description || '—') + '</td>' +
-        '<td style="padding:0.4rem 0.6rem;font-size:0.8rem;color:#666;white-space:nowrap;">' + pueoFmt(iss.first_sent_at, 'minute') + '</td>' +
-        '<td style="padding:0.4rem 0.6rem;font-size:0.8rem;text-align:center;">' + (iss.rejection_count || 0) + '×</td>' +
-        '<td style="padding:0.4rem 0.6rem;">' +
+        '<td style="padding:0.4rem 0.6rem;vertical-align:top;"><span style="background:#e9ecef;border-radius:3px;padding:0.1rem 0.4rem;font-size:0.78rem;">' + (iss.card_type || '—') + '</span></td>' +
+        '<td style="padding:0.4rem 0.6rem;font-size:0.88rem;">' + (iss.description || '—') + expandHtml + '</td>' +
+        '<td style="padding:0.4rem 0.6rem;font-size:0.8rem;color:#666;white-space:nowrap;vertical-align:top;">' + pueoFmt(iss.first_sent_at, 'minute') + '</td>' +
+        '<td style="padding:0.4rem 0.6rem;font-size:0.8rem;text-align:center;vertical-align:top;">' + (iss.rejection_count || 0) + '</td>' +
+        '<td style="padding:0.4rem 0.6rem;vertical-align:top;">' +
           '<form method="POST" action="/known-issues/resolve/' + key + '" style="display:inline;">' +
             '<button type="submit" style="background:#28a745;color:#fff;border:none;padding:0.25rem 0.65rem;border-radius:4px;cursor:pointer;font-size:0.8rem;">Resolve</button>' +
           '</form>' +
@@ -1105,7 +1128,7 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
         '<th style="padding:0.3rem 0.6rem;text-align:left;font-weight:600;font-size:0.8rem;">Type</th>' +
         '<th style="padding:0.3rem 0.6rem;text-align:left;font-weight:600;font-size:0.8rem;">Description</th>' +
         '<th style="padding:0.3rem 0.6rem;text-align:left;font-weight:600;font-size:0.8rem;">Since</th>' +
-        '<th style="padding:0.3rem 0.6rem;text-align:center;font-weight:600;font-size:0.8rem;">×</th>' +
+        '<th style="padding:0.3rem 0.6rem;text-align:center;font-weight:600;font-size:0.8rem;">Rejections</th>' +
         '<th style="padding:0.3rem 0.6rem;font-size:0.8rem;"></th>' +
       '</tr></thead>' +
       '<tbody>' + rows.join('') + '</tbody>' +
