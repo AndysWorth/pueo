@@ -227,14 +227,34 @@ def get_known_issue_note(conn: sqlite3.Connection, card_key: str) -> Optional[st
     return row[0] if row else None
 
 
-def mark_card_resolved(conn: sqlite3.Connection, card_key: str) -> None:
-    """Mark condition as resolved; next occurrence starts fresh."""
+def mark_card_resolved(
+    conn: sqlite3.Connection,
+    card_key: str,
+    *,
+    watch_dir: Optional[str] = None,
+) -> None:
+    """Mark condition as resolved; next occurrence starts fresh.
+
+    When watch_dir is provided, also closes any pending reminder card for this key.
+    """
     now = time.time()
     conn.execute(
         "UPDATE hitl_suppression SET resolved_at = ?, known_issue = 0 WHERE card_key = ?",
         (now, card_key),
     )
     conn.commit()
+    if watch_dir:
+        close_known_issue_reminder(watch_dir, card_key)
+
+
+def close_known_issue_reminder(watch_dir: str, card_key: str) -> None:
+    """Write a .resolved sentinel for the stable reminder card of this key."""
+    reminder_nid = stable_nid(f"ki_reminder:{card_key}")
+    resolved_path = Path(watch_dir) / f"{reminder_nid}.resolved"
+    try:
+        resolved_path.touch()
+    except Exception:  # nosec B110
+        pass
 
 
 def resolve_card(

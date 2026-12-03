@@ -738,3 +738,52 @@ def test_get_known_issues_returns_new_fields(conn):
     assert issue["card_nid"] == "abc123"
     assert issue["reminders_off"] is False
     assert "last_action" in issue
+
+
+# ---------------------------------------------------------------------------
+# close_known_issue_reminder
+# ---------------------------------------------------------------------------
+
+
+def test_close_known_issue_reminder_writes_resolved_sentinel(tmp_path):
+    from utils.hitl.hitl_tracker import close_known_issue_reminder, stable_nid
+
+    key = "host_health:test:reminder_close"
+    close_known_issue_reminder(str(tmp_path), key)
+    reminder_nid = stable_nid(f"ki_reminder:{key}")
+    assert (tmp_path / f"{reminder_nid}.resolved").exists()
+
+
+def test_close_known_issue_reminder_idempotent(tmp_path):
+    from utils.hitl.hitl_tracker import close_known_issue_reminder, stable_nid
+
+    key = "host_health:test:idempotent"
+    close_known_issue_reminder(str(tmp_path), key)
+    close_known_issue_reminder(str(tmp_path), key)
+    reminder_nid = stable_nid(f"ki_reminder:{key}")
+    assert (tmp_path / f"{reminder_nid}.resolved").exists()
+
+
+def test_mark_card_resolved_with_watch_dir_closes_reminder(conn, tmp_path):
+    from utils.hitl.hitl_tracker import stable_nid
+
+    key = "host_health:test:auto_close"
+    mark_card_acknowledged(conn, key)
+    mark_card_resolved(conn, key, watch_dir=str(tmp_path))
+    reminder_nid = stable_nid(f"ki_reminder:{key}")
+    assert (tmp_path / f"{reminder_nid}.resolved").exists()
+    row = conn.execute(
+        "SELECT resolved_at FROM hitl_suppression WHERE card_key = ?", (key,)
+    ).fetchone()
+    assert row[0] is not None
+
+
+def test_mark_card_resolved_without_watch_dir_no_file(conn, tmp_path):
+    """When watch_dir is omitted, no .resolved file is written."""
+    from utils.hitl.hitl_tracker import stable_nid
+
+    key = "host_health:test:no_watch_dir"
+    mark_card_acknowledged(conn, key)
+    mark_card_resolved(conn, key)
+    reminder_nid = stable_nid(f"ki_reminder:{key}")
+    assert not (tmp_path / f"{reminder_nid}.resolved").exists()

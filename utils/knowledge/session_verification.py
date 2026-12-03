@@ -341,6 +341,7 @@ ACTIONABLE_CARD_TYPES: frozenset[str] = frozenset(
         "companion_setup",
         "device_recurring",
         "sensor_stats",
+        "known_issue_reminder",
     }
 )
 

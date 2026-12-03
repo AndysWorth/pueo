@@ -1768,6 +1768,95 @@ class TestSuppressAndKnownIssues:
             ).fetchone()
         assert row is not None and row[0] is not None
 
+    def test_resolve_known_issue_closes_reminder_card(self, tmp_path, monkeypatch):
+        """POST /known-issues/resolve/ should write a .resolved sentinel for the reminder."""
+        import sqlite3
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+        from utils.hitl.hitl_tracker import (
+            mark_card_acknowledged,
+            mark_card_sent,
+            stable_nid,
+        )
+
+        db = self._setup(tmp_path, monkeypatch)
+        with sqlite3.connect(db) as conn:
+            mark_card_sent(conn, "resource:disk_critical", "disk_recovery", "Disk full")
+            mark_card_acknowledged(conn, "resource:disk_critical")
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        client.post(
+            "/known-issues/resolve/resource:disk_critical", follow_redirects=False
+        )
+        reminder_nid = stable_nid("ki_reminder:resource:disk_critical")
+        assert (tmp_path / f"{reminder_nid}.resolved").exists()
+
+    def test_keep_known_issue_resets_reminder_clock_and_closes_card(
+        self, tmp_path, monkeypatch
+    ):
+        import sqlite3
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+        from utils.hitl.hitl_tracker import (
+            mark_card_acknowledged,
+            mark_card_sent,
+            stable_nid,
+        )
+
+        db = self._setup(tmp_path, monkeypatch)
+        with sqlite3.connect(db) as conn:
+            mark_card_sent(conn, "resource:disk_critical", "disk_recovery", "Disk full")
+            mark_card_acknowledged(conn, "resource:disk_critical")
+            # Set last_action_at to 0 so we can verify it was updated.
+            conn.execute(
+                "UPDATE hitl_suppression SET last_action_at = 0 WHERE card_key = ?",
+                ("resource:disk_critical",),
+            )
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post(
+            "/known-issues/keep/resource:disk_critical", follow_redirects=False
+        )
+        assert resp.status_code == 303
+        # DB row should have a fresh last_action_at.
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT last_action_at FROM hitl_suppression WHERE card_key = ?",
+                ("resource:disk_critical",),
+            ).fetchone()
+        assert row[0] > 1
+        # Reminder sentinel written.
+        reminder_nid = stable_nid("ki_reminder:resource:disk_critical")
+        assert (tmp_path / f"{reminder_nid}.resolved").exists()
+
+    def test_mute_known_issue_sets_reminders_off_and_closes_card(
+        self, tmp_path, monkeypatch
+    ):
+        import sqlite3
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+        from utils.hitl.hitl_tracker import (
+            mark_card_acknowledged,
+            mark_card_sent,
+            stable_nid,
+        )
+
+        db = self._setup(tmp_path, monkeypatch)
+        with sqlite3.connect(db) as conn:
+            mark_card_sent(conn, "resource:disk_critical", "disk_recovery", "Disk full")
+            mark_card_acknowledged(conn, "resource:disk_critical")
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post(
+            "/known-issues/mute/resource:disk_critical", follow_redirects=False
+        )
+        assert resp.status_code == 303
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT reminders_off FROM hitl_suppression WHERE card_key = ?",
+                ("resource:disk_critical",),
+            ).fetchone()
+        assert row[0] == 1
+        reminder_nid = stable_nid("ki_reminder:resource:disk_critical")
+        assert (tmp_path / f"{reminder_nid}.resolved").exists()
+
 
 class TestDismissNotificationRoute:
     """Tests for the /dismiss-notification/{card_id} POST route."""
