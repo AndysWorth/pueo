@@ -1177,6 +1177,15 @@ async def supervisor_main(config_path: Path) -> None:
 
         _get_logger("main").warning("model_auto_select_failed", error=str(exc))
 
+    try:
+        from utils.disk.hardware import run_think_probe as _run_think_probe
+
+        await _run_think_probe(cfg.OLLAMA_MODEL, cfg.DB_PATH)
+    except Exception as _exc:  # nosec B110 — probe must not block startup
+        from utils.core.logging import get_logger as _get_logger
+
+        _get_logger("main").warning("think_probe_startup_failed", error=str(_exc))
+
     # Deferred after auto-select so ha_log_monitor.py captures the final OLLAMA_MODEL.
     from agents.ha_log_monitor import (
         poll_for_notifications,

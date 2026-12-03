@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Optional, Union
 
-ThinkValue = Union[bool, Literal["low", "medium", "high"], None]
+ThinkValue = Union[bool, Literal["minimal", "none", "low", "medium", "high"], None]
 
 
 @dataclass
@@ -143,21 +143,25 @@ def one_shot_think(model_name: str | None = None) -> ThinkValue:
 
     One-shot calls must never think: thinking tokens consume the ``num_predict``
     budget before any content is written, producing ``done_reason=length`` and
-    empty JSON.  For thinking-capable models we explicitly pass ``think=False``;
-    for non-thinking models or openai_compat we pass ``None`` (omit the param).
+    empty JSON.  For thinking-capable models we return the probe-resolved
+    off-value (e.g. ``"minimal"`` for models that ignore ``False``); for
+    non-thinking models or openai_compat we return ``None`` (omit the param).
     """
     import config as _cfg
 
     if _cfg.LLM_PROVIDER == "openai_compat":
         return None  # openai_compat ignores think; don't pass it
 
-    from utils.disk.hardware import list_ollama_models
+    from utils.disk.hardware import get_think_off_resolved, list_ollama_models
 
     name = model_name or _cfg.OLLAMA_MODEL
     models = list_ollama_models()
     info = next((m for m in models if m.name == name), None)
     if info is not None and info.has_thinking:
-        return False
+        # Return the probe-resolved value: False normally, or a level string
+        # for models that ignore think=False (central substitution in OllamaClient
+        # would also catch this, but returning it here makes one_shot_options correct too).
+        return get_think_off_resolved(name)  # type: ignore[return-value]
     return None  # non-thinking model: omit the param
 
 

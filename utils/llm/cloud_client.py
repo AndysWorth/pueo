@@ -186,7 +186,9 @@ class ClaudeAPIClient:
         messages: list[dict],
         options: dict,
         format: dict,
-        think: Union[bool, Literal["low", "medium", "high"], None] = None,
+        think: Union[
+            bool, Literal["minimal", "none", "low", "medium", "high"], None
+        ] = None,
     ) -> Any:
         """Structured output via Anthropic tool-forcing.
 
