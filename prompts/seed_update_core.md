@@ -58,6 +58,15 @@ releases (2026.9.x → 2026.10.x) may carry breaking changes.
 - `confidence`: 0.9+ only when the digest was `complete` and all BCs were assessed.
   Lower confidence if the digest was incomplete or notes unavailable.
 
+## BC assessment rules
+
+- **Custom-integration BC, no custom_components installed**: `no_action` — no custom
+  integrations are present to be affected.
+- **Custom-integration BC, scan shows no hit for the removed API pattern**:
+  `no_action` — none of the installed custom integrations use the API being changed.
+- **Custom-integration BC, scan shows hits**: `user_check` — one or more custom
+  integrations may need updating; name the integrations from the evidence.
+
 ## Forbidden tools in this session
 
 - `read_source` — the digest already has what you need.

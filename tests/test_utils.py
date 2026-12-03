@@ -14987,6 +14987,178 @@ class TestBCEvidenceCompleteness:
 
 
 # ---------------------------------------------------------------------------
+# Custom-integration BC evidence (S4)
+# ---------------------------------------------------------------------------
+
+
+class TestCustomIntegrationBCEvidence:
+    """Tests for S4 additions: symbol extraction, dir listing, evidence rendering."""
+
+    def _make_ssh(self, run_responses: dict):
+        class _FakeSSH:
+            async def run(self, command: str, check: bool = False):
+                if command in run_responses:
+                    return run_responses[command]
+                return (1, "", "not found")
+
+        return _FakeSSH()
+
+    # -- symbol extraction --
+
+    def test_extract_camelcase_symbols(self):
+        """CamelCase identifiers with 2+ uppercase letters are extracted."""
+        from utils.ha.update_bc_evidence import _extract_custom_integration_symbols
+
+        body = "Custom integrations that return FlowResultType.FORM or use StepType."
+        result = _extract_custom_integration_symbols(body)
+        assert "FlowResultType" in result
+        assert "StepType" in result
+
+    def test_extract_snake_multi_under_symbols(self):
+        """snake_case identifiers with 2+ underscores are extracted."""
+        from utils.ha.update_bc_evidence import _extract_custom_integration_symbols
+
+        body = "Call async_show_form or use _create_config_flow to register."
+        result = _extract_custom_integration_symbols(body)
+        assert "async_show_form" in result
+
+    def test_extract_backtick_symbols(self):
+        """Backtick-quoted identifiers containing underscores are extracted."""
+        from utils.ha.update_bc_evidence import _extract_custom_integration_symbols
+
+        body = "Custom integrations using `show_form_step` will need updating."
+        result = _extract_custom_integration_symbols(body)
+        assert "show_form_step" in result
+
+    def test_extract_no_state_words(self):
+        """State words and short words are not returned."""
+        from utils.ha.update_bc_evidence import _extract_custom_integration_symbols
+
+        body = "Custom integrations with on off none true false ok form stop."
+        result = _extract_custom_integration_symbols(body)
+        assert "on" not in result
+        assert "none" not in result
+
+    def test_extract_capped_at_max_tokens(self):
+        """Symbol list is capped at _MAX_TOKENS entries."""
+        from utils.ha.update_bc_evidence import (
+            _extract_custom_integration_symbols,
+            _MAX_TOKENS,
+        )
+
+        body = " ".join(f"async_do_thing_{i}" for i in range(_MAX_TOKENS + 5))
+        result = _extract_custom_integration_symbols(body)
+        assert len(result) <= _MAX_TOKENS
+
+    # -- dir listing --
+
+    def test_list_dirs_happy_path(self):
+        """Returns sorted list of directory names from ls output."""
+        import asyncio
+        from utils.ha.update_bc_evidence import _list_custom_component_dirs
+
+        ssh = self._make_ssh(
+            {
+                "ls /config/custom_components 2>/dev/null": (
+                    0,
+                    "spook\nnoaa_it_all\n",
+                    "",
+                )
+            }
+        )
+        result = asyncio.run(_list_custom_component_dirs(ssh))
+        assert result == ["noaa_it_all", "spook"]
+
+    def test_list_dirs_missing(self):
+        """Returns empty list when directory is absent (rc != 0)."""
+        import asyncio
+        from utils.ha.update_bc_evidence import _list_custom_component_dirs
+
+        ssh = self._make_ssh({})
+        result = asyncio.run(_list_custom_component_dirs(ssh))
+        assert result == []
+
+    def test_list_dirs_no_ssh(self):
+        """Returns empty list when ssh_client is None."""
+        import asyncio
+        from utils.ha.update_bc_evidence import _list_custom_component_dirs
+
+        result = asyncio.run(_list_custom_component_dirs(None))
+        assert result == []
+
+    # -- evidence rendering --
+
+    def test_evidence_lines_no_custom_components(self):
+        """When scanned but no dirs installed, says 'none'."""
+        from utils.knowledge.ha_release_report import BCEvidence, _evidence_lines
+
+        ev = BCEvidence(custom_integration_scanned=True, custom_component_dirs=[])
+        lines = _evidence_lines(ev)
+        assert any("none" in ln.lower() for ln in lines if "Custom" in ln)
+
+    def test_evidence_lines_no_hits(self):
+        """When dirs present but no hits, says no removed API pattern used."""
+        from utils.knowledge.ha_release_report import BCEvidence, _evidence_lines
+
+        ev = BCEvidence(
+            custom_integration_scanned=True,
+            custom_component_dirs=["my_int", "other_int"],
+            custom_component_hits={},
+        )
+        lines = _evidence_lines(ev)
+        assert any("No custom_components use" in ln for ln in lines)
+        assert any("my_int" in ln for ln in lines)
+
+    def test_evidence_lines_with_hits(self):
+        """When hits found, names the integrations and symbols."""
+        from utils.knowledge.ha_release_report import BCEvidence, _evidence_lines
+
+        ev = BCEvidence(
+            custom_integration_scanned=True,
+            custom_component_dirs=["my_int"],
+            custom_component_hits={
+                "async_show_form": [
+                    "/config/custom_components/my_int/flow.py:10: async_show_form()"
+                ]
+            },
+        )
+        lines = _evidence_lines(ev)
+        assert any("my_int" in ln for ln in lines)
+        assert any("async_show_form" in ln for ln in lines)
+
+    def test_evidence_not_scanned_renders_nothing(self):
+        """When custom_integration_scanned is False, no custom-component lines."""
+        from utils.knowledge.ha_release_report import BCEvidence, _evidence_lines
+
+        ev = BCEvidence(custom_integration_scanned=False)
+        lines = _evidence_lines(ev)
+        assert not any(
+            "Custom integrations" in ln or "custom_components" in ln for ln in lines
+        )
+
+    # -- BCEvidence model round-trip --
+
+    def test_bce_model_json_round_trip(self):
+        """BCEvidence with custom-integration fields survives JSON round-trip."""
+        from utils.knowledge.ha_release_report import BCEvidence
+
+        ev = BCEvidence(
+            custom_integration_scanned=True,
+            custom_component_dirs=["spook"],
+            custom_component_hits={
+                "FlowResultType": [
+                    "/config/custom_components/spook/x.py:1: FlowResultType.FORM"
+                ]
+            },
+        )
+        data = ev.model_dump_json()
+        ev2 = BCEvidence.model_validate_json(data)
+        assert ev2.custom_integration_scanned is True
+        assert ev2.custom_component_dirs == ["spook"]
+        assert "FlowResultType" in ev2.custom_component_hits
+
+
+# ---------------------------------------------------------------------------
 # os_applicability — board-heading parser and fetch helper (#1257)
 # ---------------------------------------------------------------------------
 
