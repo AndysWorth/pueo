@@ -2036,6 +2036,7 @@ async def _run_update_analysis(
                             think=False,
                             limit_review=False,
                             num_predict=_pueo_num_predict,
+                            knowledge_scope="runbook_only",
                         )
                         _retry_note = executor._pueo_rejection_note  # type: ignore[attr-defined]
                         _pueo_result = await _pueo_loop.run(
