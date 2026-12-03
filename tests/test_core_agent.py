@@ -816,6 +816,97 @@ class TestInvestigationKnowledgeQueries:
             == "host health resolution_issue no_current_backup"
         )
 
+    def test_runbook_only_scope_skips_semantic_query(self):
+        """knowledge_scope='runbook_only' returns empty without calling query()."""
+        import asyncio as _asyncio
+
+        from utils.agent.agent_loop import AgentLoop
+        from utils.agent.tool_registry import build_ha_tool_registry
+        from utils.llm.ollama_client import FakeToolCallingLLMClient
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.hitl.notify import FakeNotifier
+        from utils.knowledge.knowledge_store import FakeKnowledgeStore
+
+        class _TrackingStore(FakeKnowledgeStore):
+            def __init__(self):
+                super().__init__()
+                self.query_called = False
+
+            def query(self, *args, **kwargs):
+                self.query_called = True
+                return super().query(*args, **kwargs)
+
+        store = _TrackingStore()
+        store.upsert(
+            "strategies",
+            ids=["s1"],
+            documents=["ZHA error: fix by restarting"],
+            metadatas=[{"source": "s1"}],
+        )
+        executor = ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(),
+            notifier=FakeNotifier(),
+            knowledge_store=store,
+        )
+        loop = AgentLoop(
+            llm_client=FakeToolCallingLLMClient([]),
+            tool_executor=executor,
+            tool_registry=build_ha_tool_registry(),
+            knowledge_store=store,
+            knowledge_scope="runbook_only",
+        )
+        result = _asyncio.run(loop._pre_inject_knowledge("ZHA error"))
+        # No sig_chunks (no db_path / signature), so returns empty without querying.
+        assert result == ""
+        assert not store.query_called
+
+    def test_runbook_only_scope_does_not_affect_default(self):
+        """Default knowledge_scope= does call the semantic query."""
+        import asyncio as _asyncio
+
+        from utils.agent.agent_loop import AgentLoop
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.agent.tool_registry import build_ha_tool_registry
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.hitl.notify import FakeNotifier
+        from utils.knowledge.knowledge_store import FakeKnowledgeStore
+        from utils.llm.ollama_client import FakeToolCallingLLMClient
+
+        class _TrackingStore(FakeKnowledgeStore):
+            def __init__(self):
+                super().__init__()
+                self.query_called = False
+
+            def query(self, *args, **kwargs):
+                self.query_called = True
+                return super().query(*args, **kwargs)
+
+        store = _TrackingStore()
+        store.upsert(
+            "strategies",
+            ids=["s1"],
+            documents=["ZHA error: fix by restarting"],
+            metadatas=[{"source": "s1"}],
+        )
+        executor = ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(),
+            notifier=FakeNotifier(),
+            knowledge_store=store,
+        )
+        loop = AgentLoop(
+            llm_client=FakeToolCallingLLMClient([]),
+            tool_executor=executor,
+            tool_registry=build_ha_tool_registry(),
+            knowledge_store=store,
+        )
+        _asyncio.run(loop._pre_inject_knowledge("ZHA error"))
+        assert store.query_called
+
 
 class TestAgentLoopPreInjectHaProfile:
     """AgentLoop._pre_inject_ha_profile prepends a compact profile block."""

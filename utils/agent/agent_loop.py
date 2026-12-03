@@ -793,6 +793,7 @@ class AgentLoop:
         seed: Optional[int] = None,
         exclude_prior_session_types: Optional[list[str]] = None,
         suppress_timeline: bool = False,
+        knowledge_scope: str = "",
     ) -> None:
         if model is _UNSET:
             from utils.llm.llm_factory import _default_model_for_provider
@@ -834,6 +835,7 @@ class AgentLoop:
             exclude_prior_session_types or []
         )
         self._suppress_timeline = suppress_timeline
+        self._knowledge_scope: str = knowledge_scope
         self._llm_captures: list = []
         self._tool_call_records: list[ToolCallRecord] = []
         self._seen_calls: dict[tuple[str, str], tuple[int, str]] = {}
@@ -1018,6 +1020,19 @@ class AgentLoop:
                     count=len(sig_chunks),
                     ids=[getattr(c, "chunk_id", "") for c in sig_chunks],
                 )
+
+        # runbook_only: skip the semantic query so docs chunks cannot supply quotes
+        # for verdict tools (e.g. pueo-impact).  Return only the signature runbook.
+        if self._knowledge_scope == "runbook_only":
+            if not sig_chunks:
+                return ""
+            if self._executor is not None:
+                self._executor._query_knowledge_had_results = True
+                for _c in sig_chunks:
+                    _cid = getattr(_c, "chunk_id", "")
+                    if _cid:
+                        self._executor._pre_injected_chunk_ids.add(_cid)
+            return _format_knowledge_block(sig_chunks)
 
         effective_query = (query_text or initial_context)[:500]
         try:

@@ -75,14 +75,17 @@ PUEO_HA_DEPENDENCIES: dict[str, list[dict[str, Any]]] = {
         {
             "cmd": "hacs/repositories/list",
             "feature": "HACS integration discovery (HA <2026.11 fallback)",
+            "superseded_from": "2026.11",
         },
         {
             "cmd": "hacs/repositories/add",
             "feature": "HACS integration add (HA <2026.11 fallback)",
+            "superseded_from": "2026.11",
         },
         {
             "cmd": "hacs/repository/download",
             "feature": "HACS integration download (HA <2026.11 fallback)",
+            "superseded_from": "2026.11",
         },
         {
             "cmd": "repairs/list_issues",
@@ -305,6 +308,7 @@ PUEO_HA_DEPENDENCIES: dict[str, list[dict[str, Any]]] = {
             "feature": "HACS integration discovery and companion provisioning (HA <2026.11)",
             "note": "Replaced by built-in Marketplace in HA 2026.11+; cannot be installed on 2026.11+",
             "terms": ["HACS"],
+            "superseded_from": "2026.11",
         },
         {
             "domain": "spook",
@@ -326,6 +330,7 @@ PUEO_HA_DEPENDENCIES: dict[str, list[dict[str, Any]]] = {
         {
             "pattern": "hacs/restart_required_*",
             "feature": "HACS restart-required repair detection in log monitor (HA <2026.11)",
+            "superseded_from": "2026.11",
         },
     ],
     "ssh_file_paths": [

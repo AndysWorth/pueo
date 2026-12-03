@@ -570,9 +570,27 @@ def _is_specific_term(term: str, sections: set[str]) -> bool:
     return bool(sections & {"integrations", "ssh_commands"}) or "/" in term
 
 
+def _version_ge(version: str, threshold: str) -> bool:
+    """Return True when ``version`` >= ``threshold`` (YYYY.M[.patch] strings)."""
+    try:
+
+        def _parts(v: str) -> tuple[int, ...]:
+            return tuple(int(x) for x in v.split("."))
+
+        v_parts = _parts(version)
+        t_parts = _parts(threshold)
+        length = max(len(v_parts), len(t_parts))
+        v_parts += (0,) * (length - len(v_parts))
+        t_parts += (0,) * (length - len(t_parts))
+        return v_parts >= t_parts
+    except (ValueError, AttributeError):
+        return False
+
+
 def find_pueo_dependency_hits(
     texts: list[tuple[str, str]],
     manifest: dict[str, list[dict[str, Any]]],
+    installed_version: str = "",
 ) -> list[PueoDependencyHit]:
     """Find release-note passages that mention something Pueo depends on.
 
@@ -586,6 +604,17 @@ def find_pueo_dependency_hits(
 
     hits: list[PueoDependencyHit] = []
     for term, owners in sorted(dependency_term_index(manifest).items()):
+        # Skip terms where every owning entry is superseded at the installed version.
+        if (
+            installed_version
+            and owners
+            and all(
+                "superseded_from" in entry
+                and _version_ge(installed_version, entry["superseded_from"])
+                for _, entry in owners
+            )
+        ):
+            continue
         sections = {section for section, _ in owners}
         kind = "integrations" if "integrations" in sections else owners[0][0]
         specific = _is_specific_term(term, sections)
@@ -971,7 +1000,9 @@ async def build_core_release_report(
         from utils.ha.pueo_dependencies import PUEO_HA_DEPENDENCIES
 
         _pueo_manifest = PUEO_HA_DEPENDENCIES
-    report.pueo_dependency_hits = find_pueo_dependency_hits(scan_texts, _pueo_manifest)
+    report.pueo_dependency_hits = find_pueo_dependency_hits(
+        scan_texts, _pueo_manifest, installed_version
+    )
     log.info(
         "pueo_dependency_scan",
         version=version,

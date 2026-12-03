@@ -345,3 +345,106 @@ class TestFindPueoDependencyHits:
 
     def test_no_texts_no_hits(self):
         assert find_pueo_dependency_hits([], PUEO_HA_DEPENDENCIES) == []
+
+    def test_hacs_skipped_when_superseded(self):
+        """hacs term is skipped when installed_version >= superseded_from on all entries."""
+        manifest: dict = {
+            "websocket_commands": [
+                {
+                    "cmd": "hacs/repositories/list",
+                    "feature": "f",
+                    "superseded_from": "2026.11",
+                },
+            ],
+            "integrations": [
+                {
+                    "domain": "hacs",
+                    "terms": ["HACS"],
+                    "feature": "f",
+                    "superseded_from": "2026.11",
+                },
+            ],
+        }
+        hits = find_pueo_dependency_hits(
+            [("blog:2026.12", "HACS was removed and replaced by Marketplace")],
+            manifest,
+            installed_version="2026.12.0",
+        )
+        assert hits == []
+
+    def test_hacs_scanned_on_older_version(self):
+        """hacs term is scanned when installed_version < superseded_from."""
+        manifest: dict = {
+            "websocket_commands": [
+                {
+                    "cmd": "hacs/repositories/list",
+                    "feature": "f",
+                    "superseded_from": "2026.11",
+                },
+            ],
+            "integrations": [
+                {
+                    "domain": "hacs",
+                    "terms": ["HACS"],
+                    "feature": "f",
+                    "superseded_from": "2026.11",
+                },
+            ],
+        }
+        hits = find_pueo_dependency_hits(
+            [("blog:2026.12", "HACS was removed and replaced by Marketplace")],
+            manifest,
+            installed_version="2026.10.6",
+        )
+        assert any(h.dependency == "hacs" for h in hits)
+
+    def test_term_not_skipped_when_one_entry_not_superseded(self):
+        """A term is not skipped when at least one owning entry has no superseded_from."""
+        manifest: dict = {
+            "websocket_commands": [
+                {
+                    "cmd": "hacs/repositories/list",
+                    "feature": "f",
+                    "superseded_from": "2026.11",
+                },
+                {
+                    "cmd": "hacs/repositories/add",
+                    "feature": "f",
+                    # no superseded_from
+                },
+            ],
+        }
+        hits = find_pueo_dependency_hits(
+            [("blog", "HACS repositories were changed and removed")],
+            manifest,
+            installed_version="2026.12.0",
+        )
+        assert any(h.dependency == "hacs" for h in hits)
+
+    def test_hacs_skipped_in_full_manifest_on_2026_11(self):
+        """The real manifest's hacs entries are all marked superseded_from=2026.11."""
+        hits = find_pueo_dependency_hits(
+            [("blog:2026.12", "HACS was removed and replaced by Marketplace")],
+            PUEO_HA_DEPENDENCIES,
+            installed_version="2026.12.0",
+        )
+        assert not any(h.dependency == "hacs" for h in hits)
+
+    def test_version_gate_no_installed_version_scans_all(self):
+        """When installed_version is empty string, the version gate is skipped."""
+        manifest: dict = {
+            "integrations": [
+                {
+                    "domain": "hacs",
+                    "terms": ["HACS"],
+                    "feature": "f",
+                    "superseded_from": "2026.11",
+                },
+            ],
+        }
+        hits = find_pueo_dependency_hits(
+            [("blog:2026.12", "HACS was removed and replaced by Marketplace")],
+            manifest,
+            installed_version="",
+        )
+        assert any(h.dependency == "hacs" for h in hits)
