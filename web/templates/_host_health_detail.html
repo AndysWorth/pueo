@@ -1,0 +1,29 @@
+{% set _hh_rc = payload.get("root_cause", "") %}
+{% set _hh_actions = payload.get("recommended_actions", []) %}
+{% set _hh_evidence = payload.get("evidence", {}) %}
+{% set _hh_vq = payload.get("verification_question", "") %}
+{% if _hh_rc or _hh_actions or _hh_evidence %}
+<details {% if open_detail %}open{% endif %}>
+  <summary><span class="section-label label-health">Host Health</span>Analysis</summary>
+  {% if _hh_rc %}
+  <p style="font-size:0.88rem;margin:0.5rem 0 0.4rem;"><strong>Root cause:</strong> {{ _hh_rc }}</p>
+  {% endif %}
+  {% if _hh_actions %}
+  <p style="font-size:0.82rem;margin:0 0 0.2rem;color:#555;"><strong>Recommended actions:</strong></p>
+  <ul style="font-size:0.85rem;margin:0 0 0.5rem 1.2rem;padding:0;">
+    {% for _a in _hh_actions %}<li>{{ _a }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% if _hh_evidence %}
+  <div class="kv-grid" style="margin-top:0.4rem;">
+    {% for k, v in _hh_evidence.items() %}
+    <span class="k">{{ k }}</span>
+    <span class="v">{{ v }}</span>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% if _hh_vq %}
+  <p style="font-size:0.82rem;margin:0.5rem 0 0;color:#555;font-style:italic;">{{ _hh_vq }}</p>
+  {% endif %}
+</details>
+{% endif %}

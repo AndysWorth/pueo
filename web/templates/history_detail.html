@@ -6,7 +6,6 @@
   .section-label { display: inline-block; font-size: 0.68rem; font-weight: 700; padding: 0.15rem 0.45rem;
     border-radius: 3px; text-transform: uppercase; letter-spacing: 0.06em; margin-right: 0.4rem; }
   .label-detail { background: #dbeafe; color: #1d4ed8; }
-  .label-health { background: #dcfce7; color: #166534; }
   details { margin-bottom: 0.75rem; }
   summary { font-size: 0.82rem; color: #555; cursor: pointer; }
   pre { font-size: 0.78rem; background: #f8f8f8; border: 1px solid #e0e0e0; border-radius: 4px;
@@ -39,35 +38,9 @@
 
   {% set ct = card.payload.get("card_type", "") %}
   {% if ct == "host_health" %}
-  {% set rc = card.payload.get("root_cause", "") %}
-  {% set actions = card.payload.get("recommended_actions", []) %}
-  {% set evidence = card.payload.get("evidence", {}) %}
-  {% set vq = card.payload.get("verification_question", "") %}
-  {% if rc or actions or evidence %}
-  <details open>
-    <summary><span class="section-label label-health">Host Health</span>Analysis</summary>
-    {% if rc %}
-    <p style="font-size:0.88rem;margin:0.5rem 0 0.4rem;"><strong>Root cause:</strong> {{ rc }}</p>
-    {% endif %}
-    {% if actions %}
-    <p style="font-size:0.82rem;margin:0 0 0.2rem;color:#555;"><strong>Recommended actions:</strong></p>
-    <ul style="font-size:0.85rem;margin:0 0 0.5rem 1.2rem;padding:0;">
-      {% for a in actions %}<li>{{ a }}</li>{% endfor %}
-    </ul>
-    {% endif %}
-    {% if evidence %}
-    <div class="kv-grid" style="margin-top:0.4rem;">
-      {% for k, v in evidence.items() %}
-      <span class="k">{{ k }}</span>
-      <span class="v">{{ v }}</span>
-      {% endfor %}
-    </div>
-    {% endif %}
-    {% if vq %}
-    <p style="font-size:0.82rem;margin:0.5rem 0 0;color:#555;font-style:italic;">{{ vq }}</p>
-    {% endif %}
-  </details>
-  {% endif %}
+  {% with payload = card.payload, open_detail = True %}
+  {% include "_host_health_detail.html" %}
+  {% endwith %}
   {% endif %}
 
   <details>

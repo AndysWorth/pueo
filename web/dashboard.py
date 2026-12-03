@@ -3646,10 +3646,14 @@ async def _trigger_chat_distillation(
 @app.get("/known-issues")
 async def known_issues() -> JSONResponse:
     """Return all active Known Issues as JSON."""
-    from utils.hitl.hitl_tracker import get_known_issues
+    from utils.hitl.hitl_tracker import backfill_summary, get_known_issues
 
     def _load() -> list:
         with sqlite3.connect(DB_PATH) as conn:
+            issues = get_known_issues(conn)
+            for iss in issues:
+                if not iss.get("summary"):
+                    backfill_summary(conn, iss["card_key"], NOTIFY_WATCH_DIR)
             return get_known_issues(conn)
 
     issues = await asyncio.to_thread(_load)
@@ -3686,6 +3690,18 @@ async def mute_known_issue(card_key: str) -> RedirectResponse:
 
     await asyncio.to_thread(_hitl_write, _mute, card_key)
     await asyncio.to_thread(close_known_issue_reminder, NOTIFY_WATCH_DIR, card_key)
+    return RedirectResponse(url="/queue", status_code=303)
+
+
+@app.post("/known-issues/unmute/{card_key:path}")
+async def unmute_known_issue(card_key: str) -> RedirectResponse:
+    """Resume reminder cards for this Known Issue."""
+    from utils.hitl.hitl_tracker import set_reminders_off
+
+    def _unmute(conn: sqlite3.Connection, key: str) -> None:
+        set_reminders_off(conn, key, False)
+
+    await asyncio.to_thread(_hitl_write, _unmute, card_key)
     return RedirectResponse(url="/queue", status_code=303)
 
 
