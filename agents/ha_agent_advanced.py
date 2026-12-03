@@ -1411,7 +1411,10 @@ def should_send_log_triage_hitl(
 
 
 def mark_log_triage_hitl_sent(
-    conn: sqlite3.Connection, fingerprint: str, now: float
+    conn: sqlite3.Connection,
+    fingerprint: str,
+    now: float,
+    description: str = "",
 ) -> None:
     """Record that an approval card was sent for this fingerprint.
 
@@ -1430,11 +1433,12 @@ def mark_log_triage_hitl_sent(
     # should_send_log_triage_hitl() can block cooldown-elapsed re-fires.
     from utils.hitl.hitl_tracker import mark_card_sent
 
+    desc = description[:100] if description else f"Log triage: {fingerprint}"
     mark_card_sent(
         conn,
         f"log_triage:{fingerprint}",
         "log_triage",
-        f"Log triage: {fingerprint}",
+        desc,
     )
 
 

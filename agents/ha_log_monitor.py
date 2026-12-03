@@ -165,12 +165,12 @@ def _triage_check_and_record(fingerprint: str, now: float) -> bool:
         )
 
 
-def _triage_mark_hitl_sent(fingerprint: str, now: float) -> None:
+def _triage_mark_hitl_sent(fingerprint: str, now: float, description: str = "") -> None:
     """Mark a log-triage fingerprint as HITL-sent. Sync — call via asyncio.to_thread."""
     from .ha_agent_advanced import mark_log_triage_hitl_sent
 
     with sqlite3.connect(_config.DB_PATH) as _conn:
-        mark_log_triage_hitl_sent(_conn, fingerprint, now)
+        mark_log_triage_hitl_sent(_conn, fingerprint, now, description=description)
 
 
 def _update_check_should_send(suppression_key: str) -> bool:
@@ -1956,8 +1956,12 @@ async def tail_remote_log_stream(
                         _suppression_key = f"log_triage:{_fingerprint}"
                         from utils.hitl.hitl_tracker import stable_nid
 
+                        _triage_desc = evaluation.root_cause_summary[:100]
                         await asyncio.to_thread(
-                            _triage_mark_hitl_sent, _fingerprint, _now
+                            _triage_mark_hitl_sent,
+                            _fingerprint,
+                            _now,
+                            _triage_desc,
                         )
                         await _notifier.send(
                             subject="Pueo: Actionable log event — approval required",

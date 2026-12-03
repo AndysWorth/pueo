@@ -1298,6 +1298,7 @@ async def poll_device_availability(
     )
     from utils.hitl.hitl_tracker import (
         mark_card_resolved,
+        mark_card_sent,
         should_send_card,
         was_card_actioned,
     )
@@ -1685,6 +1686,12 @@ async def poll_device_availability(
                             _rec_snap["recurring_card_key"] = _rec_card_key
                         with sqlite3.connect(_db) as conn:
                             save_snapshot(conn, result.snapshot)
+                            mark_card_sent(
+                                conn,
+                                _rec_card_key,
+                                CARD_TYPE_DEVICE_RECURRING,
+                                _rec_msg[:100],
+                            )
 
                         # Only run an investigation when Pueo acted in a prior episode.
                         # For fully explained devices (all self-recovered / powered-off /
