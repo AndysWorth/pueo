@@ -36,7 +36,10 @@ CREATE TABLE IF NOT EXISTS hitl_suppression (
     next_allowed_at   REAL,
     known_issue       INTEGER NOT NULL DEFAULT 0,
     known_issue_note  TEXT,
-    resolved_at       REAL
+    resolved_at       REAL,
+    summary           TEXT,
+    card_nid          TEXT,
+    reminders_off     INTEGER NOT NULL DEFAULT 0
 )
 """
 
@@ -545,3 +548,193 @@ def test_resolve_card_updates_suppression_row(tmp_path):
             ("netalertx_api_token_required",),
         ).fetchone()
     assert row is not None and row[0] is not None
+
+
+# ---------------------------------------------------------------------------
+# build_card_summary
+# ---------------------------------------------------------------------------
+
+
+def test_build_card_summary_body_only():
+    from utils.hitl.hitl_tracker import build_card_summary
+
+    card = {"body": "CM4 EEPROM update unavailable.", "payload": {}}
+    result = build_card_summary(card)
+    assert "CM4 EEPROM update unavailable." in result
+
+
+def test_build_card_summary_includes_root_cause_and_actions():
+    from utils.hitl.hitl_tracker import build_card_summary
+
+    card = {
+        "body": "Host issue detected.",
+        "payload": {
+            "root_cause": "EEPROM blocked by firmware",
+            "recommended_actions": ["Check firmware version", "Ignore if CM4"],
+        },
+    }
+    result = build_card_summary(card)
+    assert "Root cause: EEPROM blocked by firmware" in result
+    assert "Check firmware version" in result
+
+
+def test_build_card_summary_caps_at_1500():
+    from utils.hitl.hitl_tracker import build_card_summary
+
+    card = {"body": "x" * 2000, "payload": {}}
+    result = build_card_summary(card)
+    assert len(result) <= 1500
+    assert result.endswith("…")
+
+
+def test_build_card_summary_empty_card():
+    from utils.hitl.hitl_tracker import build_card_summary
+
+    assert build_card_summary({}) == ""
+
+
+# ---------------------------------------------------------------------------
+# mark_card_acknowledged — summary / card_nid storage
+# ---------------------------------------------------------------------------
+
+
+def test_mark_card_acknowledged_stores_summary_and_nid(conn):
+    mark_card_acknowledged(conn, "k", summary="Explanation here", card_nid="abc123")
+    row = conn.execute(
+        "SELECT summary, card_nid FROM hitl_suppression WHERE card_key = 'k'"
+    ).fetchone()
+    assert row[0] == "Explanation here"
+    assert row[1] == "abc123"
+
+
+def test_mark_card_acknowledged_does_not_overwrite_existing_summary(conn):
+    mark_card_acknowledged(conn, "k", summary="First summary", card_nid="abc123")
+    # Second call with empty summary should not clear the stored one.
+    mark_card_acknowledged(conn, "k")
+    row = conn.execute(
+        "SELECT summary FROM hitl_suppression WHERE card_key = 'k'"
+    ).fetchone()
+    assert row[0] == "First summary"
+
+
+def test_mark_card_acknowledged_overwrites_summary_when_new_one_given(conn):
+    mark_card_acknowledged(conn, "k", summary="First summary")
+    mark_card_acknowledged(conn, "k", summary="Updated summary")
+    row = conn.execute(
+        "SELECT summary FROM hitl_suppression WHERE card_key = 'k'"
+    ).fetchone()
+    assert row[0] == "Updated summary"
+
+
+# ---------------------------------------------------------------------------
+# set_reminders_off
+# ---------------------------------------------------------------------------
+
+
+def test_set_reminders_off_true(conn):
+    from utils.hitl.hitl_tracker import set_reminders_off
+
+    mark_card_acknowledged(conn, "k")
+    set_reminders_off(conn, "k", True)
+    row = conn.execute(
+        "SELECT reminders_off FROM hitl_suppression WHERE card_key = 'k'"
+    ).fetchone()
+    assert row[0] == 1
+
+
+def test_set_reminders_off_false(conn):
+    from utils.hitl.hitl_tracker import set_reminders_off
+
+    mark_card_acknowledged(conn, "k")
+    set_reminders_off(conn, "k", True)
+    set_reminders_off(conn, "k", False)
+    row = conn.execute(
+        "SELECT reminders_off FROM hitl_suppression WHERE card_key = 'k'"
+    ).fetchone()
+    assert row[0] == 0
+
+
+def test_check_reminders_due_skips_reminders_off_rows(conn):
+    from utils.hitl.hitl_tracker import set_reminders_off
+
+    mark_card_acknowledged(conn, "muted_issue")
+    set_reminders_off(conn, "muted_issue", True)
+    # Set last_action_at far in the past so it qualifies on time.
+    conn.execute(
+        "UPDATE hitl_suppression SET last_action_at = 0 WHERE card_key = 'muted_issue'"
+    )
+    conn.commit()
+    result = check_reminders_due(conn, reminder_days=1)
+    keys = [r["card_key"] for r in result]
+    assert "muted_issue" not in keys
+
+
+# ---------------------------------------------------------------------------
+# backfill_summary
+# ---------------------------------------------------------------------------
+
+
+def test_backfill_summary_reads_stable_nid_file(conn, tmp_path):
+    from utils.hitl.hitl_tracker import backfill_summary, stable_nid
+
+    key = "host_health:test:abc"
+    mark_card_acknowledged(conn, key)
+    # Write a card JSON at the stable-nid path.
+    card_data = {
+        "body": "Backfilled explanation.",
+        "payload": {"root_cause": "CM4 EEPROM"},
+    }
+    nid = stable_nid(key)
+    (tmp_path / f"{nid}.json").write_text(__import__("json").dumps(card_data))
+
+    backfill_summary(conn, key, str(tmp_path))
+
+    row = conn.execute(
+        "SELECT summary, card_nid FROM hitl_suppression WHERE card_key = ?", (key,)
+    ).fetchone()
+    assert "Backfilled explanation." in row[0]
+    assert row[1] == nid
+
+
+def test_backfill_summary_silent_when_file_missing(conn, tmp_path):
+    from utils.hitl.hitl_tracker import backfill_summary
+
+    key = "host_health:test:missing"
+    mark_card_acknowledged(conn, key)
+    # No JSON file — should not raise.
+    backfill_summary(conn, key, str(tmp_path))
+    row = conn.execute(
+        "SELECT summary FROM hitl_suppression WHERE card_key = ?", (key,)
+    ).fetchone()
+    assert row[0] is None or row[0] == ""
+
+
+def test_backfill_summary_skips_row_with_existing_summary(conn, tmp_path):
+    from utils.hitl.hitl_tracker import backfill_summary, stable_nid
+
+    key = "host_health:test:already"
+    mark_card_acknowledged(conn, key, summary="Existing summary")
+    # Even if a card JSON exists, it should NOT overwrite.
+    nid = stable_nid(key)
+    (tmp_path / f"{nid}.json").write_text('{"body": "New body"}')
+    backfill_summary(conn, key, str(tmp_path))
+    row = conn.execute(
+        "SELECT summary FROM hitl_suppression WHERE card_key = ?", (key,)
+    ).fetchone()
+    assert row[0] == "Existing summary"
+
+
+# ---------------------------------------------------------------------------
+# get_known_issues — new fields
+# ---------------------------------------------------------------------------
+
+
+def test_get_known_issues_returns_new_fields(conn):
+    mark_card_acknowledged(conn, "k", summary="Some explanation", card_nid="abc123")
+    issues = get_known_issues(conn)
+    assert len(issues) == 1
+    issue = issues[0]
+    assert issue["summary"] == "Some explanation"
+    assert issue["card_nid"] == "abc123"
+    assert issue["reminders_off"] is False
+    assert "last_action" in issue

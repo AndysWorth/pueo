@@ -1,6 +1,7 @@
 """DB-backed approval card suppression: rejection memory, cooldown, and Known Issues."""
 
 import hashlib
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -101,7 +102,12 @@ def mark_card_rejected(
 
 
 def mark_card_acknowledged(
-    conn: sqlite3.Connection, card_key: str, note: str = ""
+    conn: sqlite3.Connection,
+    card_key: str,
+    note: str = "",
+    *,
+    summary: str = "",
+    card_nid: str = "",
 ) -> None:
     """Mark as a Known Issue — no further cards until condition resolves."""
     now = time.time()
@@ -109,17 +115,20 @@ def mark_card_acknowledged(
         """
         INSERT INTO hitl_suppression
             (card_key, card_type, description, first_sent_at, last_sent_at,
-             last_action, last_action_at, known_issue, known_issue_note)
-        VALUES (?, '', '', ?, ?, 'acknowledged', ?, 1, ?)
+             last_action, last_action_at, known_issue, known_issue_note,
+             summary, card_nid)
+        VALUES (?, '', '', ?, ?, 'acknowledged', ?, 1, ?, ?, ?)
         ON CONFLICT(card_key) DO UPDATE SET
             last_action = 'acknowledged',
             last_action_at = excluded.last_action_at,
             known_issue = 1,
             known_issue_note = excluded.known_issue_note,
             next_allowed_at = NULL,
-            resolved_at = NULL
+            resolved_at = NULL,
+            summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE summary END,
+            card_nid = CASE WHEN excluded.card_nid != '' THEN excluded.card_nid ELSE card_nid END
         """,
-        (card_key, now, now, now, note),
+        (card_key, now, now, now, note, summary, card_nid),
     )
     conn.commit()
 
@@ -278,12 +287,67 @@ def get_rejection_count(conn: sqlite3.Connection, card_key: str) -> int:
     return row[0] if row else 0
 
 
+def build_card_summary(card: dict) -> str:
+    """Extract a human-readable summary from a card JSON dict, capped at ~1500 chars."""
+    parts: list[str] = []
+    body = str(card.get("body", "") or "").strip()
+    if body:
+        parts.append(body)
+    payload = card.get("payload", {}) or {}
+    root_cause = str(payload.get("root_cause", "") or "").strip()
+    if root_cause:
+        parts.append(f"Root cause: {root_cause}")
+    actions = payload.get("recommended_actions") or []
+    if isinstance(actions, list) and actions:
+        actions_text = "; ".join(str(a) for a in actions if a)
+        if actions_text:
+            parts.append(f"Actions: {actions_text}")
+    summary = "\n\n".join(parts)
+    if len(summary) > 1500:
+        summary = summary[:1497] + "…"
+    return summary
+
+
+def set_reminders_off(conn: sqlite3.Connection, card_key: str, off: bool) -> None:
+    """Enable or disable periodic reminders for a Known Issue."""
+    conn.execute(
+        "UPDATE hitl_suppression SET reminders_off = ? WHERE card_key = ?",
+        (1 if off else 0, card_key),
+    )
+    conn.commit()
+
+
+def backfill_summary(conn: sqlite3.Connection, card_key: str, watch_dir: str) -> None:
+    """Fill summary + card_nid from the stable-nid card file if the row has no summary."""
+    row = conn.execute(
+        "SELECT summary FROM hitl_suppression WHERE card_key = ?", (card_key,)
+    ).fetchone()
+    if row is None or (row[0] or ""):
+        return  # row absent or summary already set
+    nid = stable_nid(card_key)
+    try:
+        card_path = Path(watch_dir) / f"{nid}.json"
+        data = json.loads(card_path.read_text())
+    except Exception:  # nosec B110
+        return
+    summary = build_card_summary(data)
+    if not summary:
+        return
+    conn.execute(
+        "UPDATE hitl_suppression SET summary = ?, card_nid = ?"
+        " WHERE card_key = ? AND (summary IS NULL OR summary = '')",
+        (summary, nid, card_key),
+    )
+    conn.commit()
+
+
 def get_known_issues(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Return all active Known Issues (known_issue=1, resolved_at IS NULL)."""
     rows = conn.execute(
         """
         SELECT card_key, card_type, description, first_sent_at, last_action_at,
-               rejection_count, known_issue_note
+               rejection_count, known_issue_note, summary, card_nid, reminders_off,
+               last_action
         FROM hitl_suppression
         WHERE known_issue = 1 AND resolved_at IS NULL
         ORDER BY first_sent_at DESC
@@ -298,6 +362,10 @@ def get_known_issues(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "last_action_at": r[4],
             "rejection_count": r[5],
             "known_issue_note": r[6] or "",
+            "summary": r[7] or "",
+            "card_nid": r[8] or "",
+            "reminders_off": bool(r[9]),
+            "last_action": r[10] or "",
         }
         for r in rows
     ]
@@ -306,15 +374,20 @@ def get_known_issues(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 def check_reminders_due(
     conn: sqlite3.Connection, reminder_days: int
 ) -> list[dict[str, Any]]:
-    """Return Known Issues that haven't had any action in reminder_days days."""
+    """Return Known Issues that haven't had any action in reminder_days days.
+
+    Rows with reminders_off=1 are excluded.
+    """
     cutoff = time.time() - reminder_days * 86400
     rows = conn.execute(
         """
         SELECT card_key, card_type, description, first_sent_at, last_action_at,
-               rejection_count, known_issue_note
+               rejection_count, known_issue_note, summary, card_nid, reminders_off,
+               last_action
         FROM hitl_suppression
         WHERE known_issue = 1
           AND resolved_at IS NULL
+          AND reminders_off = 0
           AND (last_action_at IS NULL OR last_action_at < ?)
         ORDER BY first_sent_at ASC
         """,
@@ -329,6 +402,10 @@ def check_reminders_due(
             "last_action_at": r[4],
             "rejection_count": r[5],
             "known_issue_note": r[6] or "",
+            "summary": r[7] or "",
+            "card_nid": r[8] or "",
+            "reminders_off": bool(r[9]),
+            "last_action": r[10] or "",
         }
         for r in rows
     ]

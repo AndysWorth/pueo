@@ -960,7 +960,7 @@ class TestResourcePollerCheckHostHealth:
                 " last_action TEXT, last_action_at REAL,"
                 " rejection_count INTEGER NOT NULL DEFAULT 0,"
                 " next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0,"
-                " known_issue_note TEXT, resolved_at REAL)"
+                " known_issue_note TEXT, resolved_at REAL, summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
             )
         return db
 
@@ -1459,7 +1459,7 @@ def _make_hitl_db(tmp_path):
             " last_action TEXT, last_action_at REAL,"
             " rejection_count INTEGER NOT NULL DEFAULT 0,"
             " next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0,"
-            " known_issue_note TEXT, resolved_at REAL)"
+            " known_issue_note TEXT, resolved_at REAL, summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
         )
     return db
 
@@ -2243,7 +2243,7 @@ class TestGetKnownIssueNote:
                 " last_action TEXT, last_action_at REAL,"
                 " rejection_count INTEGER NOT NULL DEFAULT 0,"
                 " next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0,"
-                " known_issue_note TEXT, resolved_at REAL)"
+                " known_issue_note TEXT, resolved_at REAL, summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
             )
         return db
 
@@ -2320,7 +2320,7 @@ class TestCheckHostHealthFingerprintReopen:
                 " last_action TEXT, last_action_at REAL,"
                 " rejection_count INTEGER NOT NULL DEFAULT 0,"
                 " next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0,"
-                " known_issue_note TEXT, resolved_at REAL)"
+                " known_issue_note TEXT, resolved_at REAL, summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
             )
         return db
 
@@ -2552,7 +2552,7 @@ class TestCheckHostHealthRecurrence:
                 " last_action TEXT, last_action_at REAL,"
                 " rejection_count INTEGER NOT NULL DEFAULT 0,"
                 " next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0,"
-                " known_issue_note TEXT, resolved_at REAL)"
+                " known_issue_note TEXT, resolved_at REAL, summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
             )
         return db
 
@@ -3355,7 +3355,7 @@ class TestTrendContextInjected:
                 " last_action TEXT, last_action_at REAL,"
                 " rejection_count INTEGER NOT NULL DEFAULT 0,"
                 " next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0,"
-                " known_issue_note TEXT, resolved_at REAL)"
+                " known_issue_note TEXT, resolved_at REAL, summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
             )
             conn.execute(
                 "CREATE TABLE resource_samples ("

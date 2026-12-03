@@ -1238,7 +1238,7 @@ class TestAdvancedDB:
         ha_agent_advanced.init_local_database()
         with sqlite3.connect(db_path) as conn:
             version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 46
+        assert version == 47
 
     def test_version_unchanged_on_second_init(self, db_path):
         from agents import ha_agent_advanced
@@ -1248,7 +1248,7 @@ class TestAdvancedDB:
         with sqlite3.connect(db_path) as conn:
             rows = conn.execute("SELECT version FROM schema_version").fetchall()
         assert len(rows) == 1
-        assert rows[0][0] == 46
+        assert rows[0][0] == 47
 
     def test_pre_migration_database_upgraded(self, db_path):
         from agents import ha_agent_advanced
@@ -1277,7 +1277,7 @@ class TestAdvancedDB:
         ha_agent_advanced.init_local_database()
         with sqlite3.connect(db_path) as conn:
             version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 46
+        assert version == 47
 
     def test_migration_v2_adds_correlation_id_column(self, db_path):
         from agents import ha_agent_advanced
@@ -2243,7 +2243,7 @@ class TestSandboxDB:
         ha_agent_sandbox_engine.init_local_database()
         with sqlite3.connect(db_path) as conn:
             version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 46
+        assert version == 47
 
     def test_version_unchanged_on_second_init(self, db_path):
         from agents import ha_agent_sandbox_engine
@@ -2253,7 +2253,7 @@ class TestSandboxDB:
         with sqlite3.connect(db_path) as conn:
             rows = conn.execute("SELECT version FROM schema_version").fetchall()
         assert len(rows) == 1
-        assert rows[0][0] == 46
+        assert rows[0][0] == 47
 
     def test_pre_migration_database_upgraded(self, db_path):
         from agents import ha_agent_sandbox_engine
@@ -2281,7 +2281,7 @@ class TestSandboxDB:
         ha_agent_sandbox_engine.init_local_database()
         with sqlite3.connect(db_path) as conn:
             version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 46
+        assert version == 47
 
     def test_migration_v24_creates_agent_strategies(self, db_path):
         from agents import ha_agent_sandbox_engine
@@ -9064,7 +9064,7 @@ class TestPollForUpdates:
             "last_action TEXT, last_action_at REAL, "
             "rejection_count INTEGER NOT NULL DEFAULT 0, "
             "next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0, "
-            "known_issue_note TEXT, resolved_at REAL)"
+            "known_issue_note TEXT, resolved_at REAL, summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
         )
         _mem = _sq3.connect(":memory:", check_same_thread=False)
         _mem.execute(_DDL)
@@ -17064,6 +17064,12 @@ class TestRepairCardClassification:
 class TestRunRepairIssueInvestigation:
     """Tests for _run_repair_issue_investigation() using FakeToolCallingLLMClient."""
 
+    @pytest.fixture(autouse=True)
+    def _reset_reboot_flag(self, monkeypatch):
+        import agents.ha_update_manager as _um
+
+        monkeypatch.setattr(_um, "_reboot_pending_after_update", None)
+
     @pytest.fixture
     def db_path(self, tmp_path, monkeypatch):
         from agents import ha_agent_advanced
@@ -18231,7 +18237,7 @@ class TestExternalUpdateResolution:
             "last_action TEXT, last_action_at REAL, "
             "rejection_count INTEGER NOT NULL DEFAULT 0, "
             "next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0, "
-            "known_issue_note TEXT, resolved_at REAL)"
+            "known_issue_note TEXT, resolved_at REAL, summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
         )
         _mem = _sq3.connect(":memory:", check_same_thread=False)
         _mem.execute(_DDL)

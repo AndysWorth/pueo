@@ -635,6 +635,23 @@ def _migrate_v46(cursor: sqlite3.Cursor) -> None:
         cursor.execute("ALTER TABLE session_outcomes ADD COLUMN conclusion_key TEXT")
 
 
+def _migrate_v47(cursor: sqlite3.Cursor) -> None:
+    # Mirrors ha_agent_advanced._migrate_v47 — keep both in sync.
+    existing = {
+        row[1]
+        for row in cursor.execute("PRAGMA table_info(hitl_suppression)").fetchall()
+    }
+    if "summary" not in existing:
+        cursor.execute("ALTER TABLE hitl_suppression ADD COLUMN summary TEXT")
+    if "card_nid" not in existing:
+        cursor.execute("ALTER TABLE hitl_suppression ADD COLUMN card_nid TEXT")
+    if "reminders_off" not in existing:
+        cursor.execute(
+            "ALTER TABLE hitl_suppression"
+            " ADD COLUMN reminders_off INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 _MIGRATIONS: list[tuple[int, object]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -682,6 +699,7 @@ _MIGRATIONS: list[tuple[int, object]] = [
     (44, _migrate_v44),
     (45, _migrate_v45),
     (46, _migrate_v46),
+    (47, _migrate_v47),
 ]
 
 
