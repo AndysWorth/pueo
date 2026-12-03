@@ -1413,8 +1413,8 @@ async def _run_update_analysis(
                 async def _run_one_screening_sub_batch(
                     sub_text: str,
                     label: str,
-                ) -> str:
-                    """Run one AgentLoop for *sub_text*; return outcome string."""
+                ) -> tuple[str, str]:
+                    """Run one AgentLoop for *sub_text*; return (outcome, stuck_reason)."""
                     _sp = load_agent_prompt(
                         "change_screening", "finish_change_screening"
                     )
@@ -1436,13 +1436,14 @@ async def _run_update_analysis(
                         limit_review=False,
                         num_predict=1000,
                         seed=0,
+                        suppress_timeline=True,
                     )
                     _sr = await _sl_loop.run(
                         label + f":\n\n{sub_text}",
                         signature=_sig_update("core_screen", update.component),
                         subject_key=update.entity_id,
                     )
-                    return _sr.outcome
+                    return _sr.outcome, _sr.stuck_reason
 
                 for _batch_idx, _batch_text in enumerate(_batches):
                     if not _batch_text.strip():
@@ -1487,12 +1488,15 @@ async def _run_update_analysis(
                         f" {_batch_idx + 1} of {len(_batches)}"
                     )
                     _batch_outcome = "failed"
+                    _batch_stuck = ""
                     _screen_t0 = time.monotonic()
                     for _attempt in range(2):
                         _screen_t0 = time.monotonic()
                         try:
-                            _batch_outcome = await _run_one_screening_sub_batch(
-                                _batch_text, _batch_label
+                            _batch_outcome, _batch_stuck = (
+                                await _run_one_screening_sub_batch(
+                                    _batch_text, _batch_label
+                                )
                             )
                             _screen_elapsed = round(time.monotonic() - _screen_t0, 1)
                             log.info(
@@ -1504,6 +1508,11 @@ async def _run_update_analysis(
                                 attempt=_attempt + 1,
                             )
                             if _batch_outcome == "success":
+                                break
+                            # Truncation: the model ran out of num_predict — a
+                            # retry of the identical batch won't help.  Skip it
+                            # and go straight to the split path.
+                            if _batch_stuck == "output_truncated":
                                 break
                             if _attempt == 0:
                                 log.warning(
@@ -1555,7 +1564,7 @@ async def _run_update_analysis(
                             _sub_outcome = "failed"
                             _sub_t0 = time.monotonic()
                             try:
-                                _sub_outcome = await _run_one_screening_sub_batch(
+                                _sub_outcome, _ = await _run_one_screening_sub_batch(
                                     _sub_text,
                                     f"{_batch_label} part {_si + 1}/{len(_sub_batches)}",
                                 )
@@ -1604,6 +1613,32 @@ async def _run_update_analysis(
                                 outcome=_batch_outcome,
                                 unscreened=_rpt.screening_unscreened_domains,
                             )
+
+                # One summary timeline row for the whole screening pass.
+                try:
+                    from utils.core.timeline import write_timeline_event as _wtl
+
+                    if _all_complete:
+                        _tl_msg = f"Screening {_batches_done}/{_batches_total} batches"
+                        _tl_level = "INFO"
+                    else:
+                        _tl_msg = (
+                            f"Screening {_batches_done}/{_batches_total} batches, "
+                            f"{len(_rpt.screening_unscreened_domains)} domains unscreened"
+                        )
+                        _tl_level = "WARN"
+                    _wtl(
+                        _tl_level,
+                        "update_check",
+                        _tl_msg,
+                        {
+                            "batches_done": _batches_done,
+                            "batches_total": _batches_total,
+                            "complete": _all_complete,
+                        },
+                    )
+                except Exception:  # nosec B110
+                    pass
 
                 # Persist screening results to report
                 _screen_dropped = 0
@@ -1778,6 +1813,7 @@ async def _run_update_analysis(
                         f"{_ev_block}"
                     )
                     _assess_outcome = "failed"
+                    _assess_num_predict = 500
                     for _attempt in range(2):
                         _assess_t0 = time.monotonic()
                         try:
@@ -1800,7 +1836,7 @@ async def _run_update_analysis(
                                 distill=False,
                                 think=False,
                                 limit_review=False,
-                                num_predict=500,
+                                num_predict=_assess_num_predict,
                                 exclude_prior_session_types=list(
                                     _BC_EXCLUDED_PRIOR_SESSION_TYPES
                                 ),
@@ -1842,6 +1878,9 @@ async def _run_update_analysis(
                                     bc=_bc_entry.name,
                                     outcome=_assess_outcome,
                                 )
+                                # Truncation: double num_predict for the retry.
+                                if _assess_result.stuck_reason == "output_truncated":
+                                    _assess_num_predict = _assess_num_predict * 2
                         except Exception as _ae:
                             _assess_elapsed = round(time.monotonic() - _assess_t0, 1)
                             log.warning(
@@ -1973,6 +2012,7 @@ async def _run_update_analysis(
                 )
 
                 _pueo_outcome = "failed"
+                _pueo_num_predict = 500
                 for _attempt in range(2):
                     _pueo_t0 = time.monotonic()
                     try:
@@ -1995,7 +2035,7 @@ async def _run_update_analysis(
                             distill=False,
                             think=False,
                             limit_review=False,
-                            num_predict=500,
+                            num_predict=_pueo_num_predict,
                         )
                         _retry_note = executor._pueo_rejection_note  # type: ignore[attr-defined]
                         _pueo_result = await _pueo_loop.run(
@@ -2028,6 +2068,9 @@ async def _run_update_analysis(
                                 dependency=_dep_term,
                                 outcome=_pueo_outcome,
                             )
+                            # Truncation: double num_predict for the retry.
+                            if _pueo_result.stuck_reason == "output_truncated":
+                                _pueo_num_predict = _pueo_num_predict * 2
                     except Exception as _pe:
                         _pueo_elapsed = round(time.monotonic() - _pueo_t0, 1)
                         log.warning(

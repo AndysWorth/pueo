@@ -15098,6 +15098,125 @@ class TestAgentLoop:
         assert result.episode_stub.get("summary") == "nothing found"
 
 
+class TestAgentLoopOutputTruncation:
+    """AgentLoop handles output_truncated (done_reason=length) without nudging."""
+
+    def _make_loop(self, call_sequence):
+        """Return an AgentLoop driven by FakeToolCallingLLMClient."""
+        import asyncio
+        from utils.agent.agent_loop import AgentLoop
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.agent.tool_registry import build_ha_tool_registry
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.hitl.notify import FakeNotifier
+        from utils.llm.ollama_client import FakeToolCallingLLMClient
+
+        executor = ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(auto_execute_result=True, approval_result=True),
+            notifier=FakeNotifier(approve=True),
+        )
+        return AgentLoop(
+            llm_client=FakeToolCallingLLMClient(call_sequence),
+            tool_executor=executor,
+            tool_registry=build_ha_tool_registry(),
+            max_tool_calls=5,
+        )
+
+    def test_output_truncated_returns_exhausted_immediately(self):
+        """When done_reason='length' and no content, loop exits without nudge."""
+        import asyncio
+
+        # _done_reason='length' + no content → immediate exhausted, no nudge
+        loop = self._make_loop(call_sequence=[{"_done_reason": "length"}])
+        result = asyncio.run(loop.run("Check config"))
+        assert result.outcome == "exhausted"
+        assert result.stuck_reason == "output_truncated"
+
+    def test_output_truncated_skips_nudge_message(self):
+        """With output_truncated the loop does not ask the model to retry."""
+        import asyncio
+        from utils.llm.ollama_client import FakeToolCallingLLMClient
+
+        # We capture the number of LLM calls: truncation must exit after 1 call.
+        class _CountingClient(FakeToolCallingLLMClient):
+            call_count = 0
+
+            async def chat_with_tools(self, *args, **kwargs):
+                _CountingClient.call_count += 1
+                return {"role": "assistant", "_done_reason": "length"}
+
+        from utils.agent.agent_loop import AgentLoop
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.agent.tool_registry import build_ha_tool_registry
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.hitl.notify import FakeNotifier
+
+        loop = AgentLoop(
+            llm_client=_CountingClient([]),
+            tool_executor=ToolExecutor(
+                ha_ssh_client=FakeSSHClient(),
+                gate=FakeAutonomyGate(),
+                notifier=FakeNotifier(),
+            ),
+            tool_registry=build_ha_tool_registry(),
+            max_tool_calls=5,
+        )
+        asyncio.run(loop.run("Check config"))
+        # Only one LLM call was made — no retry nudge loop
+        assert _CountingClient.call_count == 1
+
+    def test_output_truncated_suppress_timeline(self, monkeypatch):
+        """suppress_timeline=True prevents timeline writes for per-batch sessions."""
+        import asyncio
+        from utils.agent.agent_loop import AgentLoop
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.agent.tool_registry import build_ha_tool_registry
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.hitl.notify import FakeNotifier
+        from utils.llm.ollama_client import FakeToolCallingLLMClient
+
+        calls: list = []
+        monkeypatch.setattr(
+            "utils.core.timeline.write_timeline_event",
+            lambda level, source, msg, detail=None: calls.append((level, source, msg)),
+        )
+
+        loop = AgentLoop(
+            llm_client=FakeToolCallingLLMClient(
+                [
+                    {
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": "finish_repair",
+                                    "arguments": {
+                                        "summary": "done",
+                                        "action_taken": "no_fix_needed",
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                ]
+            ),
+            tool_executor=ToolExecutor(
+                ha_ssh_client=FakeSSHClient(),
+                gate=FakeAutonomyGate(),
+                notifier=FakeNotifier(),
+            ),
+            tool_registry=build_ha_tool_registry(),
+            suppress_timeline=True,
+        )
+        asyncio.run(loop.run("Check config"))
+        # With suppress_timeline=True, no agent_loop timeline events are written.
+        agent_loop_events = [c for c in calls if c[1] == "agent_loop"]
+        assert agent_loop_events == []
+
+
 class TestRunRagRefresh:
     """Tests for run_rag_refresh() — all network-dependent functions are mocked."""
 

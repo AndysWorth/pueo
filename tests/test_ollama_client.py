@@ -424,3 +424,89 @@ class TestOllamaClientTokenCounts:
         timing = result.get("_ollama_timing", {})
         assert timing.get("input_tokens") is None
         assert timing.get("output_tokens") is None
+
+
+class TestOllamaClientChatWithToolsTruncation:
+    """OllamaClient.chat_with_tools() exposes done_reason and logs tool_call_truncated."""
+
+    def _make_client(self, monkeypatch, done_reason="stop"):
+        import ollama
+
+        monkeypatch.setattr(
+            ollama, "AsyncClient", lambda host: unittest.mock.MagicMock()
+        )
+        import importlib
+        import utils.llm.ollama_client as mod
+
+        importlib.reload(mod)
+        client = mod.OllamaClient()
+        fake_resp = unittest.mock.MagicMock()
+        fake_resp.message.content = ""
+        fake_resp.message.tool_calls = []
+        fake_resp.message.thinking = None
+        fake_resp.done_reason = done_reason
+        fake_resp.eval_count = 1024
+        fake_resp.eval_duration = None
+        fake_resp.load_duration = None
+        fake_resp.prompt_eval_count = None
+        client._client.chat = unittest.mock.AsyncMock(return_value=fake_resp)
+        return client
+
+    def test_done_reason_included_in_result(self, monkeypatch):
+        """chat_with_tools() returns _done_reason when present."""
+        client = self._make_client(monkeypatch, done_reason="stop")
+        result = asyncio.run(
+            client.chat_with_tools(
+                model="m",
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[],
+            )
+        )
+        assert result.get("_done_reason") == "stop"
+
+    def test_done_reason_absent_when_none(self, monkeypatch):
+        """chat_with_tools() omits _done_reason when done_reason is falsy."""
+        import ollama
+
+        monkeypatch.setattr(
+            ollama, "AsyncClient", lambda host: unittest.mock.MagicMock()
+        )
+        import importlib
+        import utils.llm.ollama_client as mod
+
+        importlib.reload(mod)
+        client = mod.OllamaClient()
+        fake_resp = unittest.mock.MagicMock(spec=[])
+        fake_resp.message = unittest.mock.MagicMock()
+        fake_resp.message.content = "answer"
+        fake_resp.message.tool_calls = []
+        # spec=[] means getattr returns AttributeError, so done_reason is not set
+        client._client.chat = unittest.mock.AsyncMock(return_value=fake_resp)
+        result = asyncio.run(
+            client.chat_with_tools(
+                model="m",
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[],
+            )
+        )
+        assert "_done_reason" not in result
+
+    def test_truncation_logs_tool_call_truncated(self, monkeypatch, caplog):
+        """chat_with_tools() logs tool_call_truncated at WARNING when done_reason='length'."""
+        client = self._make_client(monkeypatch, done_reason="length")
+        monkeypatch.setattr(logging.getLogger("pueo"), "propagate", True)
+        with caplog.at_level(logging.WARNING, logger="pueo.llm.ollama"):
+            asyncio.run(
+                client.chat_with_tools(
+                    model="qwen3:8b",
+                    messages=[{"role": "user", "content": "hi"}],
+                    tools=[],
+                    options={"temperature": 0.0, "num_predict": 1024},
+                )
+            )
+        events = [r.msg for r in caplog.records]
+        assert "tool_call_truncated" in events
+        trunc = next(r for r in caplog.records if r.msg == "tool_call_truncated")
+        assert trunc.eval_count == 1024  # type: ignore[attr-defined]
+        assert trunc.num_predict == 1024  # type: ignore[attr-defined]
+        assert trunc.thinking_len == 0  # type: ignore[attr-defined]

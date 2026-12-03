@@ -792,6 +792,7 @@ class AgentLoop:
         num_predict: Optional[int] = None,
         seed: Optional[int] = None,
         exclude_prior_session_types: Optional[list[str]] = None,
+        suppress_timeline: bool = False,
     ) -> None:
         if model is _UNSET:
             from utils.llm.llm_factory import _default_model_for_provider
@@ -832,6 +833,7 @@ class AgentLoop:
         self._exclude_prior_session_types: list[str] = list(
             exclude_prior_session_types or []
         )
+        self._suppress_timeline = suppress_timeline
         self._llm_captures: list = []
         self._tool_call_records: list[ToolCallRecord] = []
         self._seen_calls: dict[tuple[str, str], tuple[int, str]] = {}
@@ -1374,22 +1376,23 @@ class AgentLoop:
 
         _tl_label = _TRIGGER_LABELS.get(self._trigger, self._trigger)
         _tl_activity = self._activity_type or self._trigger
-        try:
-            from utils.core.timeline import write_timeline_event
+        if not self._suppress_timeline:
+            try:
+                from utils.core.timeline import write_timeline_event
 
-            write_timeline_event(
-                "INFO",
-                "agent_loop",
-                f"{_tl_label} — {_tl_activity} started",
-                detail={
-                    "trigger": self._trigger,
-                    "activity_type": _tl_activity,
-                    "model": self._model,
-                    "episode_id": self._episode_id,
-                },
-            )
-        except Exception:  # nosec B110
-            pass
+                write_timeline_event(
+                    "INFO",
+                    "agent_loop",
+                    f"{_tl_label} — {_tl_activity} started",
+                    detail={
+                        "trigger": self._trigger,
+                        "activity_type": _tl_activity,
+                        "model": self._model,
+                        "episode_id": self._episode_id,
+                    },
+                )
+            except Exception:  # nosec B110
+                pass
 
         try:
             result = await self._loop_body(
@@ -1470,22 +1473,23 @@ class AgentLoop:
         _duration = round(time.monotonic() - start_time, 2)
         self._messages = None  # loop finished; disable inject_context
         _tl_level = "INFO" if outcome == "success" else "WARN"
-        try:
-            from utils.core.timeline import write_timeline_event
+        if not self._suppress_timeline:
+            try:
+                from utils.core.timeline import write_timeline_event
 
-            write_timeline_event(
-                _tl_level,
-                "agent_loop",
-                f"{_tl_label} — {outcome}",
-                detail={
-                    "outcome": outcome,
-                    "steps": len(steps),
-                    "duration_seconds": _duration,
-                    "episode_id": self._episode_id,
-                },
-            )
-        except Exception:  # nosec B110
-            pass
+                write_timeline_event(
+                    _tl_level,
+                    "agent_loop",
+                    f"{_tl_label} — {outcome}",
+                    detail={
+                        "outcome": outcome,
+                        "steps": len(steps),
+                        "duration_seconds": _duration,
+                        "episode_id": self._episode_id,
+                    },
+                )
+            except Exception:  # nosec B110
+                pass
 
         if self._capture_llm and self._llm_captures and outcome != "success":
             self._llm_captures[-1].outcome_path = "exhaustion_fallback"
@@ -1668,12 +1672,16 @@ class AgentLoop:
             # Success sessions are deferred until S5 wires distillation to verification.
             # awaiting_approval is not a failure: its card's executor verifies it.
             # host_sleep-stuck sessions are infrastructure interruptions, not knowledge gaps.
-            # error/finish_invalid = not a knowledge gap — skip distillation.
+            # error/finish_invalid/output_truncated = not a knowledge gap — skip distillation.
             _is_sleep_stuck = outcome == "stuck" and self._stuck_reason == "host_sleep"
+            _is_output_truncated = (
+                outcome == "exhausted" and self._stuck_reason == "output_truncated"
+            )
             if (
                 outcome
                 not in ("success", "awaiting_approval", "error", "finish_invalid")
                 and not _is_sleep_stuck
+                and not _is_output_truncated
             ):
                 _steps_snap = list(steps)
                 _outcome = outcome
@@ -1796,14 +1804,18 @@ class AgentLoop:
             # Standalone / test mode: write gap for non-success sessions only.
             # Success distillation requires verification (no queue = skip).
             # host_sleep-stuck sessions are infrastructure interruptions, not gaps.
-            # error/finish_invalid = not a knowledge gap — skip distillation.
+            # error/finish_invalid/output_truncated = not a knowledge gap — skip distillation.
             _is_sleep_stuck_sa = (
                 outcome == "stuck" and self._stuck_reason == "host_sleep"
+            )
+            _is_output_truncated_sa = (
+                outcome == "exhausted" and self._stuck_reason == "output_truncated"
             )
             if (
                 outcome
                 not in ("success", "awaiting_approval", "error", "finish_invalid")
                 and not _is_sleep_stuck_sa
+                and not _is_output_truncated_sa
             ):
                 try:
                     await asyncio.to_thread(
@@ -2056,6 +2068,11 @@ class AgentLoop:
             _thinking_text = (
                 response.pop("_thinking", None) if isinstance(response, dict) else None
             )
+            _done_reason = (
+                response.pop("_done_reason", None)
+                if isinstance(response, dict)
+                else None
+            )
             if self._db_path:
                 from utils.llm.llm_stats import record_llm_call
 
@@ -2175,6 +2192,18 @@ class AgentLoop:
                     no_tool_streak += 1
                     if content:
                         last_plain_text = content
+                    # Truncation: the model ran out of num_predict budget and
+                    # produced nothing.  Nudging is the wrong diagnosis — skip
+                    # it and exit immediately so the caller can split the batch.
+                    if _done_reason == "length" and not content:
+                        log.info(
+                            "agent_loop_output_truncated",
+                            eval_count=(
+                                _timing.get("output_tokens") if _timing else None
+                            ),
+                        )
+                        self._stuck_reason = "output_truncated"
+                        return "exhausted", episode_stub
                     if no_tool_streak >= 2:
                         log.info(
                             "agent_loop_no_tool_calls",
