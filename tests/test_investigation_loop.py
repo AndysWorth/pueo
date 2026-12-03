@@ -276,7 +276,7 @@ class TestResourcePollerInvestigationIntegration:
         "last_action TEXT, last_action_at REAL, "
         "rejection_count INTEGER NOT NULL DEFAULT 0, "
         "next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0, "
-        "known_issue_note TEXT, resolved_at REAL)"
+        "known_issue_note TEXT, resolved_at REAL, summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
     )
 
     @pytest.fixture(autouse=True)

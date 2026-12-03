@@ -1637,7 +1637,8 @@ class TestSuppressAndKnownIssues:
         "last_sent_at REAL NOT NULL DEFAULT 0, send_count INTEGER NOT NULL DEFAULT 1, "
         "last_action TEXT, last_action_at REAL, rejection_count INTEGER NOT NULL DEFAULT 0, "
         "next_allowed_at REAL, known_issue INTEGER NOT NULL DEFAULT 0, "
-        "known_issue_note TEXT, resolved_at REAL)"
+        "known_issue_note TEXT, resolved_at REAL, "
+        "summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
     )
 
     def _setup(self, tmp_path, monkeypatch):
@@ -9324,7 +9325,8 @@ class TestRightRouteFactIfYes:
         " first_sent_at REAL NOT NULL DEFAULT 0, last_sent_at REAL NOT NULL DEFAULT 0,"
         " send_count INTEGER NOT NULL DEFAULT 1, last_action TEXT, last_action_at REAL,"
         " rejection_count INTEGER NOT NULL DEFAULT 0, next_allowed_at REAL,"
-        " known_issue INTEGER NOT NULL DEFAULT 0, known_issue_note TEXT, resolved_at REAL)"
+        " known_issue INTEGER NOT NULL DEFAULT 0, known_issue_note TEXT, resolved_at REAL,"
+        " summary TEXT, card_nid TEXT, reminders_off INTEGER NOT NULL DEFAULT 0)"
     )
 
     def _setup_db(self, db_path: str) -> None:
@@ -10990,7 +10992,10 @@ class TestSetUnmappedDeviceIds:
                 next_allowed_at REAL,
                 known_issue INTEGER NOT NULL DEFAULT 0,
                 known_issue_note TEXT,
-                resolved_at REAL
+                resolved_at REAL,
+                summary TEXT,
+                card_nid TEXT,
+                reminders_off INTEGER NOT NULL DEFAULT 0
                 )"""
             )
 

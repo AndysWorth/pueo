@@ -3103,7 +3103,7 @@ async def defer(nid: str) -> RedirectResponse:
 @app.post("/suppress/{nid}")
 async def suppress(nid: str) -> RedirectResponse:
     """Mark a card as a Known Issue — suppress until the condition resolves."""
-    from utils.hitl.hitl_tracker import mark_card_acknowledged
+    from utils.hitl.hitl_tracker import build_card_summary, mark_card_acknowledged
 
     watch_dir = Path(NOTIFY_WATCH_DIR)
     json_path = watch_dir / f"{nid}.json"
@@ -3111,9 +3111,17 @@ async def suppress(nid: str) -> RedirectResponse:
         data = json.loads(json_path.read_text())
         suppression_key = data.get("payload", {}).get("suppression_key", "")
         if suppression_key:
-            await asyncio.to_thread(
-                _hitl_write, mark_card_acknowledged, suppression_key
-            )
+            _summary = build_card_summary(data)
+            _card_nid = nid
+            _key = suppression_key
+
+            def _write_suppress() -> None:
+                with sqlite3.connect(DB_PATH) as _c:
+                    mark_card_acknowledged(
+                        _c, _key, summary=_summary, card_nid=_card_nid
+                    )
+
+            await asyncio.to_thread(_write_suppress)
         # Remove card from queue
         (watch_dir / f"{nid}.approved").touch()
     return RedirectResponse(url="/queue", status_code=303)
@@ -3122,7 +3130,7 @@ async def suppress(nid: str) -> RedirectResponse:
 @app.post("/acknowledge/{nid}")
 async def acknowledge(nid: str) -> RedirectResponse:
     """Acknowledge an informational card — stores fingerprint for change detection."""
-    from utils.hitl.hitl_tracker import mark_card_acknowledged
+    from utils.hitl.hitl_tracker import build_card_summary, mark_card_acknowledged
 
     watch_dir = Path(NOTIFY_WATCH_DIR)
     json_path = watch_dir / f"{nid}.json"
@@ -3132,9 +3140,18 @@ async def acknowledge(nid: str) -> RedirectResponse:
         suppression_key = payload.get("suppression_key", "")
         fingerprint = str(payload.get("fingerprint", ""))
         if suppression_key:
-            await asyncio.to_thread(
-                _hitl_write, mark_card_acknowledged, suppression_key, fingerprint
-            )
+            _summary = build_card_summary(data)
+            _card_nid = nid
+            _key = suppression_key
+            _fp = fingerprint
+
+            def _write_ack() -> None:
+                with sqlite3.connect(DB_PATH) as _c:
+                    mark_card_acknowledged(
+                        _c, _key, _fp, summary=_summary, card_nid=_card_nid
+                    )
+
+            await asyncio.to_thread(_write_ack)
         # Acknowledging means "seen", not "correct" (ADR 046); the session stays
         # pending until "Pueo was right"/"Pueo got this wrong" or the sweep.
         (watch_dir / f"{nid}.approved").touch()
