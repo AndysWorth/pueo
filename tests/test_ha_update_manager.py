@@ -2663,6 +2663,9 @@ class TestCoreScreeningBatchCounts:
         assert (
             screening_kwargs.get("seed") == 0
         ), "Screening AgentLoop must use seed=0 for deterministic output (#1229)"
+        assert (
+            screening_kwargs.get("suppress_timeline") is True
+        ), "Screening AgentLoop must suppress per-batch timeline rows (#1366)"
 
     def test_screening_sets_running_detail(self, tmp_path, pueo_dirs):
         """Screening loop calls set_running_detail per batch and 'analysing' before main loop."""
@@ -3146,6 +3149,171 @@ class TestScreeningRobustness:
 
         text = _screening_gap_prefix((1, 2), [])
         assert "some changelog entries" in text
+
+    def test_split_on_truncation_skips_second_attempt(self, tmp_path, pueo_dirs):
+        """When output_truncated on attempt 1, go directly to split without attempt 2."""
+        import asyncio
+        from unittest import mock
+        from unittest.mock import AsyncMock, MagicMock
+
+        from utils.agent.tool_registry import AgentLoopResult
+        from utils.ha.ha_environment import HAEnvironmentProfile
+        from utils.knowledge.ha_release_report import CoreReleaseReport
+
+        db_path = _make_db(tmp_path)
+        rpt = CoreReleaseReport(version="2026.11.0", completeness="complete")
+        # Two sections so it splits into 2 halves
+        big_batch = "### Changes: auth\n\n- Fix A\n\n" "### Changes: backup\n\n- Fix B"
+
+        class _FakeUpdate:
+            entity_id = "update.home_assistant_core_update"
+            component = "core"
+            installed_version = "2026.10.4"
+            latest_version = "2026.11.0"
+            release_url = None
+            release_summary = None
+
+        # output_truncated on attempt 1 → split immediately (no attempt 2)
+        # halves both succeed → batch done
+        results = [
+            AgentLoopResult(
+                outcome="exhausted", stuck_reason="output_truncated"
+            ),  # attempt 1 → skip attempt 2
+            AgentLoopResult(outcome="success"),  # half 1
+            AgentLoopResult(outcome="success"),  # half 2
+            AgentLoopResult(outcome="success"),  # main loop
+        ]
+
+        with (
+            mock.patch("utils.agent.agent_loop.AgentLoop") as MockLoop,
+            mock.patch("utils.agent.supervisor.increment_active_agent"),
+            mock.patch("utils.agent.supervisor.decrement_active_agent"),
+            mock.patch(
+                "utils.agent.supervisor.make_activity_timeline_callback",
+                return_value=None,
+            ),
+            mock.patch(
+                "utils.llm.llm_factory.make_llm_client", return_value=MagicMock()
+            ),
+            mock.patch("agents.ha_update_manager.DB_PATH", db_path),
+            mock.patch("agents.ha_update_manager.HA_API_TOKEN", "tok"),
+            mock.patch("utils.ha.ha_ws_client.HAWebSocketClient"),
+            mock.patch(
+                "utils.knowledge.ha_release_report.build_core_release_report",
+                AsyncMock(return_value=rpt),
+            ),
+            mock.patch(
+                "utils.knowledge.ha_release_report.make_screening_batches",
+                return_value=[big_batch],
+            ),
+            mock.patch(
+                "utils.agent.work_queue.get_work_queue_or_none", return_value=None
+            ),
+        ):
+            mock_instance = MagicMock()
+            mock_instance.run = AsyncMock(side_effect=results)
+            MockLoop.return_value = mock_instance
+
+            from agents.ha_update_manager import _run_update_analysis
+            from utils.hitl.notify import FakeNotifier
+
+            asyncio.run(
+                _run_update_analysis(
+                    update=_FakeUpdate(),
+                    notifier=FakeNotifier(),
+                    ha_profile=HAEnvironmentProfile(installed_integrations=["mqtt"]),
+                )
+            )
+
+        saved = CoreReleaseReport.model_validate_json(
+            (pueo_dirs.state_dir / "update_reports" / "core_2026.11.0.json").read_text()
+        )
+        # Splits succeeded — batch counted as done in 3 loops (not 4 with retry)
+        assert mock_instance.run.await_count == 4  # truncated + 2 halves + main
+        assert saved.screening_batches_done == 1
+        assert saved.screening_complete is True
+
+    def test_screening_summary_timeline_row_written(self, tmp_path, pueo_dirs):
+        """One summary timeline row per screening pass, not per batch (#1366)."""
+        import asyncio
+        from unittest import mock
+        from unittest.mock import AsyncMock, MagicMock
+
+        from utils.agent.tool_registry import AgentLoopResult
+        from utils.ha.ha_environment import HAEnvironmentProfile
+        from utils.knowledge.ha_release_report import CoreReleaseReport
+
+        db_path = _make_db(tmp_path)
+        rpt = CoreReleaseReport(version="2026.11.0", completeness="complete")
+
+        class _FakeUpdate:
+            entity_id = "update.home_assistant_core_update"
+            component = "core"
+            installed_version = "2026.10.4"
+            latest_version = "2026.11.0"
+            release_url = None
+            release_summary = None
+
+        results = [
+            AgentLoopResult(outcome="success"),  # batch 1
+            AgentLoopResult(outcome="success"),  # main loop
+        ]
+
+        timeline_calls: list = []
+
+        def _fake_tl(level, source, msg, detail=None):
+            timeline_calls.append((level, source, msg))
+
+        with (
+            mock.patch("utils.agent.agent_loop.AgentLoop") as MockLoop,
+            mock.patch("utils.agent.supervisor.increment_active_agent"),
+            mock.patch("utils.agent.supervisor.decrement_active_agent"),
+            mock.patch(
+                "utils.agent.supervisor.make_activity_timeline_callback",
+                return_value=None,
+            ),
+            mock.patch(
+                "utils.llm.llm_factory.make_llm_client", return_value=MagicMock()
+            ),
+            mock.patch("agents.ha_update_manager.DB_PATH", db_path),
+            mock.patch("agents.ha_update_manager.HA_API_TOKEN", "tok"),
+            mock.patch("utils.ha.ha_ws_client.HAWebSocketClient"),
+            mock.patch(
+                "utils.knowledge.ha_release_report.build_core_release_report",
+                AsyncMock(return_value=rpt),
+            ),
+            mock.patch(
+                "utils.knowledge.ha_release_report.make_screening_batches",
+                return_value=["batch a"],
+            ),
+            mock.patch(
+                "utils.agent.work_queue.get_work_queue_or_none", return_value=None
+            ),
+            mock.patch("utils.core.timeline.write_timeline_event", _fake_tl),
+        ):
+            mock_instance = MagicMock()
+            mock_instance.run = AsyncMock(side_effect=results)
+            MockLoop.return_value = mock_instance
+
+            from agents.ha_update_manager import _run_update_analysis
+            from utils.hitl.notify import FakeNotifier
+
+            asyncio.run(
+                _run_update_analysis(
+                    update=_FakeUpdate(),
+                    notifier=FakeNotifier(),
+                    ha_profile=HAEnvironmentProfile(installed_integrations=["mqtt"]),
+                )
+            )
+
+        # Exactly one "Screening … batches" row written from the update_check source
+        screening_rows = [
+            c for c in timeline_calls if "Screening" in c[2] and c[1] == "update_check"
+        ]
+        assert (
+            len(screening_rows) == 1
+        ), f"Expected 1 screening row, got {len(screening_rows)}: {screening_rows}"
+        assert "1/1" in screening_rows[0][2]
 
 
 class TestStoredReportReuse:

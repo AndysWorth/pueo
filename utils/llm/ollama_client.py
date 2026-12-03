@@ -210,6 +210,17 @@ class OllamaClient:
                 _thinking_raw = _m.group(1).strip() if _m else None
         if _thinking_raw:
             result["_thinking"] = _thinking_raw
+        _done_reason = getattr(resp, "done_reason", None)
+        if _done_reason:
+            result["_done_reason"] = _done_reason
+        if _done_reason == "length":
+            log.warning(
+                "tool_call_truncated",
+                model=model,
+                eval_count=getattr(resp, "eval_count", None),
+                num_predict=options.get("num_predict") if options else None,
+                thinking_len=len(_thinking_raw) if _thinking_raw else 0,
+            )
         tool_calls = result.get("tool_calls", [])
         duration_ms = round((time.monotonic() - t0) * 1000)
         log.debug(
