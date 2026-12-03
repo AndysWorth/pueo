@@ -17064,6 +17064,12 @@ class TestRepairCardClassification:
 class TestRunRepairIssueInvestigation:
     """Tests for _run_repair_issue_investigation() using FakeToolCallingLLMClient."""
 
+    @pytest.fixture(autouse=True)
+    def _reset_reboot_flag(self, monkeypatch):
+        import agents.ha_update_manager as _um
+
+        monkeypatch.setattr(_um, "_reboot_pending_after_update", None)
+
     @pytest.fixture
     def db_path(self, tmp_path, monkeypatch):
         from agents import ha_agent_advanced
