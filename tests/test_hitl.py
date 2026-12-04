@@ -1119,3 +1119,83 @@ class TestMarkCardSentDescription:
 
 
 # ── netalertx.* config keys ─────────────────────────────────────────────────────
+
+
+class TestEntityHasPendingCard:
+    """Unit tests for entity_has_pending_card helper."""
+
+    def _make_db(self, tmp_path):
+        import sqlite3
+
+        conn = sqlite3.connect(str(tmp_path / "hitl.db"))
+        conn.execute(
+            """
+            CREATE TABLE hitl_suppression (
+                card_key TEXT PRIMARY KEY,
+                card_type TEXT DEFAULT '',
+                description TEXT DEFAULT '',
+                first_sent_at REAL,
+                last_sent_at REAL,
+                send_count INTEGER DEFAULT 1,
+                known_issue INTEGER DEFAULT 0,
+                known_issue_note TEXT DEFAULT '',
+                last_action TEXT,
+                last_action_at REAL,
+                rejection_count INTEGER DEFAULT 0,
+                next_allowed_at REAL,
+                resolved_at REAL
+            )
+            """
+        )
+        conn.commit()
+        return conn
+
+    def test_no_rows_returns_false(self, tmp_path):
+        from utils.hitl.hitl_tracker import entity_has_pending_card
+
+        conn = self._make_db(tmp_path)
+        assert not entity_has_pending_card(conn, "sensor.foo", ("ha_config_issue:",))
+
+    def test_exact_single_entity_key(self, tmp_path):
+        from utils.hitl.hitl_tracker import entity_has_pending_card, mark_card_sent
+
+        conn = self._make_db(tmp_path)
+        mark_card_sent(conn, "dashboard_entity:sensor.foo", "dashboard_entity", "x")
+        assert entity_has_pending_card(conn, "sensor.foo", ("dashboard_entity:",))
+
+    def test_multi_entity_key_member(self, tmp_path):
+        """Entity is one of several ids in a ha_config_issue: key."""
+        from utils.hitl.hitl_tracker import entity_has_pending_card, mark_card_sent
+
+        conn = self._make_db(tmp_path)
+        mark_card_sent(conn, "ha_config_issue:fan.a:sensor.b", "ha_config_issue", "x")
+        assert entity_has_pending_card(conn, "fan.a", ("ha_config_issue:",))
+        assert entity_has_pending_card(conn, "sensor.b", ("ha_config_issue:",))
+        assert not entity_has_pending_card(conn, "sensor.c", ("ha_config_issue:",))
+
+    def test_resolved_card_does_not_block(self, tmp_path):
+        """A resolved card does not suppress re-investigation."""
+        import time
+        from utils.hitl.hitl_tracker import (
+            entity_has_pending_card,
+            mark_card_sent,
+            mark_card_resolved,
+        )
+
+        conn = self._make_db(tmp_path)
+        mark_card_sent(conn, "ha_config_issue:sensor.foo", "ha_config_issue", "x")
+        mark_card_resolved(conn, "ha_config_issue:sensor.foo")
+        assert not entity_has_pending_card(conn, "sensor.foo", ("ha_config_issue:",))
+
+    def test_multiple_prefixes(self, tmp_path):
+        """Checks both ha_config_issue: and dashboard_entity: prefixes."""
+        from utils.hitl.hitl_tracker import entity_has_pending_card, mark_card_sent
+
+        conn = self._make_db(tmp_path)
+        mark_card_sent(conn, "dashboard_entity:switch.bar", "dashboard_entity", "x")
+        assert entity_has_pending_card(
+            conn, "switch.bar", ("ha_config_issue:", "dashboard_entity:")
+        )
+        assert not entity_has_pending_card(
+            conn, "switch.baz", ("ha_config_issue:", "dashboard_entity:")
+        )
