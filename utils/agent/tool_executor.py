@@ -1228,6 +1228,10 @@ class ToolExecutor:
                 return await self._get_dashboard_entity_health(
                     args.get("dashboard"), args.get("view")
                 )
+            if name == "get_dashboard_config":
+                return await self._get_dashboard_config(
+                    args.get("dashboard"), args.get("view")
+                )
             if name == "execute_local_python":
                 return await self._execute_local_python(
                     args.get("code", ""), args.get("description", "")
@@ -4865,6 +4869,108 @@ class ToolExecutor:
         except Exception as exc:
             return ToolResult(
                 tool_name="get_dashboard_entity_health",
+                success=False,
+                output="",
+                error=str(exc),
+            )
+
+    async def _get_dashboard_config(
+        self, dashboard: Optional[str] = None, view: Optional[str] = None
+    ) -> ToolResult:
+        """Return the raw cards JSON for a Lovelace dashboard (or one view)."""
+        if self._ws_client is None:
+            return ToolResult(
+                tool_name="get_dashboard_config",
+                success=False,
+                output="",
+                error="HA WebSocket client not available — check HA_API_TOKEN config",
+            )
+        try:
+            from utils.ha.ha_ws_client import LovelaceConfigNotFound
+
+            named = await self._ws_client.get_lovelace_dashboards()
+            url_path: Optional[str] = None
+            if dashboard:
+                named_lookup: dict[str, Optional[str]] = {}
+                for d in named:
+                    url = d.get("url_path")
+                    title = d.get("title", "")
+                    if url:
+                        named_lookup[url.lower()] = url
+                    if title:
+                        named_lookup[title.lower()] = url
+                key = dashboard.lower()
+                if key not in named_lookup:
+                    known = ", ".join(
+                        sorted(d.get("title") or d.get("url_path", "") for d in named)
+                    )
+                    return ToolResult(
+                        tool_name="get_dashboard_config",
+                        success=False,
+                        output="",
+                        error=(
+                            f"Dashboard {dashboard!r} not found. "
+                            f"Known dashboards: {known or '(none)'}."
+                        ),
+                    )
+                url_path = named_lookup[key]
+
+            try:
+                cfg = await self._ws_client.get_lovelace_config(url_path)
+            except LovelaceConfigNotFound as exc:
+                return ToolResult(
+                    tool_name="get_dashboard_config",
+                    success=False,
+                    output="",
+                    error=str(exc),
+                )
+
+            views = cfg.get("views", [])
+            if view:
+                view_lower = view.lower()
+                views = [
+                    v
+                    for v in views
+                    if isinstance(v, dict)
+                    and (
+                        str(v.get("title") or "").lower() == view_lower
+                        or str(v.get("path") or "").lower() == view_lower
+                    )
+                ]
+                if not views:
+                    all_views = ", ".join(
+                        str(v.get("title") or v.get("path") or "unnamed")
+                        for v in cfg.get("views", [])
+                        if isinstance(v, dict)
+                    )
+                    return ToolResult(
+                        tool_name="get_dashboard_config",
+                        success=False,
+                        output="",
+                        error=(
+                            f"View {view!r} not found in dashboard "
+                            f"{dashboard or 'default'}. "
+                            f"Available views: {all_views or '(none)'}."
+                        ),
+                    )
+
+            import json as _json
+
+            label = dashboard or "default"
+            raw = _json.dumps({"views": views}, indent=2)
+            import config as _config
+            from utils.core.context import truncate_to_budget
+
+            trimmed = truncate_to_budget(raw, max_tokens=_config.MAX_PROMPT_TOKENS)
+            output_str = f"Dashboard '{label}' config:\n{trimmed}"
+            return ToolResult(
+                tool_name="get_dashboard_config",
+                success=True,
+                output=output_str,
+            )
+        except Exception as exc:
+            return ToolResult(
+                tool_name="get_dashboard_config",
                 success=False,
                 output="",
                 error=str(exc),

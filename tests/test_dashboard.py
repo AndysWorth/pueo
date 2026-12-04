@@ -13448,3 +13448,231 @@ class TestCardHistory:
         assert resp.status_code == 200
         assert "Swap memory exhausted" in resp.text
         assert "Restart recorder" in resp.text
+
+
+class TestExecuteDashboardEntityFix:
+    """Tests for _execute_dashboard_entity_fix (WS-based rewrite)."""
+
+    def _run(self, tmp_path, monkeypatch, payload, fake_ws):
+        """Wire a fake WS client and run the executor, returning (nid, json_path)."""
+        import asyncio as _asyncio
+        import json as _json
+        import utils.ha.ha_ws_client as ws_mod
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(ws_mod, "HAWebSocketClient", lambda *a, **kw: fake_ws)
+        import config as _cfg
+
+        monkeypatch.setattr(_cfg, "HA_HOST", "ha")
+        monkeypatch.setattr(_cfg, "HA_API_PORT", 8123)
+        monkeypatch.setattr(_cfg, "HA_API_TOKEN", "tok")
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+
+        nid = "dash-fix-1"
+        json_path = tmp_path / f"{nid}.json"
+        data: dict = {"payload": payload}
+        json_path.write_text(_json.dumps(data))
+        (tmp_path / f"{nid}.in_progress").touch()
+
+        _asyncio.run(
+            dashboard._execute_dashboard_entity_fix(nid, data, json_path, tmp_path)
+        )
+        return nid, json_path
+
+    def _make_ws(self, url_path, cfg):
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        return FakeHAWebSocketClient(
+            lovelace_dashboards=[],
+            lovelace_configs={url_path: cfg},
+        )
+
+    def test_replace_calls_save_and_writes_approved(self, tmp_path, monkeypatch):
+        import json as _json
+
+        cfg = {
+            "views": [
+                {"title": "Home", "cards": [{"type": "entity", "entity": "fan.old"}]}
+            ]
+        }
+        fake_ws = self._make_ws(None, cfg)
+        payload = {
+            "card_type": "dashboard_entity",
+            "action": "replace",
+            "entity_id": "fan.old",
+            "proposed_entity_id": "switch.new",
+        }
+        nid, json_path = self._run(tmp_path, monkeypatch, payload, fake_ws)
+
+        assert (tmp_path / f"{nid}.approved").exists()
+        assert not (tmp_path / f"{nid}.rejected").exists()
+        data = _json.loads(json_path.read_text())
+        assert data.get("fix_applied") is True
+        assert "snapshot_path" in data
+        # Confirm save was called on the fake
+        assert any("save_lovelace_config" in c for c in fake_ws.calls)
+
+    def test_replace_zero_changes_aborts_without_save(self, tmp_path, monkeypatch):
+        import json as _json
+
+        cfg = {
+            "views": [
+                {"title": "Home", "cards": [{"type": "entity", "entity": "fan.other"}]}
+            ]
+        }
+        fake_ws = self._make_ws(None, cfg)
+        payload = {
+            "card_type": "dashboard_entity",
+            "action": "replace",
+            "entity_id": "fan.missing",
+            "proposed_entity_id": "switch.new",
+        }
+        nid, json_path = self._run(tmp_path, monkeypatch, payload, fake_ws)
+
+        data = _json.loads(json_path.read_text())
+        assert data.get("fix_applied") is False
+        assert "not found" in data.get("fix_note", "")
+        assert not any("save_lovelace_config" in c for c in fake_ws.calls)
+
+    def test_remove_action_removes_entity(self, tmp_path, monkeypatch):
+        import json as _json
+
+        cfg = {
+            "views": [
+                {
+                    "title": "Home",
+                    "cards": [{"entities": ["fan.old", "light.x"]}],
+                }
+            ]
+        }
+        fake_ws = self._make_ws(None, cfg)
+        payload = {
+            "card_type": "dashboard_entity",
+            "action": "remove",
+            "entity_id": "fan.old",
+        }
+        nid, json_path = self._run(tmp_path, monkeypatch, payload, fake_ws)
+
+        assert (tmp_path / f"{nid}.approved").exists()
+        data = _json.loads(json_path.read_text())
+        assert data.get("fix_applied") is True
+
+    def test_snapshot_written_before_save(self, tmp_path, monkeypatch):
+        """Snapshot file must exist and contain the original config."""
+        import json as _json
+        from paths import get_dirs
+
+        monkeypatch.setenv("PUEO_STATE_DIR", str(tmp_path / "state"))
+
+        cfg = {"views": [{"title": "Home", "cards": [{"entity": "fan.old"}]}]}
+        fake_ws = self._make_ws(None, cfg)
+        payload = {
+            "card_type": "dashboard_entity",
+            "action": "replace",
+            "entity_id": "fan.old",
+            "proposed_entity_id": "switch.new",
+        }
+        nid, json_path = self._run(tmp_path, monkeypatch, payload, fake_ws)
+
+        data = _json.loads(json_path.read_text())
+        snap = data.get("snapshot_path", "")
+        assert snap, "snapshot_path not recorded on card"
+        import pathlib
+
+        snap_path = pathlib.Path(snap)
+        assert snap_path.exists(), "snapshot file not written"
+        snap_data = _json.loads(snap_path.read_text())
+        # Snapshot must contain the ORIGINAL entity, not the replacement
+        assert "fan.old" in _json.dumps(snap_data)
+
+    def test_investigate_action_no_write(self, tmp_path, monkeypatch):
+        import json as _json
+
+        cfg = {"views": []}
+        fake_ws = self._make_ws(None, cfg)
+        payload = {
+            "card_type": "dashboard_entity",
+            "action": "investigate",
+            "entity_id": "fan.old",
+        }
+        nid, json_path = self._run(tmp_path, monkeypatch, payload, fake_ws)
+
+        data = _json.loads(json_path.read_text())
+        assert data.get("fix_applied") is False
+        assert not any("save_lovelace_config" in c for c in fake_ws.calls)
+
+
+class TestRestoreLovelaceRoute:
+    """Tests for POST /restore/{nid}."""
+
+    def _write_card(self, tmp_path, nid, snapshot_path, url_path=None):
+        import json as _json
+
+        payload = {
+            "card_type": "dashboard_entity",
+            "entity_id": "fan.old",
+            "url_path": url_path,
+        }
+        data = {
+            "payload": payload,
+            "fix_applied": True,
+            "snapshot_path": str(snapshot_path),
+        }
+        (tmp_path / f"{nid}.json").write_text(_json.dumps(data))
+        (tmp_path / f"{nid}.approved").touch()
+
+    def test_restore_calls_save_with_snapshot_content(self, tmp_path, monkeypatch):
+        import json as _json
+        import utils.ha.ha_ws_client as ws_mod
+        from fastapi.testclient import TestClient
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        import web.dashboard as dashboard
+
+        orig_cfg = {"views": [{"title": "Home", "cards": [{"entity": "fan.old"}]}]}
+        fake_ws = FakeHAWebSocketClient(
+            lovelace_configs={None: {"views": []}},
+        )
+        monkeypatch.setattr(ws_mod, "HAWebSocketClient", lambda *a, **kw: fake_ws)
+        import config as _cfg
+
+        monkeypatch.setattr(_cfg, "HA_HOST", "ha")
+        monkeypatch.setattr(_cfg, "HA_API_PORT", 8123)
+        monkeypatch.setattr(_cfg, "HA_API_TOKEN", "tok")
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+
+        snap_path = tmp_path / "snap.json"
+        snap_path.write_text(_json.dumps(orig_cfg))
+        nid = "restore-1"
+        self._write_card(tmp_path, nid, snap_path)
+
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post(f"/restore/{nid}")
+        assert resp.status_code in (200, 303)
+        assert any("save_lovelace_config" in c for c in fake_ws.calls)
+
+    def test_restore_no_snapshot_path_redirects_with_error(self, tmp_path, monkeypatch):
+        import json as _json
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+        nid = "restore-no-snap"
+        (tmp_path / f"{nid}.json").write_text(
+            _json.dumps(
+                {"payload": {"card_type": "dashboard_entity"}, "fix_applied": True}
+            )
+        )
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post(f"/restore/{nid}", follow_redirects=False)
+        assert resp.status_code == 303
+        assert "no_snapshot" in resp.headers.get("location", "")
+
+    def test_restore_missing_json_redirects_with_error(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(tmp_path))
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post("/restore/no-such-nid", follow_redirects=False)
+        assert resp.status_code == 303
+        assert "not_found" in resp.headers.get("location", "")

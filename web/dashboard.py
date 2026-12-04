@@ -2310,51 +2310,95 @@ async def _execute_dashboard_entity_fix(
     json_path: Path,
     watch_dir: Path,
 ) -> None:
-    """Handle an approved dashboard entity card — replace or remove the entity reference."""
+    """Handle an approved dashboard entity card — replace or remove the entity reference.
+
+    Protocol:
+    1. Read dashboard config via WS (lovelace/config).
+    2. Apply structural edit (replace_entity_refs / remove_entity_refs).
+    3. Abort if n_changes == 0 (entity not found in config).
+    4. Write local JSON snapshot to state_dir/lovelace_snapshots/ before saving.
+    5. Save via WS (lovelace/config/save).
+    6. Re-read and verify: old id gone (replace) or absent (remove).
+    7. Mark card approved and trigger distillation as a system verifier (ADR 046).
+    """
     import config as _config
 
     try:
-        from utils.ha.ha_rest_client import HARestClient
+        from utils.ha.ha_ws_client import HAWebSocketClient, LovelaceConfigNotFound
+        from utils.ha.lovelace_edit import remove_entity_refs, replace_entity_refs
+        from paths import get_dirs
 
         payload = data.get("payload", {})
         action = payload.get("action", "investigate")
         entity_id = payload.get("entity_id", "")
         proposed = payload.get("proposed_entity_id")
+        url_path = payload.get("url_path")  # None = default dashboard
 
         if action == "investigate":
-            # Informational only — no write needed.
             data["fix_applied"] = False
             data["fix_note"] = "investigate: no Lovelace config change made"
             json_path.write_text(json.dumps(data, indent=2))
             (watch_dir / f"{nid}.approved").touch()
             return
 
-        rest = HARestClient(_config.HA_HOST, _config.HA_API_PORT, _config.HA_API_TOKEN)
-        lovelace_cfg = await rest.get_raw("/api/lovelace/config")
-        cfg_json = json.dumps(lovelace_cfg)
+        ws = HAWebSocketClient(
+            _config.HA_HOST, _config.HA_API_PORT, _config.HA_API_TOKEN
+        )
+
+        try:
+            cfg = await ws.get_lovelace_config(url_path)
+        except LovelaceConfigNotFound as exc:
+            raise RuntimeError(str(exc)) from exc
 
         if action == "replace" and proposed:
-            updated_json = cfg_json.replace(f'"{entity_id}"', f'"{proposed}"')
+            updated_cfg, n_changes = replace_entity_refs(cfg, entity_id, proposed)
         elif action == "remove":
-            # Remove any JSON string occurrence of the entity_id.
-            # This handles simple "entity": "..." and entries inside "entities": [...] lists.
-            updated_json = (
-                cfg_json.replace(f'"{entity_id}", ', "")
-                .replace(f', "{entity_id}"', "")
-                .replace(f'"{entity_id}"', '""')
-            )
+            updated_cfg, n_changes = remove_entity_refs(cfg, entity_id)
         else:
             data["fix_note"] = f"unknown action: {action}"
             json_path.write_text(json.dumps(data, indent=2))
             (watch_dir / f"{nid}.approved").touch()
             return
 
-        import json as _json
+        if n_changes == 0:
+            data["fix_applied"] = False
+            data["fix_note"] = (
+                f"entity_id {entity_id!r} not found in dashboard config — no edit made"
+            )
+            json_path.write_text(json.dumps(data, indent=2))
+            (watch_dir / f"{nid}.approved").touch()
+            return
 
-        updated_cfg = _json.loads(updated_json)
-        await rest.post("/api/lovelace/config", updated_cfg)
+        # Snapshot before writing.
+        import datetime as _dt
+
+        snapshots_dir = get_dirs().state_dir / "lovelace_snapshots"
+        snapshots_dir.mkdir(parents=True, exist_ok=True)
+        ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        label = url_path or "default"
+        snapshot_path = snapshots_dir / f"{label}_{ts}.json"
+        snapshot_path.write_text(json.dumps(cfg, indent=2))
+
+        await ws.save_lovelace_config(updated_cfg, url_path)
+
+        # Verify: re-read and confirm the edit took effect.
+        verify_cfg = await ws.get_lovelace_config(url_path)
+        verify_json = json.dumps(verify_cfg)
+        if action == "replace" and proposed:
+            if f'"{entity_id}"' in verify_json:
+                raise RuntimeError(
+                    f"Save succeeded but re-read still contains {entity_id!r} — "
+                    "config may not have been persisted"
+                )
+        elif action == "remove":
+            if f'"{entity_id}"' in verify_json:
+                raise RuntimeError(
+                    f"Save succeeded but re-read still contains {entity_id!r} — "
+                    "config may not have been persisted"
+                )
 
         data["fix_applied"] = True
+        data["snapshot_path"] = str(snapshot_path)
         json_path.write_text(json.dumps(data, indent=2))
         (watch_dir / f"{nid}.approved").touch()
         log.info(
@@ -2362,7 +2406,11 @@ async def _execute_dashboard_entity_fix(
             entity_id=entity_id,
             action=action,
             proposed=proposed,
+            url_path=url_path,
+            n_changes=n_changes,
+            snapshot=str(snapshot_path),
         )
+        await _verify_card_execution(payload)
     except Exception as exc:
         data["fix_error"] = str(exc)
         json_path.write_text(json.dumps(data, indent=2))
@@ -2931,6 +2979,52 @@ async def repair_inject(body: RepairInjectRequest) -> JSONResponse:
         raise HTTPException(status_code=422, detail="message must not be empty")
     loop.inject_context(message)
     return JSONResponse({"status": "injected"})
+
+
+@app.post("/restore/{nid}")
+async def restore_lovelace(nid: str) -> RedirectResponse:
+    """Restore a Lovelace dashboard from the snapshot written before an approved edit.
+
+    Reads the snapshot_path recorded on the card, saves the snapshot back via WS,
+    and marks the card as restored.
+    """
+    import config as _config
+
+    watch_dir = Path(NOTIFY_WATCH_DIR)
+    json_path = watch_dir / f"{nid}.json"
+    if not json_path.exists():
+        return RedirectResponse(url="/queue?restore_error=not_found", status_code=303)
+    data = json.loads(json_path.read_text())
+    snapshot_path_str = data.get("snapshot_path", "")
+    if not snapshot_path_str:
+        return RedirectResponse(url="/queue?restore_error=no_snapshot", status_code=303)
+    snapshot_path = Path(snapshot_path_str)
+    if not snapshot_path.exists():
+        return RedirectResponse(
+            url="/queue?restore_error=snapshot_missing", status_code=303
+        )
+    try:
+        from utils.ha.ha_ws_client import HAWebSocketClient
+
+        cfg = json.loads(snapshot_path.read_text())
+        payload = data.get("payload", {})
+        url_path = payload.get("url_path")
+        ws = HAWebSocketClient(
+            _config.HA_HOST, _config.HA_API_PORT, _config.HA_API_TOKEN
+        )
+        await ws.save_lovelace_config(cfg, url_path)
+        data["restored"] = True
+        json_path.write_text(json.dumps(data, indent=2))
+        log.info(
+            "lovelace_snapshot_restored",
+            nid=nid,
+            snapshot=snapshot_path_str,
+            url_path=url_path,
+        )
+    except Exception as exc:
+        log.warning("lovelace_restore_failed", nid=nid, error=str(exc))
+        return RedirectResponse(url=f"/queue?restore_error={exc}", status_code=303)
+    return RedirectResponse(url="/queue", status_code=303)
 
 
 @app.post("/reject/{nid}")

@@ -201,6 +201,10 @@ PUEO_HA_DEPENDENCIES: dict[str, list[dict[str, Any]]] = {
             "feature": "dashboard config read (lovelace monitor)",
         },
         {
+            "cmd": "lovelace/config/save",
+            "feature": "dashboard config write (lovelace card fix)",
+        },
+        {
             "cmd": "validate_config",
             "feature": "automation YAML validation before authoring",
             "terms": ["validate_config"],
@@ -288,8 +292,12 @@ PUEO_HA_DEPENDENCIES: dict[str, list[dict[str, Any]]] = {
             "feature": "automation delete (rollback)",
         },
         {
-            "path": "POST /api/lovelace/config",
-            "feature": "dashboard config read and write (lovelace card fix)",
+            "path": "lovelace/config (WS read)",
+            "feature": "dashboard config read (lovelace card fix)",
+        },
+        {
+            "path": "lovelace/config/save (WS write)",
+            "feature": "dashboard config write (lovelace card fix)",
         },
         {
             "path": "POST http://supervisor/addons/<slug>/options",

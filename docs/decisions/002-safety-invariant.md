@@ -20,6 +20,10 @@ If the backup step fails, the pipeline aborts and raises. There is no bypass.
 - The sandbox test (write to `.agent_sandbox/`, validate, revert) provides a second safety layer: the backup is the recovery mechanism, the sandbox is the prevention mechanism.
 - approval gates for CRITICAL changes are placed before step 1, not between steps. The `AutonomyGate.require_approval()` call in `ha_agent_sandbox_engine.py` is the approval gate; it precedes the backup trigger.
 
+## Narrow exception — Lovelace dashboard edits (ADR 059)
+Lovelace dashboard config is **not** HA `configuration.yaml` and cannot break the HA instance even if corrupted — it only affects the UI. Dashboard edits are therefore protected by a **local JSON snapshot** (written to `state_dir/lovelace_snapshots/` before every save) and a **Restore action** on the card, not by a full HA backup. The safety goal is preserved: there is always a recovery path before any write. See [ADR 059](059-dashboard-edits.md) for the full rationale.
+
 ## Related decisions
 - [ADR 001 — Config centralization](001-config-centralization.md): `CONFIG_REMOTE_PATH` (from `config.py`) governs where the backup target lives; the backup path is not independently hardcoded.
 - [ADR 003 — Structured LLM output](003-structured-llm-output.md): The `DiagnosticsReport.is_valid` field from Ollama is the trigger that initiates the backup chain; schema correctness is required for the safety invariant to fire reliably.
+- [ADR 059 — Dashboard edits](059-dashboard-edits.md): The Lovelace-only exception and its rationale.
