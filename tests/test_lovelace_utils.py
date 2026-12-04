@@ -194,3 +194,145 @@ class TestFuzzyCandidates:
         registry = [f"light.lamp_{i}" for i in range(20)]
         result = self._candidates("light.lamp_0", registry, max_results=3)
         assert len(result) <= 3
+
+
+class TestReplaceEntityRefs:
+    """replace_entity_refs walks the config tree and replaces exact string values."""
+
+    def _replace(self, cfg, old, new):
+        from utils.ha.lovelace_edit import replace_entity_refs
+
+        return replace_entity_refs(cfg, old, new)
+
+    def test_entity_key_replaced(self):
+        cfg = {"views": [{"cards": [{"type": "entity", "entity": "fan.old"}]}]}
+        result, n = self._replace(cfg, "fan.old", "switch.new")
+        assert result["views"][0]["cards"][0]["entity"] == "switch.new"
+        assert n == 1
+
+    def test_entities_list_string_replaced(self):
+        cfg = {
+            "views": [
+                {"cards": [{"type": "entities", "entities": ["fan.old", "light.x"]}]}
+            ]
+        }
+        result, n = self._replace(cfg, "fan.old", "switch.new")
+        assert result["views"][0]["cards"][0]["entities"] == ["switch.new", "light.x"]
+        assert n == 1
+
+    def test_entities_list_dict_replaced(self):
+        cfg = {
+            "views": [
+                {
+                    "cards": [
+                        {
+                            "type": "entities",
+                            "entities": [{"entity": "fan.old", "name": "Vornado"}],
+                        }
+                    ]
+                }
+            ]
+        }
+        result, n = self._replace(cfg, "fan.old", "switch.new")
+        assert result["views"][0]["cards"][0]["entities"][0]["entity"] == "switch.new"
+        assert n == 1
+
+    def test_unrelated_string_unchanged(self):
+        cfg = {"views": [{"cards": [{"type": "entity", "entity": "light.other"}]}]}
+        result, n = self._replace(cfg, "fan.old", "switch.new")
+        assert result["views"][0]["cards"][0]["entity"] == "light.other"
+        assert n == 0
+
+    def test_nested_cards_replaced(self):
+        cfg = {
+            "views": [
+                {
+                    "cards": [
+                        {
+                            "type": "vertical-stack",
+                            "cards": [{"type": "entity", "entity": "fan.old"}],
+                        }
+                    ]
+                }
+            ]
+        }
+        result, n = self._replace(cfg, "fan.old", "switch.new")
+        assert result["views"][0]["cards"][0]["cards"][0]["entity"] == "switch.new"
+        assert n == 1
+
+    def test_sections_view_replaced(self):
+        cfg = {
+            "views": [
+                {"sections": [{"cards": [{"type": "entity", "entity": "fan.old"}]}]}
+            ]
+        }
+        result, n = self._replace(cfg, "fan.old", "switch.new")
+        assert result["views"][0]["sections"][0]["cards"][0]["entity"] == "switch.new"
+        assert n == 1
+
+    def test_original_cfg_not_mutated(self):
+        cfg = {"views": [{"cards": [{"entity": "fan.old"}]}]}
+        self._replace(cfg, "fan.old", "switch.new")
+        assert cfg["views"][0]["cards"][0]["entity"] == "fan.old"
+
+    def test_multiple_occurrences_all_replaced(self):
+        cfg = {
+            "views": [
+                {
+                    "cards": [
+                        {"entity": "fan.old"},
+                        {"entities": ["fan.old", "fan.old"]},
+                    ]
+                }
+            ]
+        }
+        result, n = self._replace(cfg, "fan.old", "switch.new")
+        assert n == 3
+
+
+class TestRemoveEntityRefs:
+    """remove_entity_refs removes entity references from the config tree."""
+
+    def _remove(self, cfg, old):
+        from utils.ha.lovelace_edit import remove_entity_refs
+
+        return remove_entity_refs(cfg, old)
+
+    def test_entity_key_removed(self):
+        cfg = {"views": [{"cards": [{"type": "entity", "entity": "fan.old"}]}]}
+        result, n = self._remove(cfg, "fan.old")
+        assert "entity" not in result["views"][0]["cards"][0]
+        assert n == 1
+
+    def test_entities_list_item_removed(self):
+        cfg = {"views": [{"cards": [{"entities": ["fan.old", "light.x"]}]}]}
+        result, n = self._remove(cfg, "fan.old")
+        assert result["views"][0]["cards"][0]["entities"] == ["light.x"]
+        assert n == 1
+
+    def test_unrelated_entity_unchanged(self):
+        cfg = {"views": [{"cards": [{"entity": "light.other"}]}]}
+        result, n = self._remove(cfg, "fan.old")
+        assert result["views"][0]["cards"][0]["entity"] == "light.other"
+        assert n == 0
+
+    def test_dict_entity_in_list_removed(self):
+        cfg = {
+            "views": [
+                {
+                    "cards": [
+                        {
+                            "entities": [
+                                {"entity": "fan.old"},
+                                {"entity": "light.x"},
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+        result, n = self._remove(cfg, "fan.old")
+        entities = result["views"][0]["cards"][0]["entities"]
+        assert len(entities) == 1
+        assert entities[0]["entity"] == "light.x"
+        assert n == 1

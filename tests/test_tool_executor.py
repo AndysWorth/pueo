@@ -8174,3 +8174,95 @@ class TestHostHealthDescription:
         long_sentence = "A" * 150
         result = _host_health_description("memory_pressure", long_sentence)
         assert result == f"Host health: {'A' * 100}"
+
+
+class TestGetDashboardConfig:
+    """Tests for ToolExecutor._get_dashboard_config."""
+
+    def _make_executor(self, ws=None):
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.hitl.notify import FakeNotifier
+
+        return ToolExecutor(
+            ha_ssh_client=FakeSSHClient(file_contents={}),
+            gate=FakeAutonomyGate(auto_execute_result=False),
+            notifier=FakeNotifier(),
+            ha_ws_client=ws,
+        )
+
+    def _make_ws(self, url_path, cfg, dashboards=None):
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        return FakeHAWebSocketClient(
+            lovelace_dashboards=dashboards or [],
+            lovelace_configs={url_path: cfg},
+        )
+
+    def test_no_ws_client_returns_error(self):
+        executor = self._make_executor(ws=None)
+        result = asyncio.run(executor._get_dashboard_config())
+        assert result.success is False
+        assert "HA_API_TOKEN" in result.error
+
+    def test_default_dashboard_returned(self):
+        cfg = {
+            "views": [
+                {"title": "Home", "cards": [{"type": "entity", "entity": "light.x"}]}
+            ]
+        }
+        ws = self._make_ws(None, cfg)
+        executor = self._make_executor(ws=ws)
+        result = asyncio.run(executor._get_dashboard_config())
+        assert result.success is True
+        assert "light.x" in result.output
+
+    def test_named_dashboard_by_title(self):
+        cfg = {"views": [{"title": "Home", "cards": [{"entity": "switch.vornado"}]}]}
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        ws = FakeHAWebSocketClient(
+            lovelace_dashboards=[{"url_path": "dashboard-dashy", "title": "Dashy"}],
+            lovelace_configs={None: {}, "dashboard-dashy": cfg},
+        )
+        executor = self._make_executor(ws=ws)
+        result = asyncio.run(executor._get_dashboard_config(dashboard="Dashy"))
+        assert result.success is True
+        assert "switch.vornado" in result.output
+
+    def test_unknown_dashboard_returns_error_with_known_list(self):
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        ws = FakeHAWebSocketClient(
+            lovelace_dashboards=[{"url_path": "home", "title": "Home"}],
+            lovelace_configs={None: {}, "home": {}},
+        )
+        executor = self._make_executor(ws=ws)
+        result = asyncio.run(executor._get_dashboard_config(dashboard="nonexistent"))
+        assert result.success is False
+        assert "not found" in result.error.lower()
+        assert "Home" in result.error
+
+    def test_view_filter(self):
+        cfg = {
+            "views": [
+                {"title": "Home", "cards": [{"entity": "light.home"}]},
+                {"title": "Kitchen", "cards": [{"entity": "light.kitchen"}]},
+            ]
+        }
+        ws = self._make_ws(None, cfg)
+        executor = self._make_executor(ws=ws)
+        result = asyncio.run(executor._get_dashboard_config(view="Kitchen"))
+        assert result.success is True
+        assert "light.kitchen" in result.output
+        assert "light.home" not in result.output
+
+    def test_unknown_view_returns_error(self):
+        cfg = {"views": [{"title": "Home", "cards": []}]}
+        ws = self._make_ws(None, cfg)
+        executor = self._make_executor(ws=ws)
+        result = asyncio.run(executor._get_dashboard_config(view="NoSuchView"))
+        assert result.success is False
+        assert "not found" in result.error.lower()
+        assert "Home" in result.error

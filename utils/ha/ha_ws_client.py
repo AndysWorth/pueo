@@ -584,6 +584,28 @@ class HAWebSocketClient:  # pragma: no cover
         finally:
             await ws.close()
 
+    async def save_lovelace_config(
+        self, config: dict, url_path: str | None = None
+    ) -> None:
+        """Save a Lovelace dashboard config via lovelace/config/save.
+
+        url_path=None writes the default dashboard.
+        Raises RuntimeError if the WS call reports failure.
+        """
+        ws = await self._connect_and_auth()
+        try:
+            payload: dict = {"id": 1, "type": "lovelace/config/save", "config": config}
+            if url_path is not None:
+                payload["url_path"] = url_path
+            await ws.send(json.dumps(payload))
+            msg = json.loads(await ws.recv())
+            if not msg.get("success"):
+                raise RuntimeError(
+                    f"lovelace/config/save failed for url_path={url_path!r}: {msg}"
+                )
+        finally:
+            await ws.close()
+
 
 class FakeHAWebSocketClient:
     """Test double for HAWebSocketClientProtocol."""
@@ -710,6 +732,12 @@ class FakeHAWebSocketClient:
         if url_path not in self._lovelace_configs:
             raise RuntimeError(f"No lovelace config for url_path={url_path!r}")
         return dict(self._lovelace_configs[url_path])
+
+    async def save_lovelace_config(
+        self, config: dict, url_path: str | None = None
+    ) -> None:
+        self.calls.append(f"save_lovelace_config:{url_path}")
+        self._lovelace_configs[url_path] = dict(config)
 
     async def get_system_log(self) -> list[dict]:
         self.calls.append("get_system_log")

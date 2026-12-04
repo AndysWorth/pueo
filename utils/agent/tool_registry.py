@@ -943,6 +943,39 @@ GET_DASHBOARD_ENTITY_HEALTH = ToolDefinition(
     },
 )
 
+GET_DASHBOARD_CONFIG = ToolDefinition(
+    name="get_dashboard_config",
+    description=(
+        "Return the raw Lovelace card config for a named dashboard (or one specific view). "
+        "Use this before proposing a dashboard edit — it shows the current cards JSON so you "
+        "can confirm which card holds a stale entity_id. "
+        "Pass 'dashboard' and optionally 'view' to target exactly what the user is looking at. "
+        "Returns the cards JSON trimmed to the token budget."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "dashboard": {
+                "type": "string",
+                "description": (
+                    "Dashboard display name (e.g. 'Dashy') or URL path (e.g. 'dashboard-dashy'). "
+                    "Matched case-insensitively. Returns an error listing known dashboards when "
+                    "not found. Omit to fetch the default dashboard."
+                ),
+            },
+            "view": {
+                "type": "string",
+                "description": (
+                    "Optional view/tab title or URL path to limit output to one tab. "
+                    "Matched case-insensitively. Returns an error listing available views when "
+                    "not found."
+                ),
+            },
+        },
+        "required": [],
+    },
+)
+
 EXECUTE_LOCAL_PYTHON = ToolDefinition(
     name="execute_local_python",
     description=(
@@ -3408,6 +3441,7 @@ def build_chat_tool_registry() -> ToolRegistry:
         PROPOSE_AUTOMATION,
         GET_RECENT_EVENTS,
         GET_DASHBOARD_ENTITY_HEALTH,
+        GET_DASHBOARD_CONFIG,
         CHECK_ENTITY_STATUS,
         EXECUTE_LOCAL_PYTHON,
         FINISH_CHAT,
@@ -3531,6 +3565,7 @@ def build_lovelace_investigation_registry() -> ToolRegistry:
         GET_SPOOK_ISSUES,
         GET_SENTINEL_ISSUES,
         REQUEST_ESCALATION,
+        GET_DASHBOARD_CONFIG,
         RESOLVE_HITL_CARD,
         FINISH_LOVELACE_INVESTIGATION,
     ):
