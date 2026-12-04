@@ -205,7 +205,7 @@ async def find_entity_replacements(
     stale_name: str | None = None
     try:
         stale_name = await rest.get_last_friendly_name(stale_id, days=30)
-    except Exception:
+    except Exception:  # nosec B110 — recorder lookup is best-effort
         pass
 
     if not stale_name:

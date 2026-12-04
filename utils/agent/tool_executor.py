@@ -4859,7 +4859,9 @@ class ToolExecutor:
                                     registry_entries,
                                     device_entries,
                                 )
-                            except Exception:
+                            except (
+                                Exception
+                            ):  # nosec B110 — cross-domain matcher is best-effort
                                 pass
                         if replacements:
                             parts = []
