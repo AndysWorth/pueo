@@ -4758,7 +4758,11 @@ class ToolExecutor:
         self, dashboard: Optional[str] = None, view: Optional[str] = None
     ) -> ToolResult:
         """Check Lovelace dashboards for entity references not in the entity registry."""
-        from utils.ha.lovelace_utils import _extract_entity_refs, _fuzzy_candidates
+        from utils.ha.lovelace_utils import (
+            _extract_entity_refs,
+            _fuzzy_candidates,
+            find_entity_replacements,
+        )
 
         if self._ws_client is None:
             return ToolResult(
@@ -4792,6 +4796,7 @@ class ToolExecutor:
                     url_paths = [canonical]
 
             registry_entries = await self._ws_client.get_entity_registry()
+            device_entries = await self._ws_client.get_device_registry()
             # Entities with disabled_by set show as "Entity not found" in Lovelace
             # exactly like absent entities, so treat them the same way.
             active_ids: set[str] = set()
@@ -4844,12 +4849,36 @@ class ToolExecutor:
                             f" ({reason}) — re-enable via HA Settings > Integrations"
                         )
                     else:
-                        candidates = _fuzzy_candidates(ref.entity_id, active_ids)
-                        suggestion = (
-                            f" (possible replacements: {', '.join(candidates)})"
-                            if candidates
-                            else ""
-                        )
+                        # Try cross-domain matcher first; fall back to same-domain fuzzy.
+                        replacements = []
+                        if self._rest_client is not None:
+                            try:
+                                replacements = await find_entity_replacements(
+                                    ref.entity_id,
+                                    self._rest_client,
+                                    registry_entries,
+                                    device_entries,
+                                )
+                            except (
+                                Exception
+                            ):  # nosec B110 — cross-domain matcher is best-effort
+                                pass
+                        if replacements:
+                            parts = []
+                            for r in replacements:
+                                tag = " [exact]" if r.confidence == "exact_name" else ""
+                                sx = " [was switch_as_x]" if r.was_switch_as_x else ""
+                                parts.append(f"{r.entity_id}{tag}{sx} ({r.reason})")
+                            suggestion = (
+                                f" (suggested replacements: {'; '.join(parts)})"
+                            )
+                        else:
+                            candidates = _fuzzy_candidates(ref.entity_id, active_ids)
+                            suggestion = (
+                                f" (possible replacements: {', '.join(candidates)})"
+                                if candidates
+                                else ""
+                            )
                         missing.append(
                             f"Dashboard '{label}' / view '{ref.view_title}' / "
                             f"{ref.path}: {ref.entity_id} not found{suggestion}"

@@ -336,3 +336,178 @@ class TestRemoveEntityRefs:
         assert len(entities) == 1
         assert entities[0]["entity"] == "light.x"
         assert n == 1
+
+
+class TestFindEntityReplacements:
+    """find_entity_replacements returns cross-domain candidates from recorder history."""
+
+    def _run(self, stale_id, entities, devices, friendly_names=None):
+        import asyncio
+        from utils.ha.ha_rest_client import FakeHARestClient
+        from utils.ha.lovelace_utils import find_entity_replacements
+
+        rest = FakeHARestClient(friendly_names=friendly_names or {})
+        return asyncio.run(find_entity_replacements(stale_id, rest, entities, devices))
+
+    def test_vornado_fan_to_switch_via_recorder(self):
+        """Vornado fixture: fan.old → switch.new via recorder name + device match."""
+        entities = [
+            {
+                "entity_id": "switch.great_cabin_vornado",
+                "device_id": "dev-1",
+                "disabled_by": None,
+                "name": "Vornado",
+            }
+        ]
+        devices = [{"id": "dev-1", "name": "Vornado", "name_by_user": None}]
+        results = self._run(
+            "fan.kasa_smart_wi_fi_plug",
+            entities,
+            devices,
+            friendly_names={"fan.kasa_smart_wi_fi_plug": "Vornado"},
+        )
+        assert len(results) == 1
+        assert results[0].entity_id == "switch.great_cabin_vornado"
+        assert results[0].confidence == "exact_name"
+        assert results[0].was_switch_as_x is True
+
+    def test_no_history_returns_empty(self):
+        """When recorder has no entry for the stale entity, return [] (fuzzy fallback)."""
+        entities = [
+            {"entity_id": "switch.something", "device_id": None, "name": "Vornado"}
+        ]
+        devices = []
+        results = self._run(
+            "fan.gone",
+            entities,
+            devices,
+            friendly_names={},  # no entry for fan.gone
+        )
+        assert results == []
+
+    def test_multiple_equal_matches_returns_fuzzy_confidence(self):
+        """When two devices both match the stale name, all results have fuzzy confidence."""
+        entities = [
+            {
+                "entity_id": "switch.device_a",
+                "device_id": "dev-a",
+                "disabled_by": None,
+                "name": None,
+            },
+            {
+                "entity_id": "switch.device_b",
+                "device_id": "dev-b",
+                "disabled_by": None,
+                "name": None,
+            },
+        ]
+        devices = [
+            {"id": "dev-a", "name": "Vornado", "name_by_user": None},
+            {"id": "dev-b", "name": "Vornado", "name_by_user": None},
+        ]
+        results = self._run(
+            "fan.old",
+            entities,
+            devices,
+            friendly_names={"fan.old": "Vornado"},
+        )
+        assert len(results) == 2
+        assert all(r.confidence == "fuzzy" for r in results)
+
+    def test_was_switch_as_x_only_when_source_domain_is_helper(self):
+        """was_switch_as_x=True only when stale domain is in the helper-domain set."""
+        entities = [
+            {
+                "entity_id": "switch.new",
+                "device_id": None,
+                "disabled_by": None,
+                "name": "Widget",
+            }
+        ]
+        # fan → switch: should be True
+        results_fan = self._run(
+            "fan.old",
+            entities,
+            [],
+            friendly_names={"fan.old": "Widget"},
+        )
+        assert results_fan[0].was_switch_as_x is True
+
+        # sensor → switch: should be False (sensor not in helper set)
+        results_sensor = self._run(
+            "sensor.old",
+            entities,
+            [],
+            friendly_names={"sensor.old": "Widget"},
+        )
+        assert results_sensor[0].was_switch_as_x is False
+
+    def test_prefers_switch_over_diagnostic_per_device(self):
+        """When a device has both switch and diagnostic_sensor, pick switch."""
+        entities = [
+            {
+                "entity_id": "diagnostic.some_sensor",
+                "device_id": "dev-1",
+                "disabled_by": None,
+                "name": None,
+            },
+            {
+                "entity_id": "switch.main",
+                "device_id": "dev-1",
+                "disabled_by": None,
+                "name": None,
+            },
+        ]
+        devices = [{"id": "dev-1", "name": "Gadget", "name_by_user": None}]
+        results = self._run(
+            "fan.old",
+            entities,
+            devices,
+            friendly_names={"fan.old": "Gadget"},
+        )
+        assert len(results) == 1
+        assert results[0].entity_id == "switch.main"
+
+    def test_disabled_entity_skipped(self):
+        """Entities with disabled_by set are excluded from candidates."""
+        entities = [
+            {
+                "entity_id": "switch.disabled",
+                "device_id": None,
+                "disabled_by": "user",
+                "name": "Vornado",
+            },
+            {
+                "entity_id": "switch.active",
+                "device_id": None,
+                "disabled_by": None,
+                "name": "Vornado",
+            },
+        ]
+        results = self._run(
+            "fan.old",
+            entities,
+            [],
+            friendly_names={"fan.old": "Vornado"},
+        )
+        assert len(results) == 1
+        assert results[0].entity_id == "switch.active"
+
+    def test_case_insensitive_name_match(self):
+        """Name matching is case- and whitespace-normalized."""
+        entities = [
+            {
+                "entity_id": "switch.new",
+                "device_id": None,
+                "disabled_by": None,
+                "name": "My  Lamp",
+            }
+        ]
+        results = self._run(
+            "light.old",
+            entities,
+            [],
+            friendly_names={"light.old": "my lamp"},
+        )
+        assert len(results) == 1
+        assert results[0].entity_id == "switch.new"

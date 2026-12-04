@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from interfaces import HARestClientProtocol
 
 
 @dataclass
@@ -151,3 +154,135 @@ def _fuzzy_candidates(
 
     ranked = sorted(same_domain, key=lambda r: _dist(suffix, r.split(".", 1)[-1]))
     return ranked[:max_results]
+
+
+@dataclass
+class EntityReplacement:
+    entity_id: str
+    reason: str
+    confidence: str  # "exact_name" | "fuzzy"
+    was_switch_as_x: bool = False
+
+
+_CONTROLLABLE_DOMAIN_RANK: dict[str, int] = {
+    "switch": 0,
+    "light": 1,
+    "fan": 2,
+    "climate": 3,
+    "cover": 4,
+    "lock": 5,
+    "siren": 6,
+    "valve": 7,
+    "button": 8,
+    "scene": 9,
+    "script": 10,
+    "automation": 11,
+}
+_SWITCH_AS_X_SOURCE_DOMAINS: frozenset[str] = frozenset(
+    ("fan", "light", "cover", "lock", "siren", "valve")
+)
+
+
+def _normalize_name(name: str) -> str:
+    return " ".join(name.lower().split())
+
+
+async def find_entity_replacements(
+    stale_id: str,
+    rest: "HARestClientProtocol",
+    entities: list[dict],
+    devices: list[dict],
+) -> list[EntityReplacement]:
+    """Find cross-domain replacement candidates for a stale Lovelace entity.
+
+    Returns candidates with *exact_name* confidence when exactly one match is
+    found after per-device primary-entity selection; *fuzzy* when several remain.
+    Returns [] when no recorder history is available (caller uses _fuzzy_candidates).
+    """
+    stale_domain = stale_id.split(".")[0] if "." in stale_id else ""
+
+    # 1. Get the stale entity's last friendly_name from recorder (30-day window).
+    stale_name: str | None = None
+    try:
+        stale_name = await rest.get_last_friendly_name(stale_id, days=30)
+    except Exception:  # nosec B110 — recorder lookup is best-effort
+        pass
+
+    if not stale_name:
+        return []
+
+    norm_stale = _normalize_name(stale_name)
+
+    # 2. Build device lookup and find devices whose name matches.
+    device_by_id: dict[str, dict] = {d.get("id", ""): d for d in devices}
+    matching_device_ids: set[str] = {
+        d.get("id", "")
+        for d in devices
+        if _normalize_name(d.get("name_by_user") or d.get("name") or "") == norm_stale
+        and d.get("id")
+    }
+
+    # 3. Find matching entities (by their own name or their device's name).
+    candidate_list: list[tuple[str, str, str]] = []  # (entity_id, reason, device_id)
+    seen: set[str] = set()
+    for ent in entities:
+        eid = ent.get("entity_id", "")
+        if not eid or eid == stale_id or eid in seen:
+            continue
+        if ent.get("disabled_by"):
+            continue
+        seen.add(eid)
+
+        dev_id = ent.get("device_id") or ""
+        ent_name = (
+            ent.get("name_by_user") or ent.get("name") or ent.get("original_name") or ""
+        )
+
+        if _normalize_name(ent_name) == norm_stale:
+            reason = (
+                f"entity name '{ent_name}' matches" f" old friendly_name '{stale_name}'"
+            )
+            candidate_list.append((eid, reason, dev_id))
+        elif dev_id and dev_id in matching_device_ids:
+            dev = device_by_id[dev_id]
+            dev_name = dev.get("name_by_user") or dev.get("name") or ""
+            reason = f"device '{dev_name}' matches old friendly_name '{stale_name}'"
+            candidate_list.append((eid, reason, dev_id))
+
+    if not candidate_list:
+        return []
+
+    # 4. Per device: pick the primary controllable entity.
+    by_device: dict[str, list[tuple[str, str]]] = {}
+    no_device: list[tuple[str, str]] = []
+    for eid, reason, dev_id in candidate_list:
+        if dev_id:
+            by_device.setdefault(dev_id, []).append((eid, reason))
+        else:
+            no_device.append((eid, reason))
+
+    def _rank(c: tuple[str, str]) -> int:
+        dom = c[0].split(".")[0] if "." in c[0] else ""
+        return _CONTROLLABLE_DOMAIN_RANK.get(dom, 999)
+
+    picked: list[tuple[str, str]] = []
+    for _dev_candidates in by_device.values():
+        picked.append(sorted(_dev_candidates, key=_rank)[0])
+    picked.extend(no_device)
+
+    # 5. Confidence: exact_name only when exactly one candidate remains.
+    confidence = "exact_name" if len(picked) == 1 else "fuzzy"
+
+    results: list[EntityReplacement] = []
+    for eid, reason in picked:
+        domain = eid.split(".")[0] if "." in eid else ""
+        was_sx = stale_domain in _SWITCH_AS_X_SOURCE_DOMAINS and domain == "switch"
+        results.append(
+            EntityReplacement(
+                entity_id=eid,
+                reason=reason,
+                confidence=confidence,
+                was_switch_as_x=was_sx,
+            )
+        )
+    return results

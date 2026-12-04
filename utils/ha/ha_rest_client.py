@@ -169,6 +169,29 @@ class HARestClient:  # pragma: no cover
             return []
         return data[0] if data else []
 
+    async def get_last_friendly_name(
+        self, entity_id: str, days: int = 30
+    ) -> str | None:
+        """Return the last known friendly_name from recorder history, or None."""
+        start = (
+            datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+        ).isoformat()
+        params = urlencode({"filter_entity_id": entity_id})
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            resp = await client.get(
+                f"{self._base_url}/history/period/{start}?{params}",
+                headers=self._headers,
+            )
+            resp.raise_for_status()
+            data: list[list[dict]] = resp.json()
+        if not data or not data[0]:
+            return None
+        for entry in reversed(data[0]):
+            name = entry.get("attributes", {}).get("friendly_name")
+            if name:
+                return str(name)
+        return None
+
     async def get_logbook(self, entity_id: str, hours: float) -> list[dict]:
         start = (
             datetime.datetime.now(datetime.timezone.utc)
@@ -424,6 +447,7 @@ class FakeHARestClient:
         services: list[dict] | None = None,
         diagnostics_responses: dict[str, dict] | None = None,
         flow_responses: dict[str, dict] | None = None,
+        friendly_names: dict[str, str] | None = None,
     ) -> None:
         self._states: list[dict] = states or []
         self._raw: dict[str, dict] = raw_responses or {}
@@ -436,6 +460,7 @@ class FakeHARestClient:
         # flow_responses: keyed "start:<handler>", "submit:<flow_id>",
         # "options_start:<entry_id>", "options_submit:<flow_id>"
         self._flow_responses: dict[str, dict] = flow_responses or {}
+        self._friendly_names: dict[str, str] = friendly_names or {}
         self.service_calls: list[tuple[str, str, dict]] = []
         self.deleted: list[str] = []
         self.posted: list[tuple[str, dict]] = []
@@ -477,6 +502,11 @@ class FakeHARestClient:
 
     async def get_history(self, entity_id: str, hours: float) -> list[dict]:
         return list(self._history.get(entity_id, []))
+
+    async def get_last_friendly_name(
+        self, entity_id: str, days: int = 30
+    ) -> str | None:
+        return self._friendly_names.get(entity_id)
 
     async def get_logbook(self, entity_id: str, hours: float) -> list[dict]:
         return list(self._logbook.get(entity_id, []))
