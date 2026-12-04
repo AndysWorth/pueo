@@ -2688,7 +2688,10 @@ _CARD_DISPATCH: dict[
     CARD_TYPE_HA_COMMAND: _execute_ha_command,
     CARD_TYPE_SERVICE_CALL: _execute_service_call,
     CARD_TYPE_AUTOMATION_CREATE: _execute_automation_create,
-    CARD_TYPE_SPOOK_DIGEST: _execute_spook_item,
+    # CARD_TYPE_SPOOK_DIGEST intentionally absent: _execute_spook_item needs 6
+    # args (action, issue_id included) but the generic dispatch lambda passes 4.
+    # Per-item Fix/Ignore use dedicated routes; top-level Acknowledge just
+    # touches .approved via the else branch below.
 }
 
 
