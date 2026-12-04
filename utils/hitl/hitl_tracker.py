@@ -459,6 +459,31 @@ def touch_reminder_sent(conn: sqlite3.Connection, card_key: str) -> None:
     conn.commit()
 
 
+def entity_has_pending_card(
+    conn: sqlite3.Connection,
+    entity_id: str,
+    card_type_prefixes: tuple[str, ...],
+) -> bool:
+    """Return True if entity_id is covered by an unresolved card matching any prefix.
+
+    For single-entity keys (e.g. ``dashboard_entity:<id>``), checks the exact
+    key.  For multi-entity keys (e.g. ``ha_config_issue:<id1>:<id2>``), checks
+    membership by splitting on ``:`` after the prefix.
+    """
+    rows = conn.execute(
+        "SELECT card_key FROM hitl_suppression WHERE resolved_at IS NULL"
+    ).fetchall()
+    for (card_key,) in rows:
+        for prefix in card_type_prefixes:
+            if not card_key.startswith(prefix):
+                continue
+            suffix = card_key[len(prefix) :]
+            members = [m for m in suffix.split(":") if m]
+            if entity_id in members:
+                return True
+    return False
+
+
 def was_card_actioned(conn: sqlite3.Connection, card_key: str) -> bool:
     """Return True if a human approved the card (last_action = 'approved').
 

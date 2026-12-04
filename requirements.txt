@@ -14,3 +14,4 @@ uvicorn
 websockets
 mcp
 rank-bm25
+opentelemetry-api<1.46.0

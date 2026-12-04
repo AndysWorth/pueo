@@ -1168,6 +1168,123 @@ class TestRunLovelaceInvestigation:
             row is not None and row[0] is not None
         ), "ha_config_issue card must be resolved"
 
+    def test_pending_ha_config_issue_card_skips_investigation(self, tmp_path):
+        """Entity with a pending ha_config_issue card is not re-investigated."""
+        from agents.ha_lovelace_monitor import poll_for_dashboard_entity_issues
+        from utils.hitl.hitl_tracker import mark_card_sent
+        from utils.hitl.notify import FakeNotifier
+        from unittest import mock
+
+        db_path = _make_hitl_db(tmp_path)
+        with sqlite3.connect(db_path) as conn:
+            mark_card_sent(
+                conn,
+                "ha_config_issue:fan.vornado",
+                "ha_config_issue",
+                "stale fan entity",
+            )
+
+        lovelace = {
+            "views": [
+                {
+                    "title": "Home",
+                    "cards": [{"type": "entity", "entity": "fan.vornado"}],
+                }
+            ]
+        }
+        ws = _make_ws(lovelace, [{"entity_id": "switch.other"}])
+        notifier = FakeNotifier()
+        investigation_calls: list = []
+
+        async def _fake_investigation(suspicious, **kw):
+            investigation_calls.append(suspicious)
+
+        with mock.patch(
+            "agents.ha_lovelace_monitor._run_lovelace_investigation",
+            side_effect=_fake_investigation,
+        ):
+
+            async def _run():
+                task = asyncio.create_task(
+                    poll_for_dashboard_entity_issues(
+                        ws_client=ws,
+                        notifier=notifier,
+                        db_path=db_path,
+                        interval_minutes=0,
+                    )
+                )
+                await asyncio.sleep(0.05)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            asyncio.run(_run())
+
+        assert (
+            investigation_calls == []
+        ), "investigation must not be queued while ha_config_issue card is pending"
+
+    def test_resolved_ha_config_issue_card_allows_investigation(self, tmp_path):
+        """After the ha_config_issue card is resolved, the entity is investigated again."""
+        from agents.ha_lovelace_monitor import poll_for_dashboard_entity_issues
+        from utils.hitl.hitl_tracker import mark_card_sent, mark_card_resolved
+        from utils.hitl.notify import FakeNotifier
+        from unittest import mock
+
+        db_path = _make_hitl_db(tmp_path)
+        with sqlite3.connect(db_path) as conn:
+            mark_card_sent(
+                conn,
+                "ha_config_issue:fan.vornado",
+                "ha_config_issue",
+                "stale fan entity",
+            )
+            mark_card_resolved(conn, "ha_config_issue:fan.vornado")
+
+        lovelace = {
+            "views": [
+                {
+                    "title": "Home",
+                    "cards": [{"type": "entity", "entity": "fan.vornado"}],
+                }
+            ]
+        }
+        ws = _make_ws(lovelace, [{"entity_id": "switch.other"}])
+        notifier = FakeNotifier()
+        investigation_calls: list = []
+
+        async def _fake_investigation(suspicious, **kw):
+            investigation_calls.append(suspicious)
+
+        with mock.patch(
+            "agents.ha_lovelace_monitor._run_lovelace_investigation",
+            side_effect=_fake_investigation,
+        ):
+
+            async def _run():
+                task = asyncio.create_task(
+                    poll_for_dashboard_entity_issues(
+                        ws_client=ws,
+                        notifier=notifier,
+                        db_path=db_path,
+                        interval_minutes=0,
+                    )
+                )
+                await asyncio.sleep(0.05)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            asyncio.run(_run())
+
+        assert (
+            investigation_calls
+        ), "investigation must be queued after ha_config_issue card is resolved"
+
 
 # ---------------------------------------------------------------------------
 # Benign entity suppression

@@ -315,10 +315,27 @@ async def poll_for_dashboard_entity_issues(
 
             # Skip entities suppressed (benign) or under stuck-loop backoff.
             _benign_key = f"lovelace_benign:{ref.entity_id}"
-            from utils.hitl.hitl_tracker import should_send_card
+            from utils.hitl.hitl_tracker import (
+                entity_has_pending_card,
+                should_send_card,
+            )
 
             with sqlite3.connect(_db_path) as conn:
                 if not should_send_card(conn, _benign_key):
+                    continue
+                # Skip entities already covered by a pending config-issue or
+                # dashboard-entity card — no need to re-investigate while one
+                # awaits user action.  The reconcile loops at :415 resolve these
+                # cards when the condition clears.
+                if entity_has_pending_card(
+                    conn,
+                    ref.entity_id,
+                    ("ha_config_issue:", "dashboard_entity:"),
+                ):
+                    log.info(
+                        "lovelace_investigation_skipped_pending_card",
+                        entity_id=ref.entity_id,
+                    )
                     continue
 
             if ref.entity_id in state_ids:
