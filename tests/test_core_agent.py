@@ -4555,8 +4555,15 @@ class TestLogMonitorTriage:
         from agents import ha_log_monitor
 
         monkeypatch.setattr("agents.ha_log_monitor._debouncer.record", lambda: False)
-        # Reset the module-level stream state so watermarks set by earlier tests
-        # in the same xdist worker do not cause the replay gate to skip lines.
+        # Prevent cross-worker DB contamination: other tests in the same xdist
+        # session write watermarks to the shared session DB; loading them here
+        # would cause _replay_gate to skip the first timestamped line.
+        monkeypatch.setattr("agents.ha_log_monitor._load_watermark", lambda *a: None)
+        monkeypatch.setattr(
+            "agents.ha_log_monitor._save_watermark", lambda *a, **kw: None
+        )
+        # Reset the module-level stream state so in-memory watermarks set by
+        # earlier tests in the same xdist worker do not cause replay-gate skips.
         monkeypatch.setattr(
             ha_log_monitor,
             "_core_state",
