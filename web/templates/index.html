@@ -504,6 +504,28 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
         {% endif %}
       </div>
       {% endif %}
+      {% if ct == "dashboard_entity" %}
+      <div style="margin:0.75rem 0;">
+        <p style="margin:0 0 0.3rem;"><strong>Stale entity:</strong> <code>{{ r.payload.get("entity_id", "") }}</code></p>
+        {% if r.payload.get("proposed_entity_id") %}
+        <p style="margin:0 0 0.3rem;"><strong>Replacement:</strong> <code>{{ r.payload.get("proposed_entity_id") }}</code></p>
+        {% endif %}
+        {% if r.payload.get("reason") %}
+        <p style="margin:0 0 0.3rem;font-size:0.88rem;color:#444;">{{ r.payload.get("reason") }}</p>
+        {% endif %}
+        {% if r.payload.get("was_switch_as_x") %}
+        <p style="margin:0 0 0.3rem;font-size:0.85rem;color:#555;">
+          The old entity was a "show switch as fan/light/cover" helper (switch_as_x).
+          It can be recreated in HA → Settings → Devices &amp; Services → Helpers if needed.
+        </p>
+        {% endif %}
+        {% if r.payload.get("snapshot_path") %}
+        <p style="margin:0.4rem 0 0;font-size:0.82rem;">
+          Snapshot saved. &nbsp;<a href="/restore/{{ r.notification_id }}" style="color:var(--accent,#0d6efd);">Restore from snapshot ↩</a>
+        </p>
+        {% endif %}
+      </div>
+      {% endif %}
       {% if ct == "netalertx_new_device" %}
       <div style="margin:0.75rem 0;">
         {% set _mac = r.payload.get("mac", "") %}

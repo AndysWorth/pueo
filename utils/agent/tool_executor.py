@@ -840,6 +840,8 @@ class ToolExecutor:
         # Why the last finish_pueo_impact call was rejected; put in retry context.
         self._pueo_rejection_note: str = ""
         self._lovelace_suspicious: list[str] = []
+        # entity_id → list of EntityReplacement, pre-fetched by lovelace monitor
+        self._lovelace_replacements: dict[str, list] = {}
         self._event_subscriber: Optional[Any] = None
         # Per-session KB tracking (reset in reset())
         self._query_knowledge_had_results: bool = False
@@ -998,6 +1000,10 @@ class ToolExecutor:
         """Store entity IDs under investigation so _finish_lovelace_investigation can
         write benign suppression records when findings is empty."""
         self._lovelace_suspicious = list(entity_ids)
+
+    def set_lovelace_replacements(self, replacements: dict[str, list]) -> None:
+        """Store pre-fetched replacement candidates keyed by stale entity_id."""
+        self._lovelace_replacements = dict(replacements)
 
     def set_pending_sensor_stats(self, group_key: str, issues: list) -> None:
         """Store the sensor stats group so _finish_sensor_stats can build the card."""
@@ -1231,6 +1237,14 @@ class ToolExecutor:
             if name == "get_dashboard_config":
                 return await self._get_dashboard_config(
                     args.get("dashboard"), args.get("view")
+                )
+            if name == "propose_dashboard_edit":
+                return await self._propose_dashboard_edit(
+                    dashboard=args.get("dashboard"),
+                    old_entity_id=args.get("old_entity_id", ""),
+                    new_entity_id=args.get("new_entity_id") or None,
+                    reason=args.get("reason", ""),
+                    was_switch_as_x=bool(args.get("was_switch_as_x", False)),
                 )
             if name == "execute_local_python":
                 return await self._execute_local_python(
@@ -5005,6 +5019,181 @@ class ToolExecutor:
                 error=str(exc),
             )
 
+    async def _propose_dashboard_edit(
+        self,
+        old_entity_id: str,
+        reason: str,
+        dashboard: Optional[str] = None,
+        new_entity_id: Optional[str] = None,
+        was_switch_as_x: bool = False,
+    ) -> ToolResult:
+        """Validate and queue a HITL card to replace/remove a Lovelace entity reference."""
+        import json as _json
+
+        if not old_entity_id:
+            return ToolResult(
+                tool_name="propose_dashboard_edit",
+                success=False,
+                output="",
+                error="old_entity_id is required",
+            )
+        if self._ws_client is None:
+            return ToolResult(
+                tool_name="propose_dashboard_edit",
+                success=False,
+                output="",
+                error="HA WebSocket client not available — check HA_API_TOKEN config",
+            )
+
+        try:
+            from utils.ha.ha_ws_client import LovelaceConfigNotFound
+
+            # Resolve dashboard → url_path
+            named = await self._ws_client.get_lovelace_dashboards()
+            url_path: Optional[str] = None
+            if dashboard:
+                named_lookup: dict[str, Optional[str]] = {}
+                for d in named:
+                    url = d.get("url_path")
+                    title = d.get("title", "")
+                    if url:
+                        named_lookup[url.lower()] = url
+                    if title:
+                        named_lookup[title.lower()] = url
+                key = dashboard.lower()
+                if key not in named_lookup:
+                    known = ", ".join(
+                        sorted(d.get("title") or d.get("url_path", "") for d in named)
+                    )
+                    return ToolResult(
+                        tool_name="propose_dashboard_edit",
+                        success=False,
+                        output="",
+                        error=(
+                            f"Dashboard {dashboard!r} not found. "
+                            f"Known dashboards: {known or '(none)'}."
+                        ),
+                    )
+                url_path = named_lookup[key]
+
+            # Fetch the dashboard config and confirm old_entity_id is present.
+            try:
+                cfg = await self._ws_client.get_lovelace_config(url_path)
+            except LovelaceConfigNotFound as exc:
+                return ToolResult(
+                    tool_name="propose_dashboard_edit",
+                    success=False,
+                    output="",
+                    error=str(exc),
+                )
+
+            cfg_json = _json.dumps(cfg)
+            if f'"{old_entity_id}"' not in cfg_json:
+                return ToolResult(
+                    tool_name="propose_dashboard_edit",
+                    success=False,
+                    output="",
+                    error=(
+                        f"{old_entity_id!r} not found in dashboard "
+                        f"'{dashboard or 'default'}' config. "
+                        "Call get_dashboard_config to confirm the entity_id before proposing."
+                    ),
+                )
+
+            # For a replace: confirm new_entity_id exists in entity registry.
+            if new_entity_id:
+                entity_registry = await self._ws_client.get_entity_registry()
+                registry_ids = {e.get("entity_id") for e in entity_registry}
+                if new_entity_id not in registry_ids:
+                    # Also accept entities with live state (might be YAML without unique_id).
+                    states = await self._ws_client.get_states()
+                    state_ids = {s.get("entity_id") for s in states}
+                    if new_entity_id not in state_ids:
+                        return ToolResult(
+                            tool_name="propose_dashboard_edit",
+                            success=False,
+                            output="",
+                            error=(
+                                f"Replacement entity {new_entity_id!r} not found in the "
+                                "entity registry or state machine. "
+                                "Verify the entity_id with check_entity_status first."
+                            ),
+                        )
+
+            action = "replace" if new_entity_id else "remove"
+            from utils.agent.autonomy import RiskLevel
+            from utils.hitl.card_types import CARD_TYPE_DASHBOARD_ENTITY
+            from utils.hitl.hitl_tracker import stable_nid
+
+            label = dashboard or "default"
+            title = (
+                f"Dashboard edit: replace {old_entity_id} in '{label}'"
+                if action == "replace"
+                else f"Dashboard edit: remove {old_entity_id} from '{label}'"
+            )
+            body_parts = [reason]
+            if was_switch_as_x:
+                body_parts.append(
+                    "Note: the old entity was a 'show switch as fan/light/cover' helper "
+                    "(switch_as_x). It can be recreated in HA → Settings → Devices & "
+                    "Services → Helpers if needed."
+                )
+            body = "\n\n".join(body_parts)
+
+            card_key = f"dashboard_entity:{old_entity_id}"
+            nid = stable_nid(card_key)
+            payload: dict = {
+                "notification_id": nid,
+                "episode_id": self._episode_id,
+                "card_type": CARD_TYPE_DASHBOARD_ENTITY,
+                "suppression_key": card_key,
+                "entity_id": old_entity_id,
+                "action": action,
+                "url_path": url_path,
+                "reason": reason,
+                "was_switch_as_x": was_switch_as_x,
+            }
+            if new_entity_id:
+                payload["proposed_entity_id"] = new_entity_id
+
+            approved = await self._gate.queue_for_approval(
+                subject=title,
+                body=body,
+                payload=payload,
+                notifier=self._notifier,
+                risk=RiskLevel.LOW,
+            )
+            if not approved:
+                self._mark_card_queued(nid)
+                log.info(
+                    "propose_dashboard_edit_queued_for_hitl",
+                    nid=nid,
+                    old_entity_id=old_entity_id,
+                    action=action,
+                )
+                return ToolResult(
+                    tool_name="propose_dashboard_edit",
+                    success=False,
+                    output=(
+                        f"Dashboard edit queued for approval (id={nid}); "
+                        "agent loop exiting"
+                    ),
+                    awaiting_approval=True,
+                )
+
+            return ToolResult(
+                tool_name="propose_dashboard_edit",
+                success=True,
+                output=f"Dashboard edit approved (id={nid}).",
+            )
+        except Exception as exc:
+            return ToolResult(
+                tool_name="propose_dashboard_edit",
+                success=False,
+                output="",
+                error=str(exc),
+            )
+
     @staticmethod
     def _is_print_only_code(code: str) -> bool:
         """Return True when every print() arg is a constant and the code reads no input.
@@ -6691,7 +6880,10 @@ class ToolExecutor:
         fact_if_yes: Optional[str] = None,
     ) -> ToolResult:
         """Create HITL cards for each finding; suppress duplicates."""
-        from utils.hitl.card_types import CARD_TYPE_HA_CONFIG_ISSUE
+        from utils.hitl.card_types import (
+            CARD_TYPE_DASHBOARD_ENTITY,
+            CARD_TYPE_HA_CONFIG_ISSUE,
+        )
         from utils.hitl.hitl_tracker import mark_card_sent, should_send_card, stable_nid
 
         cards_created = 0
@@ -6699,6 +6891,72 @@ class ToolExecutor:
             entity_ids: list[str] = finding.get("entity_ids", [])
             if not entity_ids:
                 continue
+
+            # When a replacement_entity_id is provided and matches an exact-name
+            # replacement in the pre-fetched context, send a dashboard_entity card
+            # (Approve + Restore) instead of an advisory ha_config_issue card.
+            replacement_entity_id: Optional[str] = (
+                finding.get("replacement_entity_id") or None
+            )
+            if replacement_entity_id and entity_ids:
+                stale_id = entity_ids[0]
+                candidates = self._lovelace_replacements.get(stale_id, [])
+                exact_match = next(
+                    (
+                        r
+                        for r in candidates
+                        if r.entity_id == replacement_entity_id
+                        and r.confidence == "exact_name"
+                    ),
+                    None,
+                )
+                if exact_match is not None:
+                    card_key = f"dashboard_entity:{stale_id}"
+                    with sqlite3.connect(self._db_path) as conn:
+                        if not should_send_card(conn, card_key):
+                            continue
+                    title = finding.get(
+                        "title",
+                        f"Dashboard entity: replace {stale_id}",
+                    )
+                    description = finding.get("description", "")
+                    body_parts = [description]
+                    if exact_match.was_switch_as_x:
+                        body_parts.append(
+                            "Note: the old entity was a 'show switch as fan/light/cover' "
+                            "helper (switch_as_x). It can be recreated in HA → Settings "
+                            "→ Devices & Services → Helpers if needed."
+                        )
+                    body = "\n\n".join(p for p in body_parts if p)
+                    payload: dict = {
+                        "notification_id": stable_nid(card_key),
+                        "card_type": CARD_TYPE_DASHBOARD_ENTITY,
+                        "suppression_key": card_key,
+                        "entity_id": stale_id,
+                        "proposed_entity_id": replacement_entity_id,
+                        "action": "replace",
+                        "reason": exact_match.reason,
+                        "was_switch_as_x": exact_match.was_switch_as_x,
+                        "episode_id": self._episode_id,
+                    }
+                    with sqlite3.connect(self._db_path) as conn:
+                        mark_card_sent(
+                            conn,
+                            card_key,
+                            CARD_TYPE_DASHBOARD_ENTITY,
+                            description,
+                        )
+                    await self._notifier.send(subject=title, body=body, payload=payload)
+                    self._mark_card_queued(payload["notification_id"])
+                    log.info(
+                        "lovelace_dashboard_entity_card_sent",
+                        stale_id=stale_id,
+                        replacement_entity_id=replacement_entity_id,
+                        was_switch_as_x=exact_match.was_switch_as_x,
+                    )
+                    cards_created += 1
+                    continue
+
             card_key = "ha_config_issue:" + ":".join(sorted(entity_ids))
             with sqlite3.connect(self._db_path) as conn:
                 if not should_send_card(conn, card_key):
@@ -6713,7 +6971,7 @@ class ToolExecutor:
                 body_parts.append("\nSuggested actions:")
                 body_parts.extend(f"• {a}" for a in suggested_actions)
             body = "\n".join(body_parts)
-            payload: dict = {
+            payload = {
                 "notification_id": stable_nid(card_key),
                 "card_type": CARD_TYPE_HA_CONFIG_ISSUE,
                 "suppression_key": card_key,

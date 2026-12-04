@@ -5194,6 +5194,401 @@ class TestProposeAutomation:
         assert "queued for approval" in (result.output or "")
 
 
+class TestProposeDashboardEdit:
+    """Tests for the propose_dashboard_edit tool."""
+
+    def _make_db(self, tmp_path: "Path") -> str:
+        import agents.ha_agent_advanced as adv
+
+        db_path = str(tmp_path / "test.db")
+        original = adv.DB_PATH
+        adv.DB_PATH = db_path  # type: ignore[assignment]
+        try:
+            adv.init_local_database()
+        finally:
+            adv.DB_PATH = original  # type: ignore[assignment]
+        return db_path
+
+    def _make_executor(self, ws_client=None, auto_execute=False, db_path=None):
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.hitl.notify import FakeNotifier
+
+        ex = ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(auto_execute_result=auto_execute),
+            notifier=FakeNotifier(),
+            db_path=db_path,
+        )
+        if ws_client is not None:
+            ex.set_ws_client(ws_client)
+        return ex
+
+    def _make_ws(
+        self,
+        entity_registry=None,
+        lovelace_configs=None,
+        lovelace_dashboards=None,
+        states=None,
+    ):
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        return FakeHAWebSocketClient(
+            entity_registry=entity_registry or [],
+            lovelace_configs=lovelace_configs or {None: {"views": []}},
+            lovelace_dashboards=lovelace_dashboards or [],
+            states=states or [],
+        )
+
+    def test_missing_ws_client_returns_error(self, tmp_path):
+        import asyncio
+
+        executor = self._make_executor()
+        result = asyncio.run(
+            executor._propose_dashboard_edit(
+                old_entity_id="fan.kasa",
+                reason="stale",
+            )
+        )
+        assert not result.success
+        assert "WebSocket" in (result.error or "")
+
+    def test_empty_old_entity_id_returns_error(self, tmp_path):
+        import asyncio
+
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        executor = self._make_executor(ws_client=FakeHAWebSocketClient())
+        result = asyncio.run(
+            executor._propose_dashboard_edit(
+                old_entity_id="",
+                reason="stale",
+            )
+        )
+        assert not result.success
+        assert "old_entity_id" in (result.error or "").lower()
+
+    def test_unknown_dashboard_returns_error(self, tmp_path):
+        import asyncio
+
+        ws = self._make_ws(
+            lovelace_dashboards=[{"url_path": "dashboard-dashy", "title": "Dashy"}],
+            lovelace_configs={"dashboard-dashy": {"views": []}},
+        )
+        executor = self._make_executor(ws_client=ws)
+        result = asyncio.run(
+            executor._propose_dashboard_edit(
+                dashboard="NoSuchDash",
+                old_entity_id="fan.kasa",
+                reason="stale",
+            )
+        )
+        assert not result.success
+        assert "not found" in (result.error or "").lower()
+
+    def test_entity_not_in_config_returns_error(self, tmp_path):
+        import asyncio
+
+        cfg = {"views": [{"title": "Home", "cards": [{"entity": "light.other"}]}]}
+        ws = self._make_ws(lovelace_configs={None: cfg})
+        executor = self._make_executor(ws_client=ws)
+        result = asyncio.run(
+            executor._propose_dashboard_edit(
+                old_entity_id="fan.kasa",
+                reason="stale",
+            )
+        )
+        assert not result.success
+        assert "not found" in (result.error or "").lower()
+
+    def test_replacement_not_in_registry_returns_error(self, tmp_path):
+        import asyncio
+
+        cfg = {"views": [{"title": "Home", "cards": [{"entity": "fan.kasa"}]}]}
+        ws = self._make_ws(
+            entity_registry=[{"entity_id": "light.other"}],
+            lovelace_configs={None: cfg},
+            states=[],
+        )
+        executor = self._make_executor(ws_client=ws)
+        result = asyncio.run(
+            executor._propose_dashboard_edit(
+                old_entity_id="fan.kasa",
+                new_entity_id="switch.nonexistent",
+                reason="stale",
+            )
+        )
+        assert not result.success
+        assert "not found" in (result.error or "").lower()
+
+    def test_remove_queues_card(self, tmp_path):
+        """Remove (no new_entity_id) → awaiting_approval when gate queues."""
+        import asyncio
+
+        cfg = {"views": [{"title": "Home", "cards": [{"entity": "fan.kasa"}]}]}
+        ws = self._make_ws(lovelace_configs={None: cfg})
+        executor = self._make_executor(
+            ws_client=ws, auto_execute=False, db_path=self._make_db(tmp_path)
+        )
+        result = asyncio.run(
+            executor._propose_dashboard_edit(
+                old_entity_id="fan.kasa",
+                reason="entity removed",
+            )
+        )
+        assert not result.success
+        assert result.awaiting_approval is True
+        assert "queued for approval" in (result.output or "")
+        # Card payload should have action=remove
+        notifier = executor._notifier
+        assert len(notifier.sent) == 1
+        payload = notifier.sent[0]["payload"]
+        assert payload["action"] == "remove"
+        assert payload["entity_id"] == "fan.kasa"
+
+    def test_replace_queues_card_with_proposed_entity(self, tmp_path):
+        """Replace → awaiting_approval; payload contains proposed_entity_id."""
+        import asyncio
+
+        cfg = {"views": [{"title": "Home", "cards": [{"entity": "fan.kasa"}]}]}
+        ws = self._make_ws(
+            entity_registry=[{"entity_id": "switch.vornado"}],
+            lovelace_configs={None: cfg},
+        )
+        executor = self._make_executor(
+            ws_client=ws, auto_execute=False, db_path=self._make_db(tmp_path)
+        )
+        result = asyncio.run(
+            executor._propose_dashboard_edit(
+                old_entity_id="fan.kasa",
+                new_entity_id="switch.vornado",
+                reason="Matter switch replaced helper",
+                was_switch_as_x=True,
+            )
+        )
+        assert not result.success
+        assert result.awaiting_approval is True
+        payload = executor._notifier.sent[0]["payload"]
+        assert payload["action"] == "replace"
+        assert payload["proposed_entity_id"] == "switch.vornado"
+        assert payload["was_switch_as_x"] is True
+
+    def test_replacement_found_via_state_not_registry(self, tmp_path):
+        """Replacement exists in states (YAML entity) even if not in registry."""
+        import asyncio
+
+        cfg = {"views": [{"title": "Home", "cards": [{"entity": "fan.kasa"}]}]}
+        ws = self._make_ws(
+            entity_registry=[],
+            lovelace_configs={None: cfg},
+            states=[{"entity_id": "switch.vornado"}],
+        )
+        executor = self._make_executor(
+            ws_client=ws, auto_execute=False, db_path=self._make_db(tmp_path)
+        )
+        result = asyncio.run(
+            executor._propose_dashboard_edit(
+                old_entity_id="fan.kasa",
+                new_entity_id="switch.vornado",
+                reason="via state",
+            )
+        )
+        assert result.awaiting_approval is True
+
+
+class TestFinishLovelaceInvestigationReplacement:
+    """finish_lovelace_investigation sends dashboard_entity card when replacement matches."""
+
+    def _make_db(self, tmp_path: "Path") -> str:
+        import agents.ha_agent_advanced as adv
+
+        db_path = str(tmp_path / "test.db")
+        original = adv.DB_PATH
+        adv.DB_PATH = db_path  # type: ignore[assignment]
+        try:
+            adv.init_local_database()
+        finally:
+            adv.DB_PATH = original  # type: ignore[assignment]
+        return db_path
+
+    def _make_executor(self, db_path: str):
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.hitl.notify import FakeNotifier
+
+        return ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(),
+            notifier=FakeNotifier(),
+            db_path=db_path,
+        )
+
+    def test_exact_replacement_sends_dashboard_entity_card(self, tmp_path):
+        """When replacement_entity_id matches an exact-name candidate, send dashboard_entity."""
+        import asyncio
+
+        from utils.ha.lovelace_utils import EntityReplacement
+
+        db_path = self._make_db(tmp_path)
+        ex = self._make_executor(db_path)
+        ex.set_lovelace_suspicious(["fan.kasa"])
+        ex.set_lovelace_replacements(
+            {
+                "fan.kasa": [
+                    EntityReplacement(
+                        entity_id="switch.vornado",
+                        reason="entity name 'Vornado' matches",
+                        confidence="exact_name",
+                        was_switch_as_x=True,
+                    )
+                ]
+            }
+        )
+
+        asyncio.run(
+            ex._finish_lovelace_investigation(
+                findings=[
+                    {
+                        "entity_ids": ["fan.kasa"],
+                        "title": "Stale fan entity",
+                        "description": "Old helper replaced by Matter switch",
+                        "suggested_actions": [],
+                        "chat_needed": False,
+                        "initial_chat_message": "",
+                        "replacement_entity_id": "switch.vornado",
+                    }
+                ]
+            )
+        )
+
+        notifier = ex._notifier
+        assert len(notifier.sent) == 1
+        payload = notifier.sent[0]["payload"]
+        assert payload["card_type"] == "dashboard_entity"
+        assert payload["entity_id"] == "fan.kasa"
+        assert payload["proposed_entity_id"] == "switch.vornado"
+        assert payload["action"] == "replace"
+        assert payload["was_switch_as_x"] is True
+        # Note in body
+        assert "helper" in notifier.sent[0]["body"].lower()
+
+    def test_no_replacement_sends_advisory_card(self, tmp_path):
+        """When no replacement_entity_id, send standard ha_config_issue advisory."""
+        import asyncio
+
+        db_path = self._make_db(tmp_path)
+        ex = self._make_executor(db_path)
+        ex.set_lovelace_suspicious(["fan.kasa"])
+
+        asyncio.run(
+            ex._finish_lovelace_investigation(
+                findings=[
+                    {
+                        "entity_ids": ["fan.kasa"],
+                        "title": "Missing entity",
+                        "description": "Cannot find this entity",
+                        "suggested_actions": ["Update your dashboard"],
+                        "chat_needed": False,
+                        "initial_chat_message": "",
+                    }
+                ]
+            )
+        )
+
+        notifier = ex._notifier
+        assert len(notifier.sent) == 1
+        payload = notifier.sent[0]["payload"]
+        assert payload["card_type"] == "ha_config_issue"
+
+    def test_fuzzy_replacement_sends_advisory_card(self, tmp_path):
+        """Fuzzy (not exact_name) replacement → advisory card, not dashboard_entity."""
+        import asyncio
+
+        from utils.ha.lovelace_utils import EntityReplacement
+
+        db_path = self._make_db(tmp_path)
+        ex = self._make_executor(db_path)
+        ex.set_lovelace_suspicious(["fan.kasa"])
+        ex.set_lovelace_replacements(
+            {
+                "fan.kasa": [
+                    EntityReplacement(
+                        entity_id="switch.maybe",
+                        reason="fuzzy match",
+                        confidence="fuzzy",
+                    )
+                ]
+            }
+        )
+
+        asyncio.run(
+            ex._finish_lovelace_investigation(
+                findings=[
+                    {
+                        "entity_ids": ["fan.kasa"],
+                        "title": "Missing entity",
+                        "description": "Cannot find",
+                        "suggested_actions": [],
+                        "chat_needed": False,
+                        "initial_chat_message": "",
+                        "replacement_entity_id": "switch.maybe",
+                    }
+                ]
+            )
+        )
+
+        notifier = ex._notifier
+        assert len(notifier.sent) == 1
+        payload = notifier.sent[0]["payload"]
+        # Fuzzy → advisory, not dashboard_entity
+        assert payload["card_type"] == "ha_config_issue"
+
+    def test_unknown_replacement_entity_id_sends_advisory(self, tmp_path):
+        """replacement_entity_id not in pre-fetched replacements → advisory."""
+        import asyncio
+
+        from utils.ha.lovelace_utils import EntityReplacement
+
+        db_path = self._make_db(tmp_path)
+        ex = self._make_executor(db_path)
+        ex.set_lovelace_suspicious(["fan.kasa"])
+        ex.set_lovelace_replacements(
+            {
+                "fan.kasa": [
+                    EntityReplacement(
+                        entity_id="switch.other",
+                        reason="exact match",
+                        confidence="exact_name",
+                    )
+                ]
+            }
+        )
+
+        asyncio.run(
+            ex._finish_lovelace_investigation(
+                findings=[
+                    {
+                        "entity_ids": ["fan.kasa"],
+                        "title": "Missing entity",
+                        "description": "Cannot find",
+                        "suggested_actions": [],
+                        "chat_needed": False,
+                        "initial_chat_message": "",
+                        # Model returned a different entity_id — not in our exact list
+                        "replacement_entity_id": "switch.hallucinated",
+                    }
+                ]
+            )
+        )
+
+        notifier = ex._notifier
+        assert len(notifier.sent) == 1
+        payload = notifier.sent[0]["payload"]
+        assert payload["card_type"] == "ha_config_issue"
+
+
 class TestRunbookUsageTracking:
     """Tests for record_runbook_usage, _get_strategy_success_rates, and auto-validate."""
 
