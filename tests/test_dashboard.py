@@ -5578,11 +5578,22 @@ class TestConfigEditor:
 
     @pytest.fixture()
     def cfg_path(self, tmp_path, monkeypatch):
-        """Point config._config_path at a fresh temp file for each test."""
+        """Point config._config_path at a fresh temp file for each test.
+
+        Also saves and restores every config attribute that POST /config may
+        mutate via setattr().  Without this, tests that call the route leak
+        in-memory changes (e.g. NOTIFIER="ntfy", NOTIFY_URL="https://ntfy.sh/…")
+        into subsequent tests.
+        """
         import config as _config
+        import web.dashboard as dashboard
 
         p = tmp_path / "config.yaml"
         monkeypatch.setattr(_config, "_config_path", p)
+        for spec in dashboard._EDITABLE_PARAMS.values():
+            attr = spec["config_attr"]
+            if hasattr(_config, attr):
+                monkeypatch.setattr(_config, attr, getattr(_config, attr))
         return p
 
     def test_settings_route_returns_200(self, tmp_path, monkeypatch):
