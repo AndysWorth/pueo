@@ -5396,6 +5396,52 @@ class TestProposeDashboardEdit:
         )
         assert result.awaiting_approval is True
 
+    def test_auto_approved_replace_applies_edit(self, tmp_path, monkeypatch, pueo_dirs):
+        """At FULL_AUTONOMOUS (auto_execute=True) the edit is written to HA immediately."""
+        import asyncio
+
+        cfg = {"views": [{"title": "Home", "cards": [{"entity": "fan.kasa"}]}]}
+        ws = self._make_ws(
+            entity_registry=[{"entity_id": "switch.vornado"}],
+            lovelace_configs={None: cfg},
+        )
+        executor = self._make_executor(
+            ws_client=ws, auto_execute=True, db_path=self._make_db(tmp_path)
+        )
+        result = asyncio.run(
+            executor._propose_dashboard_edit(
+                old_entity_id="fan.kasa",
+                new_entity_id="switch.vornado",
+                reason="Matter re-add",
+            )
+        )
+        assert result.success
+        assert result.awaiting_approval is not True
+        assert "applied" in (result.output or "").lower()
+        # The WS client should have recorded a save call.
+        assert any("save_lovelace_config" in c for c in ws.calls)
+        # No HITL notification sent — was auto-applied.
+        assert len(executor._notifier.sent) == 0
+
+    def test_auto_approved_remove_applies_edit(self, tmp_path, monkeypatch, pueo_dirs):
+        """At FULL_AUTONOMOUS (auto_execute=True) a remove edit is written immediately."""
+        import asyncio
+
+        cfg = {"views": [{"title": "Home", "cards": [{"entity": "fan.kasa"}]}]}
+        ws = self._make_ws(lovelace_configs={None: cfg})
+        executor = self._make_executor(
+            ws_client=ws, auto_execute=True, db_path=self._make_db(tmp_path)
+        )
+        result = asyncio.run(
+            executor._propose_dashboard_edit(
+                old_entity_id="fan.kasa",
+                reason="entity deleted",
+            )
+        )
+        assert result.success
+        assert "applied" in (result.output or "").lower()
+        assert any("save_lovelace_config" in c for c in ws.calls)
+
 
 class TestFinishLovelaceInvestigationReplacement:
     """finish_lovelace_investigation sends dashboard_entity card when replacement matches."""
