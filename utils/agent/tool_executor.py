@@ -5216,10 +5216,52 @@ class ToolExecutor:
                     awaiting_approval=True,
                 )
 
+            # Auto-approved: perform the actual edit now.
+            import datetime as _dt
+
+            from utils.ha.lovelace_edit import remove_entity_refs, replace_entity_refs
+            from paths import get_dirs
+
+            if action == "replace" and new_entity_id:
+                updated_cfg, n_changes = replace_entity_refs(
+                    cfg, old_entity_id, new_entity_id
+                )
+            else:
+                updated_cfg, n_changes = remove_entity_refs(cfg, old_entity_id)
+
+            if n_changes == 0:
+                return ToolResult(
+                    tool_name="propose_dashboard_edit",
+                    success=False,
+                    output="",
+                    error=(
+                        f"{old_entity_id!r} not found in dashboard config "
+                        f"'{label}' — no edit made"
+                    ),
+                )
+
+            snapshots_dir = get_dirs().state_dir / "lovelace_snapshots"
+            snapshots_dir.mkdir(parents=True, exist_ok=True)
+            ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            snapshot_path = snapshots_dir / f"{label}_{ts}.json"
+            snapshot_path.write_text(_json.dumps(cfg, indent=2))
+
+            await self._ws_client.save_lovelace_config(updated_cfg, url_path)
+
+            log.info(
+                "propose_dashboard_edit_auto_applied",
+                nid=nid,
+                old_entity_id=old_entity_id,
+                new_entity_id=new_entity_id,
+                n_changes=n_changes,
+            )
             return ToolResult(
                 tool_name="propose_dashboard_edit",
                 success=True,
-                output=f"Dashboard edit approved (id={nid}).",
+                output=(
+                    f"Dashboard edit applied (id={nid}): "
+                    f"{n_changes} reference(s) updated."
+                ),
             )
         except Exception as exc:
             return ToolResult(
