@@ -56,6 +56,15 @@ class AsyncSSHClient:  # pragma: no cover
         except asyncssh.sftp.SFTPNoSuchFile as exc:
             raise FileNotFoundError(path) from exc
 
+    async def listdir(self, path: str) -> list[str]:
+        """Return filenames in ``path``, excluding ``.`` and ``..``."""
+        try:
+            async with asyncssh.connect(self._host, **self._kw()) as conn:
+                async with conn.start_sftp_client() as sftp:
+                    return list(await sftp.listdir(path))
+        except (asyncssh.sftp.SFTPNoSuchFile, asyncssh.SFTPError):
+            return []
+
     async def write_file(self, path: str, content: str) -> None:
         async with asyncssh.connect(self._host, **self._kw()) as conn:
             async with conn.start_sftp_client() as sftp:
@@ -118,6 +127,16 @@ class FakeSSHClient:
         if path not in self._file_contents:
             raise FileNotFoundError(f"Fake SSH: no file at {path}")
         return self._file_contents[path]
+
+    async def listdir(self, path: str) -> list[str]:
+        prefix = path.rstrip("/") + "/"
+        names = []
+        for p in self._file_contents:
+            if p.startswith(prefix):
+                rest = p[len(prefix) :]
+                if "/" not in rest and rest:
+                    names.append(rest)
+        return sorted(set(names))
 
     async def write_file(self, path: str, content: str) -> None:
         self.written_files[path] = content
