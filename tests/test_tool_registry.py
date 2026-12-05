@@ -678,6 +678,46 @@ class TestRegistryMembership:
 
         assert "propose_automation" not in _MCP_TOOL_NAMES
 
+    def test_propose_dashboard_edit_in_chat_and_lovelace_registries(self):
+        """propose_dashboard_edit is in chat + lovelace registries, not HA/MCP."""
+        from utils.agent.tool_registry import (
+            build_chat_tool_registry,
+            build_ha_tool_registry,
+            build_lovelace_investigation_registry,
+        )
+        from utils.mcp.pueo_mcp_server import _MCP_TOOL_NAMES
+
+        assert "propose_dashboard_edit" in build_chat_tool_registry()
+        assert "propose_dashboard_edit" in build_lovelace_investigation_registry()
+        assert "propose_dashboard_edit" not in build_ha_tool_registry()
+        assert "propose_dashboard_edit" not in _MCP_TOOL_NAMES
+
+    def test_propose_dashboard_edit_schema(self):
+        """propose_dashboard_edit has old_entity_id and reason required."""
+        from utils.agent.tool_registry import PROPOSE_DASHBOARD_EDIT
+
+        props = PROPOSE_DASHBOARD_EDIT.parameters.get("properties", {})
+        assert "old_entity_id" in props
+        assert "new_entity_id" in props
+        assert "dashboard" in props
+        assert "reason" in props
+        assert "was_switch_as_x" in props
+        required = PROPOSE_DASHBOARD_EDIT.parameters.get("required", [])
+        assert "old_entity_id" in required
+        assert "reason" in required
+        assert "new_entity_id" not in required
+        assert "dashboard" not in required
+
+    def test_finish_lovelace_investigation_replacement_entity_id_in_schema(self):
+        """finish_lovelace_investigation findings accept optional replacement_entity_id."""
+        from utils.agent.tool_registry import FINISH_LOVELACE_INVESTIGATION
+
+        items = FINISH_LOVELACE_INVESTIGATION.parameters["properties"]["findings"][
+            "items"
+        ]
+        assert "replacement_entity_id" in items["properties"]
+        assert "replacement_entity_id" not in items["required"]
+
     def test_run_ha_command_description_covers_allowlist(self):
         """Every allowlisted command (or its base without --raw-json) and the prefix
         rules appear in the RUN_HA_COMMAND description so the model knows they exist."""

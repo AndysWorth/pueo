@@ -976,12 +976,68 @@ GET_DASHBOARD_CONFIG = ToolDefinition(
     },
 )
 
+PROPOSE_DASHBOARD_EDIT = ToolDefinition(
+    name="propose_dashboard_edit",
+    description=(
+        "Propose replacing or removing a stale entity reference in a Lovelace dashboard. "
+        "Validates that the dashboard exists, the old entity is present in it, and (for a "
+        "replace) the new entity exists in the registry. Then queues a HITL Approve card "
+        "so the user can confirm the change before Pueo writes anything. "
+        "Dashboard edits are protected by a local JSON snapshot with a Restore action — "
+        "no full HA backup is required. "
+        "Call get_dashboard_config first to confirm the stale entity_id before proposing."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "dashboard": {
+                "type": "string",
+                "description": (
+                    "Dashboard display name (e.g. 'Dashy') or URL path "
+                    "(e.g. 'dashboard-dashy'). Matched case-insensitively. "
+                    "Omit for the default dashboard."
+                ),
+            },
+            "old_entity_id": {
+                "type": "string",
+                "description": "The stale entity_id to replace or remove.",
+            },
+            "new_entity_id": {
+                "type": "string",
+                "description": (
+                    "The replacement entity_id. Omit (or pass null) to remove the "
+                    "old entity reference without replacing it."
+                ),
+            },
+            "reason": {
+                "type": "string",
+                "description": (
+                    "One-sentence explanation for the user: why this entity is stale "
+                    "and what the replacement is (e.g. 'old entity was a switch_as_x "
+                    "helper; replaced by the new Matter switch'). ≤160 chars."
+                ),
+            },
+            "was_switch_as_x": {
+                "type": "boolean",
+                "description": (
+                    "Set to true when the old entity was a 'show switch as X' helper "
+                    "(switch_as_x) and the replacement is a plain switch. The card will "
+                    "note that the helper can be recreated in HA → Helpers."
+                ),
+            },
+        },
+        "required": ["old_entity_id", "reason"],
+    },
+)
+
 EXECUTE_LOCAL_PYTHON = ToolDefinition(
     name="execute_local_python",
     description=(
         "Run a Python snippet locally in the Pueo virtualenv for diagnostic analysis. "
-        "The script runs with all Pueo utilities available (import config, lovelace_utils, etc.) "
-        "and can connect to HA over SSH using asyncssh with the configured credentials. "
+        "The script runs with all Pueo utilities available; import paths: "
+        "utils.ha.lovelace_utils, utils.ha.ha_rest_client, etc. "
+        "Config constants are accessed as module attributes: config.HA_HOST, "
+        "config.HA_API_TOKEN (there is no config.load() function). "
         "Use this to cross-reference multiple HA data sources, test Pueo utilities against real "
         "HA data, or analyze raw .storage/ files fetched with read_file. "
         "HARD RULES — the script must not violate any of these:\n"
@@ -2084,6 +2140,16 @@ FINISH_LOVELACE_INVESTIGATION = ToolDefinition(
                             "description": (
                                 "Pre-seeded message for the chat session if chat_needed=true. "
                                 "Include the card_key so the chat agent can call resolve_hitl_card."
+                            ),
+                        },
+                        "replacement_entity_id": {
+                            "type": "string",
+                            "description": (
+                                "When the stale entity has an exact-name replacement "
+                                "(shown as [exact] in the pre-injected context), pass "
+                                "the replacement entity_id here. Pueo will queue a "
+                                "dashboard_entity Approve card instead of an advisory. "
+                                "Omit when no confident replacement is known."
                             ),
                         },
                     },
@@ -3442,6 +3508,7 @@ def build_chat_tool_registry() -> ToolRegistry:
         GET_RECENT_EVENTS,
         GET_DASHBOARD_ENTITY_HEALTH,
         GET_DASHBOARD_CONFIG,
+        PROPOSE_DASHBOARD_EDIT,
         CHECK_ENTITY_STATUS,
         EXECUTE_LOCAL_PYTHON,
         FINISH_CHAT,
@@ -3567,6 +3634,7 @@ def build_lovelace_investigation_registry() -> ToolRegistry:
         REQUEST_ESCALATION,
         GET_DASHBOARD_CONFIG,
         RESOLVE_HITL_CARD,
+        PROPOSE_DASHBOARD_EDIT,
         FINISH_LOVELACE_INVESTIGATION,
     ):
         reg.register(tool)

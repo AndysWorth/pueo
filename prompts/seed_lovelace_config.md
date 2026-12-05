@@ -66,12 +66,26 @@ entry. Cross-check with `get_config_entries_all()` filtering by domain.
 **Action**: Create a `ha_config_issue` card noting the integration is not loaded and advising
 the user to check the integration settings in HA UI → Settings → Integrations.
 
-### 5. Misconfigured or removed entity
-The entity_id does not match any live state, no config entry covers its domain, and no
-sub-platform explanation exists. The dashboard reference is likely stale or wrong.
+### 5. Stale reference with known replacement
+The entity_id is fully missing (no state, not in registry), but the initial context shows
+a pre-fetched replacement candidate marked **[exact]** (exact name match).
+
+**Detection**: Entity appears in the "Pre-fetched replacement candidates" section in your
+context with `[exact]` confidence. Confirm the replacement makes sense (same function,
+different entity_id).
+
+**Action**: Create a finding with `replacement_entity_id` set to the exact candidate.
+Pueo will queue a dashboard_entity Approve card instead of an advisory. Set the title to
+"Dashboard entity: replace `<old_id>`" and explain the replacement in the description
+(e.g. "Old entity was a switch_as_x helper; replaced by the new Matter switch"). Never
+fall back to an advisory-only ha_config_issue card when an [exact] replacement is known.
+
+### 6. Misconfigured or removed entity (no replacement found)
+The entity_id does not match any live state, no config entry covers its domain, no
+sub-platform explanation exists, and no [exact] replacement is in the pre-fetched context.
 
 **Detection**: `check_entity_status` returns `has_state=False`, `in_registry=False`,
-no sub-platform match, no relevant config entries.
+no sub-platform match, no relevant config entries, and no [exact] candidate in context.
 
 **Action**: Create a `ha_config_issue` card noting the entity appears to be missing and
 advising the user to update the dashboard card to reference a valid entity_id.

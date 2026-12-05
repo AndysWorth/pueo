@@ -125,6 +125,48 @@ async def _run_lovelace_investigation(
         + "\n".join(lines)
     )
 
+    # Pre-fetch cross-domain replacement candidates for fully-missing entities.
+    # Store on the executor so _finish_lovelace_investigation can verify confidence.
+    replacements_by_id: dict[str, list] = {}
+    if ha_rest_client is not None:
+        from utils.ha.lovelace_utils import find_entity_replacements
+
+        try:
+            registry_entries = await ws_client.get_entity_registry()
+            device_entries = await ws_client.get_device_registry()
+        except Exception:  # nosec B110 — best-effort pre-fetch
+            registry_entries = []
+            device_entries = []
+
+        replacement_lines: list[str] = []
+        for e in suspicious:
+            if e.get("has_state", False):
+                continue  # only fetch for fully-missing entities
+            eid = e["entity_id"]
+            try:
+                candidates = await find_entity_replacements(
+                    eid, ha_rest_client, registry_entries, device_entries
+                )
+            except Exception:  # nosec B110 — best-effort
+                candidates = []
+            if candidates:
+                replacements_by_id[eid] = candidates
+                for r in candidates:
+                    tag = " [exact]" if r.confidence == "exact_name" else ""
+                    sx = " [was switch_as_x]" if r.was_switch_as_x else ""
+                    replacement_lines.append(
+                        f"  {eid} → {r.entity_id}{tag}{sx}: {r.reason}"
+                    )
+        if replacement_lines:
+            initial_context += (
+                "\n\nPre-fetched replacement candidates:\n"
+                + "\n".join(replacement_lines)
+                + "\nUse replacement_entity_id in finish_lovelace_investigation when "
+                "an [exact] candidate is present."
+            )
+
+    executor.set_lovelace_replacements(replacements_by_id)
+
     from utils.agent.supervisor import (
         decrement_active_agent,
         increment_active_agent,
