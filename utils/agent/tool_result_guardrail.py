@@ -94,9 +94,11 @@ class ToolResultGuardrail:
         max_result_tokens: int = 4000,
         max_tool_calls: int = 30,
         known_tool_names: Optional[set[str]] = None,
+        terminal_tool_name: str = "finish_repair",
     ) -> None:
         self._max_result_tokens = max_result_tokens
         self._max_tool_calls = max_tool_calls
+        self._terminal_tool_name = terminal_tool_name
         self._state = _GuardrailState(known_tool_names=known_tool_names or set())
 
     def process(
@@ -240,7 +242,7 @@ class ToolResultGuardrail:
                 observation=(
                     f"{count} consecutive tool calls have failed. "
                     "This may indicate a systemic issue (SSH unreachable, HA down, "
-                    "permission error). Consider calling finish_repair with outcome=failed "
+                    f"permission error). Consider calling {self._terminal_tool_name} with outcome=failed "
                     "or request_escalation if you cannot resolve the underlying problem."
                 ),
                 severity="critical",
@@ -314,7 +316,7 @@ class ToolResultGuardrail:
                 observation=(
                     f"'{file_arg}' was already read, a fix was applied to it, and you are "
                     "reading it again. Verify the fix was applied correctly — if so, proceed "
-                    "to the next investigation step or call finish_repair."
+                    f"to the next investigation step or call {self._terminal_tool_name}."
                 ),
                 severity="notice",
             )

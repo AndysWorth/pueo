@@ -92,6 +92,13 @@ class ReadOnlySSHClient:
             )
         return await self._inner.read_file(path)
 
+    async def listdir(self, path: str) -> list[str]:
+        """Return filenames in ``path``, filtered to only readable entries."""
+        import posixpath
+
+        entries = await self._inner.listdir(path)
+        return [e for e in entries if is_readable_path(posixpath.join(path, e))]
+
     async def write_file(self, path: str, content: str) -> None:
         log.warning("read_only_ssh_blocked", op="write_file", path=path)
         raise ReadOnlySSHError("file writes are not available in this session")

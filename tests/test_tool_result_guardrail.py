@@ -470,3 +470,26 @@ def test_agent_loop_guardrail_integration(pueo_dirs) -> None:
     assert any(
         "[SYSTEM NOTICE" in m.get("content", "") for m in tool_messages
     ), "Guardrail notice was not injected into the tool message content"
+
+
+# ---------------------------------------------------------------------------
+# S5: cascade text names the session's terminal tool
+# ---------------------------------------------------------------------------
+
+
+def test_cascade_failure_names_terminal_tool_repair() -> None:
+    g = make_guardrail(terminal_tool_name="finish_repair")
+    g.process("read_config", {}, "err", success=False, remaining_budget=20)
+    g.process("read_logs", {}, "err", success=False, remaining_budget=20)
+    result = g.process("apply_fix", {}, "err", success=False, remaining_budget=20)
+    assert "finish_repair" in result
+    assert "finish_chat" not in result
+
+
+def test_cascade_failure_names_terminal_tool_chat() -> None:
+    g = make_guardrail(terminal_tool_name="finish_chat")
+    g.process("read_config", {}, "err", success=False, remaining_budget=20)
+    g.process("read_logs", {}, "err", success=False, remaining_budget=20)
+    result = g.process("apply_fix", {}, "err", success=False, remaining_budget=20)
+    assert "finish_chat" in result
+    assert "finish_repair" not in result

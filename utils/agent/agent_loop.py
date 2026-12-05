@@ -1926,6 +1926,7 @@ class AgentLoop:
             max_result_tokens=AGENT_MAX_TOOL_RESULT_TOKENS,
             max_tool_calls=self._max_tool_calls,
             known_tool_names=known_tool_names,
+            terminal_tool_name=self._terminal_tool_name,
         )
 
         # Compute timeout once per session; P95 latency doesn't change within a run.

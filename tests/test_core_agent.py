@@ -12269,6 +12269,50 @@ class TestToolExecutor:
         assert not result.success
         assert "denied" in result.error
 
+    def test_read_file_miss_lists_siblings(self):
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.agent.tool_registry import ToolCall
+
+        ssh = FakeSSHClient(
+            file_contents={
+                "/config/configuration.yaml": "homeassistant:",
+                "/config/lovelace.dashboard_dashy": "{}",
+            }
+        )
+        executor = self._make_executor(ssh=ssh)
+        result = asyncio.run(
+            executor.execute(
+                ToolCall(
+                    name="read_file",
+                    arguments={"path": "/config/lovelace.dashboard_dashy_typo"},
+                )
+            )
+        )
+        assert not result.success
+        assert "lovelace.dashboard_dashy" in result.error
+
+    def test_read_file_miss_never_lists_secrets(self):
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.agent.tool_registry import ToolCall
+
+        ssh = FakeSSHClient(
+            file_contents={
+                "/config/secrets.yaml": "token: abc",
+                "/config/configuration.yaml": "homeassistant:",
+            }
+        )
+        executor = self._make_executor(ssh=ssh)
+        result = asyncio.run(
+            executor.execute(
+                ToolCall(
+                    name="read_file",
+                    arguments={"path": "/config/missing.yaml"},
+                )
+            )
+        )
+        assert not result.success
+        assert "secrets.yaml" not in result.error
+
     # -- verify_fix --------------------------------------------------------------
 
     def test_verify_fix_success(self):

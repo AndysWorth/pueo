@@ -1785,10 +1785,45 @@ class ToolExecutor:
         try:
             content = await self._ha_ssh.read_file(path)
             return ToolResult(tool_name="read_file", success=True, output=content)
+        except FileNotFoundError:
+            hint = await self._read_file_sibling_hint(path)
+            error = f"File not found: {path!r}"
+            if hint:
+                error += f"\n{hint}"
+            return ToolResult(
+                tool_name="read_file", success=False, output="", error=error
+            )
         except Exception as exc:
             return ToolResult(
                 tool_name="read_file", success=False, output="", error=str(exc)
             )
+
+    async def _read_file_sibling_hint(self, path: str) -> str:
+        """Return a 'Did you mean: …' hint by listing the parent directory."""
+        import difflib
+        import posixpath
+
+        from utils.ha.read_only_ssh import is_readable_path
+
+        parent = posixpath.dirname(path)
+        if not parent or not any(
+            parent.startswith(p.rstrip("/")) for p in _READ_FILE_ALLOWED_PREFIXES
+        ):
+            return ""
+        try:
+            entries = await self._ha_ssh.listdir(parent)
+        except Exception:
+            return ""
+        readable = [e for e in entries if is_readable_path(posixpath.join(parent, e))][
+            :20
+        ]
+        if not readable:
+            return ""
+        target = posixpath.basename(path)
+        close = difflib.get_close_matches(target, readable, n=3, cutoff=0.4)
+        if close:
+            return "Did you mean: " + ", ".join(f"'{c}'" for c in close)
+        return "Files in " + parent + ": " + ", ".join(sorted(readable)[:10])
 
     @staticmethod
     def _knowledge_authority_label(
