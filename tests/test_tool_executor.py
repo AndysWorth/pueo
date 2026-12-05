@@ -5412,7 +5412,7 @@ class TestFinishLovelaceInvestigationReplacement:
             adv.DB_PATH = original  # type: ignore[assignment]
         return db_path
 
-    def _make_executor(self, db_path: str):
+    def _make_executor(self, db_path):
         from utils.agent.autonomy import FakeAutonomyGate
         from utils.agent.tool_executor import ToolExecutor
         from utils.ha.ssh_client import FakeSSHClient
@@ -5420,7 +5420,7 @@ class TestFinishLovelaceInvestigationReplacement:
 
         return ToolExecutor(
             ha_ssh_client=FakeSSHClient(),
-            gate=FakeAutonomyGate(),
+            gate=FakeAutonomyGate(),  # type: ignore[arg-type]
             notifier=FakeNotifier(),
             db_path=db_path,
         )
