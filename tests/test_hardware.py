@@ -858,3 +858,46 @@ class TestOllamaClientThinkSubstitution:
         opts = {"temperature": 0.0, "num_predict": 500}
         result = _scale_num_predict(opts, "low", "low")
         assert result["num_predict"] == 500
+
+    def test_chat_with_tools_applies_think_substitution(self):
+        """When probe resolved to a level string, chat_with_tools passes that level to Ollama."""
+        import asyncio
+        from unittest.mock import MagicMock, patch
+        import utils.disk.hardware as hw
+        from utils.llm.ollama_client import OllamaClient
+
+        hw._think_off_resolved["stub-model"] = "minimal"
+        try:
+            resp = MagicMock()
+            resp.message.content = ""
+            resp.message.tool_calls = None
+            resp.message.thinking = None
+            resp.eval_duration = None
+            resp.load_duration = None
+            resp.prompt_eval_count = None
+            resp.eval_count = None
+            resp.done_reason = None
+
+            client = OllamaClient()
+            captured: list[dict] = []
+
+            async def _fake_chat(**kwargs):
+                captured.append(dict(kwargs))
+                return resp
+
+            with patch.object(client._client, "chat", side_effect=_fake_chat):
+                asyncio.run(
+                    client.chat_with_tools(
+                        model="stub-model",
+                        messages=[{"role": "user", "content": "hi"}],
+                        tools=[],
+                        think=False,
+                    )
+                )
+
+            assert len(captured) == 1, "chat should have been called once"
+            assert (
+                captured[0].get("think") == "minimal"
+            ), "think=False must be substituted with the probe-resolved level"
+        finally:
+            hw._think_off_resolved.pop("stub-model", None)
