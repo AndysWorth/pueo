@@ -24049,3 +24049,64 @@ class TestSendDueReminders:
         )
         assert sent == 0
         assert notifier.sent == []
+
+
+class TestAgentLoopStuck:
+    """llm_call_stuck log event includes trigger and think fields."""
+
+    def test_stuck_log_includes_trigger_and_think(self, monkeypatch):
+        """When a chat_with_tools call times out, llm_call_stuck is logged with trigger and think."""
+        from utils.agent.agent_loop import AgentLoop
+        from utils.agent.tool_registry import build_ha_tool_registry
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.hitl.notify import FakeNotifier
+        import utils.agent.agent_loop as al_mod
+
+        class _HangingLLMClient:
+            async def chat_with_tools(
+                self,
+                model,
+                messages,
+                tools,
+                options=None,
+                think=None,
+                keep_alive=None,
+            ):
+                import asyncio as _asyncio
+
+                await _asyncio.sleep(100)
+                return {}  # never reached
+
+        executor = ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(),  # type: ignore[arg-type]
+            notifier=FakeNotifier(),
+        )
+        loop = AgentLoop(
+            llm_client=_HangingLLMClient(),
+            tool_executor=executor,
+            tool_registry=build_ha_tool_registry(),
+            model="stub-model",
+            system_prompt="test",
+            trigger="lovelace",
+        )
+        # Use a 10ms timeout so the test completes quickly.
+        loop._per_call_timeout_seconds = lambda: 0.01  # type: ignore[method-assign]
+
+        warnings: list[dict] = []
+        orig_warning = al_mod.log.warning
+
+        def _capture(event, **kwargs):
+            warnings.append({"event": event, **kwargs})
+            orig_warning(event, **kwargs)
+
+        monkeypatch.setattr(al_mod.log, "warning", _capture)
+
+        result = asyncio.run(loop.run("test task"))
+
+        assert result.outcome == "stuck"
+        stuck = [w for w in warnings if w["event"] == "llm_call_stuck"]
+        assert stuck, "llm_call_stuck must be logged"
+        assert stuck[0].get("trigger") == "lovelace", "trigger must appear in stuck log"
+        assert "think" in stuck[0], "think must appear in stuck log"

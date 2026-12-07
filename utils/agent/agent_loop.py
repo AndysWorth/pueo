@@ -2029,6 +2029,8 @@ class AgentLoop:
                     "llm_call_stuck",
                     model=self._model,
                     timeout_seconds=round(per_call_secs, 1),
+                    trigger=self._trigger,
+                    think=_effective_think,
                 )
                 raise  # propagates to run() as outcome="stuck"
             except Exception as _call_exc:
