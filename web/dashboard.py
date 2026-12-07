@@ -59,6 +59,7 @@ from utils.hitl.card_types import (
     CARD_TYPE_AUTOMATION_CREATE,
     CARD_TYPE_UPDATE,
     CARD_TYPE_DEVICE_RECURRING,
+    hacs_unloaded_card_key,
 )
 
 log = get_logger("dashboard")
@@ -4548,7 +4549,7 @@ async def companion_setup_card(domain: str, request: Request) -> RedirectRespons
         except Exception:  # nosec B110
             pass
 
-    card_key = f"hacs_unloaded:{domain}"
+    card_key = hacs_unloaded_card_key(domain)
     notifier = get_notifier(
         _config.NOTIFIER, _config.NOTIFY_URL, _config.NOTIFY_WATCH_DIR
     )
@@ -4601,7 +4602,7 @@ async def start_setup_investigation(nid: str) -> RedirectResponse:
     if not domain:
         raise HTTPException(status_code=400, detail="Card has no domain")
 
-    card_key = payload.get("suppression_key", f"hacs_unloaded:{domain}")
+    card_key = payload.get("suppression_key", hacs_unloaded_card_key(domain))
     notifier = get_notifier(
         _config.NOTIFIER, _config.NOTIFY_URL, _config.NOTIFY_WATCH_DIR
     )

@@ -42,6 +42,7 @@ class HAEnvironmentProfile:
     hacs_repo_map: dict = field(
         default_factory=dict
     )  # repo_id → (full_name, domain, is_loaded)
+    disabled_config_entry_domains: list[str] = field(default_factory=list)
 
 
 async def build_environment_profile(
@@ -162,9 +163,17 @@ async def build_environment_profile(
         log.warning("ha_profile_field_failed", field="config_yaml_top_keys", exc=str(e))
         profile.fetch_errors["config_yaml_top_keys"] = str(e)
 
-    # 6. config_entries via WebSocket config/config_entries/all
+    # 6. config_entries via WebSocket — fetch all, split into loaded and disabled
     try:
-        profile.config_entries = await ws_client.get_config_entries()
+        all_entries = await ws_client.get_all_config_entries()
+        profile.config_entries = [e for e in all_entries if e.get("state") == "loaded"]
+        profile.disabled_config_entry_domains = sorted(
+            {
+                e["domain"]
+                for e in all_entries
+                if e.get("disabled_by") is not None and e.get("domain")
+            }
+        )
     except Exception as e:  # nosec B110
         log.warning("ha_profile_field_failed", field="config_entries", exc=str(e))
         profile.fetch_errors["config_entries"] = str(e)

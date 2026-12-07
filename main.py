@@ -1285,6 +1285,7 @@ async def supervisor_main(config_path: Path) -> None:
             from utils.hitl.card_types import (
                 CARD_TYPE_COMPANION_SETUP,
                 CARD_TYPE_INTEGRATION_SETUP,
+                hacs_unloaded_card_key,
             )
             from utils.hitl.hitl_tracker import (
                 mark_card_resolved,
@@ -1293,6 +1294,7 @@ async def supervisor_main(config_path: Path) -> None:
             )
 
             unloaded_set = set(p.hacs_unloaded_domains)
+            disabled_set = set(getattr(p, "disabled_config_entry_domains", []))
             try:
 
                 def _db_work() -> list[str]:
@@ -1309,13 +1311,13 @@ async def supervisor_main(config_path: Path) -> None:
                             if _d and _d not in unloaded_set:
                                 mark_card_resolved(conn, card_key)
                         for domain in sorted(unloaded_set):
-                            if should_send_card(conn, f"hacs_unloaded:{domain}"):
+                            if should_send_card(conn, hacs_unloaded_card_key(domain)):
                                 to_send.append(domain)
                     return to_send
 
                 to_send_domains = await asyncio.to_thread(_db_work)
                 for domain in to_send_domains:
-                    card_key = f"hacs_unloaded:{domain}"
+                    card_key = hacs_unloaded_card_key(domain)
                     is_companion = domain in COMPANION_DOMAINS
 
                     if is_companion:
@@ -1338,6 +1340,15 @@ async def supervisor_main(config_path: Path) -> None:
                         extra_payload: dict = {
                             "conversation_agents": conversation_agents,
                         }
+                    elif domain in disabled_set:
+                        ct = CARD_TYPE_INTEGRATION_SETUP
+                        body = (
+                            f"The {domain} integration is downloaded via HACS and has a "
+                            "disabled config entry — it isn't running. Click "
+                            '"Help me set this up" to have Pueo research how to enable '
+                            "it, or remove it in HACS."
+                        )
+                        extra_payload = {"informational": True}
                     else:
                         ct = CARD_TYPE_INTEGRATION_SETUP
                         body = (
