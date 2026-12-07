@@ -31,7 +31,12 @@ class FakeWsClient:
     async def get_config_entries(self):
         if self._raise:
             raise self._raise
-        return self._entries
+        return [e for e in self._entries if e.get("state") == "loaded"]
+
+    async def get_all_config_entries(self):
+        if self._raise:
+            raise self._raise
+        return list(self._entries)
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +62,9 @@ class TestBuildEnvironmentProfileHappyPath:
 
     @pytest.fixture()
     def ws(self):
-        return FakeWsClient(config_entries=[{"domain": "zha", "title": "ZHA"}])
+        return FakeWsClient(
+            config_entries=[{"domain": "zha", "title": "ZHA", "state": "loaded"}]
+        )
 
     def test_happy_path_fields(self, ssh, ws):
         profile = asyncio.run(
@@ -77,7 +84,9 @@ class TestBuildEnvironmentProfileHappyPath:
         assert profile.supervisor_version == "2024.08.0"
         assert profile.installed_integrations == ["zha", "mqtt"]
         assert profile.config_yaml_top_keys == ["homeassistant", "logger"]
-        assert profile.config_entries == [{"domain": "zha", "title": "ZHA"}]
+        assert profile.config_entries == [
+            {"domain": "zha", "title": "ZHA", "state": "loaded"}
+        ]
         assert profile.fetch_errors == {}
 
     def test_supervisor_version_from_ha_supervisor_info(self, ssh, ws):
@@ -218,11 +227,11 @@ class TestBuildEnvironmentProfileErrors:
             },
             file_contents={},  # config_yaml_top_keys will fail
         )
-        ws = FakeWsClient(config_entries=[{"domain": "zha"}])
+        ws = FakeWsClient(config_entries=[{"domain": "zha", "state": "loaded"}])
         profile = self._run(ssh, ws)
 
         assert profile.ha_version == "2026.8.2"
-        assert profile.config_entries == [{"domain": "zha"}]
+        assert profile.config_entries == [{"domain": "zha", "state": "loaded"}]
         assert "config_yaml_top_keys" in profile.fetch_errors
 
 
@@ -277,6 +286,7 @@ class TestLoadEnvironmentProfile:
             data["loaded_components"] = []
             data["hacs_integrations"] = []
             data["hacs_unloaded_domains"] = []
+            data["disabled_config_entry_domains"] = []
             data["hacs_repo_map"] = {}
             data["config_yaml_top_keys"] = []
             data["config_entries"] = []
@@ -322,6 +332,7 @@ class TestLoadEnvironmentProfile:
             data["loaded_components"] = []
             data["hacs_integrations"] = []
             data["hacs_unloaded_domains"] = []
+            data["disabled_config_entry_domains"] = []
             data["hacs_repo_map"] = {}
             data["config_yaml_top_keys"] = []
             data["config_entries"] = []
@@ -1036,6 +1047,74 @@ class TestHacsUnloadedDomains:
         )
         summary = format_profile_summary(profile)
         assert "downloaded but not set up" not in summary
+
+    def test_disabled_entry_domain_detected(self):
+        """A config entry with disabled_by set appears in disabled_config_entry_domains."""
+        ssh = FakeSSHClient(
+            command_results={
+                "ha core info": (0, "version: 2026.8.2\n", ""),
+                "ha os info --raw-json": (
+                    0,
+                    '{"result":"ok","data":{"version":"14.1"}}',
+                    "",
+                ),
+                "ha supervisor info": (0, "version: 2024.08.0\n", ""),
+            },
+            file_contents={"/config/configuration.yaml": "homeassistant:\n"},
+        )
+        ws = FakeWsClient(
+            config_entries=[
+                {"domain": "noaa_it_all", "state": "disabled", "disabled_by": "user"},
+                {"domain": "zha", "state": "loaded", "disabled_by": None},
+            ]
+        )
+        profile = asyncio.run(
+            build_environment_profile(
+                ssh_client=ssh,
+                ws_client=ws,  # type: ignore[arg-type]
+                ha_token="tok",
+                ha_url="http://ha.local:8123",
+                config_remote_path="/config/configuration.yaml",
+                _discover_loaded=lambda *a: [],
+                _discover_integrations=lambda *a: [],
+                _discover_hacs=lambda *a: [],
+            )
+        )
+        assert profile.disabled_config_entry_domains == ["noaa_it_all"]
+        assert profile.config_entries == [
+            {"domain": "zha", "state": "loaded", "disabled_by": None}
+        ]
+
+    def test_no_disabled_entries_gives_empty_list(self):
+        """disabled_config_entry_domains is empty when all entries are loaded."""
+        ssh = FakeSSHClient(
+            command_results={
+                "ha core info": (0, "version: 2026.8.2\n", ""),
+                "ha os info --raw-json": (
+                    0,
+                    '{"result":"ok","data":{"version":"14.1"}}',
+                    "",
+                ),
+                "ha supervisor info": (0, "version: 2024.08.0\n", ""),
+            },
+            file_contents={"/config/configuration.yaml": "homeassistant:\n"},
+        )
+        ws = FakeWsClient(
+            config_entries=[{"domain": "zha", "state": "loaded", "disabled_by": None}]
+        )
+        profile = asyncio.run(
+            build_environment_profile(
+                ssh_client=ssh,
+                ws_client=ws,  # type: ignore[arg-type]
+                ha_token="tok",
+                ha_url="http://ha.local:8123",
+                config_remote_path="/config/configuration.yaml",
+                _discover_loaded=lambda *a: [],
+                _discover_integrations=lambda *a: [],
+                _discover_hacs=lambda *a: [],
+            )
+        )
+        assert profile.disabled_config_entry_domains == []
 
 
 # ---------------------------------------------------------------------------

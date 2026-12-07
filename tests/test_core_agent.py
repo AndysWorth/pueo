@@ -3751,6 +3751,28 @@ class TestHacsUnloadedCardBody:
         assert "No action required; this is informational." not in src
         assert "it isn't running." in src
 
+    def test_card_key_helper(self):
+        """hacs_unloaded_card_key returns the canonical suppression key."""
+        from utils.hitl.card_types import hacs_unloaded_card_key
+
+        assert hacs_unloaded_card_key("noaa_it_all") == "hacs_unloaded:noaa_it_all"
+        assert hacs_unloaded_card_key("spook") == "hacs_unloaded:spook"
+
+    def test_no_entry_body_mentions_setup(self):
+        """Body for a domain with no config entry prompts to research and plan setup."""
+        import pathlib
+
+        src = (pathlib.Path(__file__).parent.parent / "main.py").read_text()
+        assert "research and plan the" in src
+
+    def test_disabled_entry_body_mentions_enable(self):
+        """Body for a domain with a disabled entry prompts to research how to enable it."""
+        import pathlib
+
+        src = (pathlib.Path(__file__).parent.parent / "main.py").read_text()
+        assert "disabled config entry" in src
+        assert "how to enable" in src
+
     def test_description_is_human_readable(self, tmp_path, monkeypatch):
         """mark_card_sent stores 'HACS integration not loaded: <domain>', not the raw key."""
         import sqlite3
