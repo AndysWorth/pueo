@@ -15061,3 +15061,153 @@ class TestWakeProfileRefreshAfterUpdate:
         )
         assert result.success is False
         assert "profile_refresh" not in woken
+
+
+# ---------------------------------------------------------------------------
+# OS-ordering guard in _finish_update_analysis (#1398)
+# ---------------------------------------------------------------------------
+
+
+class TestFinishUpdateAnalysisOSOrdering:
+    """OS-before-Core ordering guard: warning + auto-apply block."""
+
+    def _make_executor(self, gate=None, rest_states=None):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.ha.ha_rest_client import FakeHARestClient
+
+        notifier = MagicMock()
+        notifier.send = AsyncMock()
+        executor = ToolExecutor(
+            ha_ssh_client=MagicMock(),
+            gate=gate or MagicMock(),
+            notifier=notifier,
+            db_path=":memory:",
+        )
+        if rest_states is not None:
+            executor.set_rest_client(FakeHARestClient(states=rest_states))
+        return executor, notifier
+
+    def _core_update(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            entity_id="update.home_assistant_core_update",
+            component="core",
+            installed_version="2026.11.0",
+            latest_version="2026.12.0",
+            release_url=None,
+            release_summary=None,
+        )
+
+    def _os_state(self, pending=True):
+        return {
+            "entity_id": "update.home_assistant_operating_system_update",
+            "state": "on" if pending else "off",
+            "attributes": {
+                "installed_version": "14.0",
+                "latest_version": "14.1",
+            },
+        }
+
+    def test_os_pending_adds_warning_and_forces_card(self, pueo_dirs):
+        """When Core analysis completes while OS is pending, warning prepended + card forced."""
+        import asyncio
+
+        executor, notifier = self._make_executor(
+            rest_states=[self._os_state(pending=True)]
+        )
+        executor.set_update_status(self._core_update())
+        executor._release_notes_completeness = "complete"
+
+        result = asyncio.run(
+            executor._finish_update_analysis(
+                safe_to_update=True,
+                breaking_changes=[],
+                affected_config_keys=[],
+                pueo_command_risks=[],
+                recommendation="Safe patch.",
+                instance_impact="none",
+                proposed_config_fixes=[],
+                create_hitl_card=False,
+            )
+        )
+
+        assert result.success
+        assert notifier.send.called, "card must be sent when OS is pending"
+        sent_payload = (
+            notifier.send.call_args[1]
+            if notifier.send.call_args[1]
+            else notifier.send.call_args[0][0]
+        )
+        body = str(sent_payload)
+        assert "HAOS" in body, "warning text must appear in card body"
+
+    def test_os_not_pending_no_warning(self, pueo_dirs):
+        """When OS is not pending, no warning is added."""
+        import asyncio
+
+        from utils.agent.autonomy import AutonomyGate
+
+        gate = AutonomyGate(level=3)
+        executor, notifier = self._make_executor(
+            gate=gate, rest_states=[self._os_state(pending=False)]
+        )
+        executor.set_update_status(self._core_update())
+        executor._release_notes_completeness = "complete"
+
+        with __import__("unittest.mock", fromlist=["patch"]).patch(
+            "agents.ha_log_monitor._update_mark_card_sent"
+        ):
+            result = asyncio.run(
+                executor._finish_update_analysis(
+                    safe_to_update=True,
+                    breaking_changes=[],
+                    affected_config_keys=[],
+                    pueo_command_risks=[],
+                    recommendation="Safe patch.",
+                    instance_impact="none",
+                    proposed_config_fixes=[],
+                    create_hitl_card=False,
+                )
+            )
+
+        assert result.success
+        # Level 3 always sends a card for core, but the warning must not appear in advisory.
+        if notifier.send.called:
+            sent_payload = str(notifier.send.call_args)
+            assert "HAOS update also pending" not in sent_payload
+
+    def test_os_pending_blocks_auto_apply_at_level4(self, pueo_dirs):
+        """At FULL_AUTONOMOUS level 4, auto-apply must be blocked when OS is pending."""
+        import asyncio
+
+        from utils.agent.autonomy import AutonomyGate
+
+        gate = AutonomyGate(level=4)
+        executor, notifier = self._make_executor(
+            gate=gate, rest_states=[self._os_state(pending=True)]
+        )
+        executor.set_update_status(self._core_update())
+        executor._release_notes_completeness = "complete"
+
+        result = asyncio.run(
+            executor._finish_update_analysis(
+                safe_to_update=True,
+                breaking_changes=[],
+                affected_config_keys=[],
+                pueo_command_risks=[],
+                recommendation="Safe.",
+                instance_impact="none",
+                proposed_config_fixes=[],
+                create_hitl_card=False,
+                confidence=0.95,
+            )
+        )
+
+        assert result.success
+        assert (
+            not executor._pending_auto_apply
+        ), "auto-apply must be blocked when OS update is pending"
+        assert notifier.send.called, "card must be sent instead"

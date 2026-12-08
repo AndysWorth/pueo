@@ -8607,6 +8607,39 @@ class ToolExecutor:
                 )
             recommendation = "".join(_advisory_parts) + recommendation
 
+        # OS-ordering guard: when Core analysis completes while HAOS is also pending,
+        # warn and force a card — HAOS must be updated before Core.  Auto-apply is
+        # never safe out-of-order, even at FULL_AUTONOMOUS.
+        if (
+            self._pending_update_status is not None
+            and self._pending_update_status.component.lower()
+            in {"core", "homeassistant"}
+            and self._rest_client is not None
+        ):
+            _os_pending = False
+            try:
+                from utils.ha.ha_rest_client import (
+                    get_update_status as _get_all_update_status,
+                )
+
+                _all_updates = await _get_all_update_status(self._rest_client)
+                _os_pending = any(
+                    u.component == "os" and u.update_available and u.state_known
+                    for u in _all_updates
+                )
+            except Exception:  # nosec B110
+                pass
+            if _os_pending:
+                create_hitl_card = True
+                recommendation = (
+                    "⚠️ HAOS update also pending — update OS first. "
+                ) + recommendation
+                log.info(
+                    "update_analysis_os_pending_with_core",
+                    component=self._pending_update_status.component,
+                    version=self._pending_update_status.latest_version,
+                )
+
         # Gate override: the user's autonomy level may require approval even if the LLM
         # decided create_hitl_card=False. Updates are always at least MEDIUM risk.
         if not create_hitl_card and self._gate is not None:
