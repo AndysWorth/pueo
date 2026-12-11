@@ -810,6 +810,9 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
           {% elif r.payload.get("action") == "restart" %}
             {% set hint_approve = "Restart HA Core to load the updated integration; Pueo will wait until HA is back online" %}
             {% set hint_reject = "Skip this restart; the repair issue stays open in HA" %}
+          {% elif r.payload.get("action") == "update" %}
+            {% set hint_approve = "Acknowledge; Pueo has already refreshed the update list — approve the update card when it appears" %}
+            {% set hint_reject = "Dismiss without acknowledging" %}
           {% else %}
             {% set hint_approve = "Dismiss this repair issue in HA" %}
             {% set hint_reject = "Keep the repair issue open in HA" %}

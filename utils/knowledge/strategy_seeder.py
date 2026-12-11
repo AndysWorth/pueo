@@ -130,6 +130,11 @@ _SEED_PROMPTS: list[tuple[str, str, str]] = [
         "breaking_change repair, deprecated config key, YAML migration required",
     ),
     (
+        "seed_repair_ha_alert.md",
+        "homeassistant_alerts repair — HA security or advisory alert",
+        "homeassistant_alerts repair, HA security alert, CVE, orjson alert, update required, minimum version required",
+    ),
+    (
         "seed_notification_analysis.md",
         "HA notification investigation — method",
         "HA persistent notification, invalid_config, integration disabled, failed login, unknown device",

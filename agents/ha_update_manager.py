@@ -1156,6 +1156,28 @@ async def _run_update_analysis(
         )
         executor.set_update_status(update)
 
+        # Inject security alert badge when a repair-poll alert triggered this analysis.
+        if update.component.lower() in ("core", "homeassistant"):
+            try:
+                with sqlite3.connect(DB_PATH) as _conn_sa:
+                    _row_sa = _conn_sa.execute(
+                        "SELECT value FROM user_prefs WHERE key = ?",
+                        ("security_alert:core_update",),
+                    ).fetchone()
+                    if _row_sa:
+                        _alert = json.loads(_row_sa[0])
+                        _req_v = _alert.get("required_version", "")
+                        if _req_v:
+                            from utils.ha.alert_version import version_tuple as _avt
+
+                            try:
+                                if _avt(update.latest_version) >= _avt(_req_v):
+                                    executor.set_security_alert(_alert)
+                            except Exception:  # nosec B110
+                                pass
+            except Exception:  # nosec B110
+                pass
+
         # Inject a WS client so the executor can call update/release_notes directly.
         _ws_client = None
         if HA_API_TOKEN:
