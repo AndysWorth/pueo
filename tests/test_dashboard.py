@@ -8880,6 +8880,68 @@ class TestExecuteAutomationCreate:
         assert CARD_TYPE_AUTOMATION_CREATE in dashboard._CARD_DISPATCH
 
 
+# ── TestRunbookContributeRoute (#1414) ────────────────────────────────────────
+
+
+class TestRunbookContributeRoute:
+    """POST /runbooks/contribute does not resend unchanged gaps."""
+
+    def _make_db(self, tmp_path: Path) -> Path:
+        db = tmp_path / "state.db"
+        with sqlite3.connect(str(db)) as conn:
+            conn.execute(
+                "CREATE TABLE agent_strategies"
+                " (id TEXT PRIMARY KEY, title TEXT, trigger_pattern TEXT,"
+                "  approach TEXT, runbook_state TEXT, created_at TEXT,"
+                "  signature TEXT, contributed_at TEXT, kb_pr_url TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE user_prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO agent_strategies VALUES"
+                " ('gap-1','G','t','tried','gap','2026-12-01',NULL,NULL,NULL)"
+            )
+            conn.commit()
+        return db
+
+    def _client(self, tmp_path, monkeypatch, sent: list):
+        import web.dashboard as dashboard
+        import utils.knowledge.kb_contributor as kbc
+        from fastapi.testclient import TestClient
+
+        db = self._make_db(tmp_path)
+        monkeypatch.setattr(dashboard, "DB_PATH", str(db))
+        monkeypatch.setattr(dashboard, "DEVELOPMENT_MODE", True)
+        monkeypatch.setattr(dashboard, "PUEO_KB_REPO", "owner/pueo-kb")
+        monkeypatch.setattr(kbc, "build_evidence", lambda *a, **k: None)
+
+        async def _fake_submit(batch, repo):
+            sent.append([f.item_id for f in batch])
+            return "https://github.com/owner/pueo-kb/pull/1"
+
+        monkeypatch.setattr(kbc, "submit_batch", _fake_submit)
+        return TestClient(dashboard.app, raise_server_exceptions=True), db
+
+    def test_unchanged_gap_sent_once_changed_gap_resent(self, tmp_path, monkeypatch):
+        sent: list = []
+        client, db = self._client(tmp_path, monkeypatch, sent)
+
+        first = client.post("/runbooks/contribute").json()
+        assert first["count"] == 1 and first["pr_url"]
+
+        second = client.post("/runbooks/contribute").json()
+        assert second["count"] == 0 and second["pr_url"] is None
+        assert "Nothing new" in second["message"]
+
+        with sqlite3.connect(str(db)) as conn:
+            conn.execute("UPDATE agent_strategies SET approach='tried more'")
+            conn.commit()
+        third = client.post("/runbooks/contribute").json()
+        assert third["count"] == 1
+        assert sent == [["gap-1"], ["gap-1"]]
+
+
 # ── TestRunbookDiscardRoute ───────────────────────────────────────────────────
 
 

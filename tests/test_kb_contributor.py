@@ -17,6 +17,9 @@ from utils.knowledge.kb_contributor import (
     _submit_blocking,
     build_evidence,
     compute_kb_id,
+    gap_contribution_key,
+    load_contributed_gap_keys,
+    mark_gaps_contributed,
     prepare_contribution_batch,
     submit_batch,
 )
@@ -541,3 +544,52 @@ class TestKbContributorConfigKeys:
 
         assert isinstance(KB_SYNC_CACHE_DIR, str)
         assert len(KB_SYNC_CACHE_DIR) > 0
+
+
+# ── gap re-send suppression (#1414) ───────────────────────────────────────────
+
+
+def _prefs_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE user_prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    return conn
+
+
+class TestGapContributionTracking:
+    def test_key_format_and_content_sensitivity(self):
+        a = ContributionFile("gaps/g1.yaml", "x: 1\n", "g1", "gap")
+        b = ContributionFile("gaps/g1.yaml", "x: 2\n", "g1", "gap")
+        assert gap_contribution_key(a).startswith("kb:gap_contributed:g1:")
+        assert gap_contribution_key(a) == gap_contribution_key(
+            ContributionFile("gaps/g1.yaml", "x: 1\n", "g1", "gap")
+        )
+        assert gap_contribution_key(a) != gap_contribution_key(b)
+
+    def test_mark_records_only_gaps_and_load_reads_them(self):
+        conn = _prefs_conn()
+        conn.execute("INSERT INTO user_prefs VALUES ('logs_sources', '[]')")
+        batch = prepare_contribution_batch(
+            [{"id": "r", "signature": "repair:zha:x", "approach": "a"}],
+            gap_reports=[{"id": "g1", "approach": "tried"}],
+        )
+        assert mark_gaps_contributed(conn, batch, "url") == 1
+        keys = load_contributed_gap_keys(conn)
+        assert keys == {gap_contribution_key(f) for f in batch if f.item_type == "gap"}
+
+    def test_second_batch_skips_unchanged_gap_and_keeps_changed_one(self):
+        conn = _prefs_conn()
+        gaps = [{"id": "g1", "approach": "tried A"}, {"id": "g2", "approach": "B"}]
+        first = prepare_contribution_batch([], gap_reports=gaps)
+        assert len(first) == 2
+        mark_gaps_contributed(conn, first, "url")
+
+        changed = [{"id": "g1", "approach": "tried A"}, {"id": "g2", "approach": "B2"}]
+        second = prepare_contribution_batch(
+            [], gap_reports=changed, skip_gap_keys=load_contributed_gap_keys(conn)
+        )
+        assert [f.item_id for f in second] == ["g2"]
+
+    def test_skip_keys_do_not_affect_runbooks(self):
+        rb = {"id": "r", "signature": "repair:zha:x", "approach": "a"}
+        batch = prepare_contribution_batch([rb], skip_gap_keys={"kb:gap_contributed:x"})
+        assert [f.item_type for f in batch] == ["runbook"]

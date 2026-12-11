@@ -6424,6 +6424,8 @@ async def submit_runbooks_to_kb() -> JSONResponse:
         KbContributeError,
         build_evidence,
         compute_kb_id,
+        load_contributed_gap_keys,
+        mark_gaps_contributed,
         prepare_contribution_batch,
         submit_batch,
     )
@@ -6435,11 +6437,18 @@ async def submit_runbooks_to_kb() -> JSONResponse:
     except PackageNotFoundError:
         pueo_version = "dev"
 
+    def _load_gap_keys() -> set[str]:
+        with sqlite3.connect(DB_PATH) as conn:
+            return load_contributed_gap_keys(conn)
+
+    skip_gap_keys = await asyncio.to_thread(_load_gap_keys)
+
     try:
         batch = prepare_contribution_batch(
             queued,
             gap_reports=open_gaps,
             candidates=candidate_runbooks,
+            skip_gap_keys=skip_gap_keys,
         )
     except KbContributeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
@@ -6459,7 +6468,8 @@ async def submit_runbooks_to_kb() -> JSONResponse:
                 "ok": True,
                 "pr_url": None,
                 "count": 0,
-                "message": "No federatable runbooks (all signatures are chat: or missing).",
+                "message": "Nothing new to contribute (no federatable runbooks;"
+                " open gaps unchanged since their last submission).",
             }
         )
 
@@ -6482,13 +6492,19 @@ async def submit_runbooks_to_kb() -> JSONResponse:
             )
             conn.commit()
 
+    def _mark_gaps() -> int:
+        with sqlite3.connect(DB_PATH) as conn:
+            return mark_gaps_contributed(conn, batch, now + "|" + pr_url)
+
     await asyncio.to_thread(_mark_submitted)
-    total = len(queued) + len(candidate_runbooks) + len(open_gaps)
+    gaps_sent = await asyncio.to_thread(_mark_gaps)
+    total = len(queued) + len(candidate_runbooks) + gaps_sent
     log.info(
         "runbooks_contributed",
         runbooks=len(queued),
         candidates=len(candidate_runbooks),
-        gaps=len(open_gaps),
+        gaps=gaps_sent,
+        gaps_unchanged=len(open_gaps) - gaps_sent,
         pr_url=pr_url,
     )
     return JSONResponse({"ok": True, "pr_url": pr_url, "count": total})

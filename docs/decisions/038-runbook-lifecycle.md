@@ -138,23 +138,26 @@ written only by the distiller, keyed properly on signature.
 
 ### 6. Runbook usage tracking
 
-A new `runbook_usage` SQLite table records every injection and retrieval event:
+A `runbook_usage` SQLite table records which runbooks a session used.
+The schema below is the current one (V37 added `verified_at`/`verification`;
+see the amendment further down). The original draft had `event_type`
+(`pre_injected`/`retrieved`) and a REAL `ts` column; neither shipped.
 
 ```sql
 CREATE TABLE runbook_usage (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    strategy_id INTEGER REFERENCES agent_strategies(id),
-    episode_id TEXT NOT NULL,
-    signature TEXT NOT NULL,
-    event_type TEXT NOT NULL,  -- 'pre_injected' | 'retrieved'
-    outcome TEXT,              -- filled at session end: 'success' | 'failed' | 'stuck'
-    ts REAL NOT NULL
+    strategy_id TEXT NOT NULL,     -- agent_strategies.id
+    episode_id TEXT,
+    signature TEXT,
+    outcome TEXT NOT NULL,         -- 'pending' at write; set from verification
+    created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    verified_at TEXT,              -- V37: set when the outcome is verified
+    verification TEXT              -- V37: 'success' | 'failure' | 'unverified' | 'superseded'; NULL = pending
 );
 ```
 
-`AgentLoop` records the `strategy_id` values from pre-injection and from
-`query_knowledge` calls, then writes `runbook_usage` rows at session end (via
-`asyncio.to_thread` to avoid blocking).
+At session end `AgentLoop` writes one row per declared runbook with
+`outcome='pending'` (via `asyncio.to_thread` to avoid blocking).
 
 Usage data drives two features:
 
