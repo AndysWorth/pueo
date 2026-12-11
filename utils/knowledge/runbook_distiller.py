@@ -245,6 +245,93 @@ def _fact_is_grounded(fact: str, evidence: str) -> bool:
     return hits * 2 >= len(content)
 
 
+# Instance-fact durability gate (#1416).  A grounded fact can still be worthless
+# to a future session: an empty search, a tool error, or a reading that is only
+# true at the moment it was taken.  Those are rejected before agent_memory.
+_FACT_NEGATIVE_RE = re.compile(
+    r"\bthere (?:are|were|is|was) no\b"
+    r"|^\W*no (?:recent |buffered |log |logbook |state_changed )*"
+    r"(?:log|logbook|events?|matches|entries|records|results|config entry)\b"
+    r"|\breturned no\b|\bno results\b|\b(?:do|does|did) not contain\b"
+    r"|\bcontained no\b"
+    r"|\b(?:in|from) the (?:recent )?(?:event )?buffer\b"
+    r"|\bnot (?:captured|present) in\b",
+    re.IGNORECASE,
+)
+_FACT_TOOL_FAILURE_RE = re.compile(
+    r"\bHTTP [45]\d\d\b|\b[45]\d\d (?:Not Found|error)\b|\[Errno \d+\]"
+    r"|\bnot in (?:the )?allowlist\b|\b(?:failed|fails) with\b",
+    re.IGNORECASE,
+)
+_FACT_POINT_IN_TIME_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d"
+    r"|(?<![\w:])\d{1,2}:\d{2}(?::\d{2})?(?![\w:])"
+    r"|\bcurrently\b|\bas of\b|\bat the time\b|\bupdate[_ ]available\b"
+    r"|\bin the last \d|==\d|\bversion\b\D{0,12}\d+\.\d+"
+    r"|(?<![\d.])\d+\.\d+\.\d+(?!\.?\d)"
+    r"|\b\d+(?:\.\d+)?\s?(?:seconds|secs|ms|minutes|%)",
+    re.IGNORECASE,
+)
+_FACT_WORD_RE = re.compile(r"\b[A-Za-z]{2,}\b")
+# Content-token overlap at or above this is a restatement of a stored fact.
+_FACT_NEAR_DUP_JACCARD = 0.7
+# A session that "learns" more than this is dumping tool output, not insight.
+_MAX_FACTS_PER_SESSION = 5
+
+
+def _fact_rejection_reason(fact: str) -> Optional[str]:
+    """Return why *fact* is not worth remembering, or None when it is durable."""
+    if len(_FACT_WORD_RE.findall(fact)) < 2:
+        return "raw_data"
+    if _FACT_NEGATIVE_RE.search(fact):
+        return "empty_result"
+    if _FACT_TOOL_FAILURE_RE.search(fact):
+        return "tool_failure"
+    if _FACT_POINT_IN_TIME_RE.search(fact):
+        return "point_in_time"
+    return None
+
+
+def _fact_tokens(fact: str) -> frozenset[str]:
+    """Lower-cased content tokens of *fact*, for near-duplicate comparison."""
+    return frozenset(
+        t.lower()
+        for t in _FACT_TOKEN_RE.findall(fact)
+        if t.lower() not in _FACT_STOPWORDS
+    )
+
+
+def _is_near_duplicate(a: frozenset[str], b: frozenset[str]) -> bool:
+    """True when token sets *a* and *b* overlap enough to be the same fact."""
+    if not a or not b:
+        return False
+    return len(a & b) / len(a | b) >= _FACT_NEAR_DUP_JACCARD
+
+
+def _durable_facts(facts: list[InstanceFact]) -> list[InstanceFact]:
+    """Drop non-durable facts and in-batch restatements; cap the batch size."""
+    kept: list[InstanceFact] = []
+    seen: list[frozenset[str]] = []
+    for f in facts:
+        reason = _fact_rejection_reason(f.fact)
+        toks = _fact_tokens(f.fact)
+        if reason is None and any(_is_near_duplicate(toks, s) for s in seen):
+            reason = "duplicate"
+        if reason is None and len(kept) >= _MAX_FACTS_PER_SESSION:
+            reason = "session_cap"
+        if reason is not None:
+            log.info(
+                "distillation_fact_rejected",
+                fact=f.fact[:200],
+                evidence_step=f.evidence_step,
+                reason=reason,
+            )
+            continue
+        kept.append(f)
+        seen.append(toks)
+    return kept
+
+
 def _grounded_facts(
     facts: list[InstanceFact], steps: list[AgentStep]
 ) -> list[InstanceFact]:
@@ -556,16 +643,43 @@ def _write_instance_facts(
     """Upsert grounded facts into agent_memory scoped to *signature*.
 
     The key is derived from signature + normalised fact text, so a fact restated
-    by a later session replaces its earlier row instead of duplicating it.
+    by a later session replaces its earlier row instead of duplicating it.  A
+    reworded restatement (near-duplicate of a stored fact for the same signature
+    or subject) only refreshes that row's timestamp and source (#1416).
     Synchronous — call via asyncio.to_thread.  Returns the number of rows written.
     """
     if not facts or not signature:
         return 0
     now = time.time()
     subj = subject_key or None
+    source = f"distilled:{episode_id}"
     with sqlite3.connect(db_path) as conn:
+        stored = [
+            (row_id, content, _fact_tokens(content))
+            for row_id, content in conn.execute(
+                "SELECT id, content FROM agent_memory"
+                " WHERE signature = ? OR (? IS NOT NULL AND subject_key = ?)",
+                (signature, subj, subj),
+            ).fetchall()
+        ]
         for f in facts:
             norm = " ".join(f.fact.lower().split())
+            toks = _fact_tokens(f.fact)
+            dup = next(
+                (
+                    row_id
+                    for row_id, content, s in stored
+                    if " ".join(content.lower().split()) != norm
+                    and _is_near_duplicate(toks, s)
+                ),
+                None,
+            )
+            if dup is not None:
+                conn.execute(
+                    "UPDATE agent_memory SET ts = ?, source = ? WHERE id = ?",
+                    (now, source, dup),
+                )
+                continue
             key = (
                 "fact_"
                 + hashlib.sha256(f"{signature}|{norm}".encode()).hexdigest()[:12]
@@ -578,8 +692,9 @@ def _write_instance_facts(
                 "INSERT INTO agent_memory"
                 " (key, content, source, ts, signature, subject_key)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
-                (key, f.fact, f"distilled:{episode_id}", now, signature, subj),
+                (key, f.fact, source, now, signature, subj),
             )
+            stored.append((-1, f.fact, toks))
         conn.commit()
     return len(facts)
 
@@ -848,7 +963,9 @@ def _build_prompt(
         "future session on this symptom should know. Every fact must be visible in "
         "a tool output above; set evidence_step to that step's number and reuse the "
         "output's own words. Never include facts that come only from the seed, the "
-        "initial context, or your own inference.",
+        "initial context, or your own inference. Only durable facts: empty "
+        "results, tool errors, timestamps, versions and momentary readings are "
+        "discarded.",
     ]
     return "\n".join(parts_prompt)
 
@@ -1074,7 +1191,7 @@ async def _distill_verified(
 
     kept: list[tuple[str, str, Optional[str]]] = []
     if delta is not None:
-        facts = _grounded_facts(delta.instance_facts, steps)
+        facts = _durable_facts(_grounded_facts(delta.instance_facts, steps))
         if facts:
             try:
                 written = await asyncio.to_thread(
