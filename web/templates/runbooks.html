@@ -129,6 +129,27 @@
   </table>
 </details>
 {% endif %}
+{% if report.quirk_flagged_seeds %}
+<details style="margin:0.5rem 0;" open>
+  <summary class="rb-meta" style="cursor:pointer;">Seeds with stale tool examples ({{ report.quirk_flagged_seeds | length }}) — update the seed to match the working invocation</summary>
+  <table class="rb-quirks" style="width:100%;border-collapse:collapse;font-size:0.8rem;margin-top:0.3rem;">
+    <thead>
+      <tr style="text-align:left;color:#555;border-bottom:1px solid #ddd;">
+        <th>Seed file</th><th>Stale example</th><th>Why it fails</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for filename, example, detail in report.quirk_flagged_seeds %}
+      <tr style="border-bottom:1px solid #eee;background:#fff8f0;">
+        <td style="font-family:monospace;">{{ filename }}</td>
+        <td style="font-family:monospace;">{{ example }}</td>
+        <td>{{ detail }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</details>
+{% endif %}
 {% if report.unmatched_seeds %}
 <details style="margin:0.5rem 0 1rem;">
   <summary class="rb-meta" style="cursor:pointer;">Seeds never matched ({{ report.unmatched_seeds | length }})</summary>
