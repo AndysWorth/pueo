@@ -19258,7 +19258,10 @@ class TestRepairReconcileTimeline:
 
     def test_repair_reconcile_writes_timeline_event(self, db_path, monkeypatch):
         """Repair absent from poll after HITL card sent → timeline INFO event written."""
+        import sqlite3
         import asyncio as asyncio_mod
+        import time as _time
+        import agents.ha_log_monitor as lm
         from agents import ha_agent_advanced
         from agents.ha_log_monitor import poll_for_repairs
 
@@ -19267,6 +19270,13 @@ class TestRepairReconcileTimeline:
             issue_key, translation_key="config_entry_reauth"
         )
         ha_agent_advanced.mark_repair_hitl_sent(issue_key)
+
+        # Satisfy the two-poll rule: seed first-absent timestamp 31 min ago.
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                (f"repair_gone:{issue_key}", str(_time.time() - 1860)),
+            )
 
         timeline_calls: list[dict] = []
 
@@ -19278,6 +19288,7 @@ class TestRepairReconcileTimeline:
         monkeypatch.setattr(
             "utils.core.timeline.write_timeline_event", fake_write_timeline
         )
+        monkeypatch.setattr(lm, "_ha_recently_started", lambda *a, **kw: False)
 
         class EmptyRepairWS:
             async def get_repair_issues(self):
@@ -22790,6 +22801,7 @@ class TestSpookDigestRouting:
         """Individual Spook issue keys reach active_keys so stale sent keys get reconciled."""
         import sqlite3
         import asyncio as asyncio_mod
+        import time as _time
         import agents.ha_log_monitor as lm
         from agents.ha_log_monitor import poll_for_repairs
         from utils.hitl.notify import FakeNotifier
@@ -22803,11 +22815,17 @@ class TestSpookDigestRouting:
                 " VALUES (?, ?, ?)",
                 (stale_key, 1.0, 2.0),
             )
+            # Satisfy the two-poll rule: seed first-absent timestamp 31 min ago.
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                (f"repair_gone:{stale_key}", str(_time.time() - 1860)),
+            )
 
         async def _noop_digest(**kw):
             pass
 
         monkeypatch.setattr(lm, "_run_spook_digest_investigation", _noop_digest)
+        monkeypatch.setattr(lm, "_ha_recently_started", lambda *a, **kw: False)
         iteration = [0]
 
         async def one_shot_sleep(_seconds):
