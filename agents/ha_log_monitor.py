@@ -1378,6 +1378,18 @@ async def _run_repair_issue_investigation(
         initial_context += f"Is fixable: {issue.data['is_fixable']}\n"
     initial_context = truncate_to_budget(initial_context, max_tokens=800)
 
+    try:
+        from agents.ha_update_manager import get_recent_update_context as _gruc_ri
+        import asyncio as _asyncio_ri
+
+        _upd_ctx_ri = await _asyncio_ri.to_thread(_gruc_ri, 24.0, db_path)
+        if _upd_ctx_ri:
+            initial_context = truncate_to_budget(
+                initial_context + "\n\n" + _upd_ctx_ri, max_tokens=900
+            )
+    except Exception:  # nosec B110
+        pass
+
     from utils.agent.supervisor import (
         decrement_active_agent,
         increment_active_agent,

@@ -191,6 +191,15 @@ async def run_host_health_investigation(
         except Exception:  # nosec B110
             pass
 
+    try:
+        from agents.ha_update_manager import get_recent_update_context as _gruc
+
+        _upd_ctx = await asyncio.to_thread(_gruc, 24.0, db_path)
+        if _upd_ctx:
+            initial_context += "\n\n" + _upd_ctx
+    except Exception:  # nosec B110
+        pass
+
     from utils.agent.supervisor import (
         decrement_active_agent,
         increment_active_agent,

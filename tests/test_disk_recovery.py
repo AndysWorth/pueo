@@ -1081,3 +1081,344 @@ class TestWarnDiskRecoveryQueue:
             warn_items
         ), "WARN disk breach must submit a WorkItem with dedup_key='disk_recovery_warn'"
         assert warn_items[0].activity_type == "disk_recovery"
+
+
+# ---------------------------------------------------------------------------
+# Update in-flight disk alert suppression  (#1404)
+# ---------------------------------------------------------------------------
+
+
+def _make_resource_db(tmp_path, name="res_test.db"):
+    """Create a minimal DB with hitl_suppression + user_prefs."""
+    import sqlite3
+
+    db = str(tmp_path / name)
+    with sqlite3.connect(db) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS hitl_suppression (
+                card_key TEXT PRIMARY KEY,
+                card_type TEXT DEFAULT '',
+                description TEXT DEFAULT '',
+                first_sent_at REAL DEFAULT 0,
+                last_sent_at REAL DEFAULT 0,
+                send_count INTEGER DEFAULT 1,
+                known_issue INTEGER DEFAULT 0,
+                known_issue_note TEXT DEFAULT '',
+                last_action TEXT,
+                last_action_at REAL,
+                rejection_count INTEGER DEFAULT 0,
+                next_allowed_at REAL,
+                resolved_at REAL
+            );
+            CREATE TABLE IF NOT EXISTS user_prefs (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+        """
+        )
+    return db
+
+
+class TestUpdateInFlightDiskSuppression:
+    """CRITICAL/WARN disk alerts are suppressed during the update in-flight window."""
+
+    def _make_critical_status(self, disk_free_gb: float):
+        from utils.disk.resource import ResourceStatus
+
+        return ResourceStatus(
+            disk_free_gb=disk_free_gb,
+            disk_total_gb=100.0,
+            disk_used_gb=100.0 - disk_free_gb,
+            disk_warn=True,
+            disk_critical=True,
+            mem_available_mb=4096.0,
+            mem_total_mb=8192.0,
+            mem_warn=False,
+        )
+
+    def _make_warn_status(self, disk_free_gb: float):
+        from utils.disk.resource import ResourceStatus
+
+        return ResourceStatus(
+            disk_free_gb=disk_free_gb,
+            disk_total_gb=100.0,
+            disk_used_gb=100.0 - disk_free_gb,
+            disk_warn=True,
+            disk_critical=False,
+            mem_available_mb=4096.0,
+            mem_total_mb=8192.0,
+            mem_warn=False,
+        )
+
+    def test_critical_suppressed_when_in_flight(self, tmp_path, monkeypatch):
+        """CRITICAL alert is suppressed when update is in flight and disk >= 1.3 GB."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import config as _cfg
+        from utils.disk.resource import ResourcePoller
+        from utils.ha.ssh_client import FakeSSHClient
+
+        db = _make_resource_db(tmp_path)
+        monkeypatch.setattr(_cfg, "DB_PATH", db)
+
+        notifier = MagicMock()
+        notifier.send = AsyncMock()
+
+        poller = ResourcePoller(
+            ssh_client=FakeSSHClient({}),
+            notifier=notifier,
+            interval_seconds=60,
+            disk_warn_gb=5.0,
+            disk_critical_gb=3.0,
+            mem_warn_mb=200.0,
+            db_path=db,
+        )
+
+        status = self._make_critical_status(disk_free_gb=2.0)  # above 1.3 GB floor
+
+        with (
+            patch(
+                "agents.ha_update_manager.is_update_in_flight",
+                return_value=True,
+            ),
+            patch(
+                "agents.ha_update_manager.update_min_disk_in_flight",
+            ),
+            patch("utils.core.timeline.write_timeline_event"),
+        ):
+            asyncio.run(poller._check_and_alert(status))
+
+        # Card must NOT be sent
+        notifier.send.assert_not_called()
+
+    def test_critical_not_suppressed_below_supervisor_floor(
+        self, tmp_path, monkeypatch
+    ):
+        """CRITICAL alert fires even during in-flight when disk is below supervisor floor + margin."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import config as _cfg
+        from utils.disk.resource import ResourcePoller
+        from utils.ha.ssh_client import FakeSSHClient
+
+        db = _make_resource_db(tmp_path)
+        monkeypatch.setattr(_cfg, "DB_PATH", db)
+
+        notifier = MagicMock()
+        notifier.send = AsyncMock()
+
+        poller = ResourcePoller(
+            ssh_client=FakeSSHClient({}),
+            notifier=notifier,
+            interval_seconds=60,
+            disk_warn_gb=5.0,
+            disk_critical_gb=3.0,
+            mem_warn_mb=200.0,
+            db_path=db,
+        )
+
+        status = self._make_critical_status(disk_free_gb=1.1)  # below 1.3 GB floor
+
+        with (
+            patch(
+                "agents.ha_update_manager.is_update_in_flight",
+                return_value=True,
+            ),
+            patch(
+                "agents.ha_update_manager.update_min_disk_in_flight",
+            ),
+            patch("utils.core.timeline.write_timeline_event"),
+            patch(
+                "utils.agent.work_queue.get_work_queue_or_none",
+                return_value=None,
+            ),
+            patch(
+                "utils.disk.disk_recovery.run_safe_disk_recovery",
+                new=AsyncMock(
+                    return_value=MagicMock(
+                        actions=[],
+                        succeeded=[],
+                        failed=[],
+                        total_freed_mb=0,
+                        investigation_report=None,
+                    )
+                ),
+            ),
+            patch(
+                "utils.disk.resource.poll_host_resources",
+                new=AsyncMock(
+                    return_value=status,
+                ),
+            ),
+            patch("utils.disk.resource.update_resource_status"),
+        ):
+            asyncio.run(poller._check_and_alert(status))
+
+        # Card should be sent because disk is below the safety floor
+        notifier.send.assert_called()
+
+    def test_warn_suppressed_when_in_flight(self, tmp_path, monkeypatch):
+        """WARN alert is suppressed when update is in flight and disk >= 1.3 GB."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import config as _cfg
+        from utils.disk.resource import ResourcePoller
+        from utils.ha.ssh_client import FakeSSHClient
+
+        db = _make_resource_db(tmp_path)
+        monkeypatch.setattr(_cfg, "DB_PATH", db)
+
+        notifier = MagicMock()
+        notifier.send = AsyncMock()
+
+        poller = ResourcePoller(
+            ssh_client=FakeSSHClient({}),
+            notifier=notifier,
+            interval_seconds=60,
+            disk_warn_gb=5.0,
+            disk_critical_gb=3.0,
+            mem_warn_mb=200.0,
+            db_path=db,
+        )
+
+        status = self._make_warn_status(disk_free_gb=4.0)  # WARN but above 1.3 GB
+
+        with (
+            patch(
+                "agents.ha_update_manager.is_update_in_flight",
+                return_value=True,
+            ),
+            patch(
+                "agents.ha_update_manager.update_min_disk_in_flight",
+            ),
+            patch("utils.core.timeline.write_timeline_event"),
+        ):
+            asyncio.run(poller._check_and_alert(status))
+
+        notifier.send.assert_not_called()
+
+    def test_critical_not_suppressed_when_no_in_flight(self, tmp_path, monkeypatch):
+        """CRITICAL path runs normally when no update is in flight."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import config as _cfg
+        from utils.disk.resource import ResourcePoller
+        from utils.ha.ssh_client import FakeSSHClient
+
+        db = _make_resource_db(tmp_path)
+        monkeypatch.setattr(_cfg, "DB_PATH", db)
+
+        notifier = MagicMock()
+        notifier.send = AsyncMock()
+
+        poller = ResourcePoller(
+            ssh_client=FakeSSHClient({}),
+            notifier=notifier,
+            interval_seconds=60,
+            disk_warn_gb=5.0,
+            disk_critical_gb=3.0,
+            mem_warn_mb=200.0,
+            db_path=db,
+        )
+
+        status = self._make_critical_status(disk_free_gb=2.0)
+
+        with (
+            patch(
+                "agents.ha_update_manager.is_update_in_flight",
+                return_value=False,
+            ),
+            patch(
+                "utils.agent.work_queue.get_work_queue_or_none",
+                return_value=None,
+            ),
+            patch(
+                "utils.disk.disk_recovery.run_safe_disk_recovery",
+                new=AsyncMock(
+                    return_value=MagicMock(
+                        actions=[],
+                        succeeded=[],
+                        failed=[],
+                        total_freed_mb=0,
+                        investigation_report=None,
+                    )
+                ),
+            ),
+            patch(
+                "utils.disk.resource.poll_host_resources",
+                new=AsyncMock(
+                    return_value=status,
+                ),
+            ),
+            patch("utils.disk.resource.update_resource_status"),
+        ):
+            asyncio.run(poller._check_and_alert(status))
+
+        notifier.send.assert_called()
+
+    def test_critical_path_does_not_block_on_future(self, tmp_path, monkeypatch):
+        """CRITICAL path submits work item and returns without awaiting it."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import config as _cfg
+        from utils.disk.resource import ResourcePoller
+        from utils.ha.ssh_client import FakeSSHClient
+
+        db = _make_resource_db(tmp_path)
+        monkeypatch.setattr(_cfg, "DB_PATH", db)
+
+        notifier = MagicMock()
+        notifier.send = AsyncMock()
+
+        submitted_items = []
+
+        class _NeverExecutingQueue:
+            async def submit(self, item):
+                submitted_items.append(item)
+                # Does NOT execute the coro — simulates a busy queue
+                return True
+
+        poller = ResourcePoller(
+            ssh_client=FakeSSHClient({}),
+            notifier=notifier,
+            interval_seconds=60,
+            disk_warn_gb=5.0,
+            disk_critical_gb=3.0,
+            mem_warn_mb=200.0,
+            db_path=db,
+        )
+
+        status = self._make_critical_status(disk_free_gb=2.0)
+
+        with (
+            patch(
+                "agents.ha_update_manager.is_update_in_flight",
+                return_value=False,
+            ),
+            patch(
+                "utils.agent.work_queue.get_work_queue_or_none",
+                return_value=_NeverExecutingQueue(),
+            ),
+            patch(
+                "utils.disk.resource.poll_host_resources",
+                new=AsyncMock(
+                    return_value=status,
+                ),
+            ),
+            patch("utils.disk.resource.update_resource_status"),
+        ):
+            # Must complete without blocking — if the future was awaited, this
+            # would hang indefinitely because the queue never executes the coro.
+            asyncio.run(poller._check_and_alert(status))
+
+        # Work item was submitted
+        crit_items = [i for i in submitted_items if i.dedup_key == "disk_recovery"]
+        assert crit_items, "CRITICAL breach must submit a WorkItem"
+        # Card was sent even though the work item hasn't run yet
+        notifier.send.assert_called()
