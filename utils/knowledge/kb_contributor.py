@@ -32,6 +32,39 @@ class ContributionFile:
     item_type: str  # "runbook" | "case" | "gap" | "evidence"
 
 
+# user_prefs key prefix recording which gap content has already been submitted,
+# so an unchanged gap is not resent in every contribution PR (#1414).
+GAP_CONTRIBUTED_PREFIX = "kb:gap_contributed:"
+
+
+def gap_contribution_key(gap_file: ContributionFile) -> str:
+    """Key for one gap at one content version: ``kb:gap_contributed:<id>:<sha>``."""
+    sha = hashlib.sha256(gap_file.content.encode("utf-8")).hexdigest()[:16]
+    return f"{GAP_CONTRIBUTED_PREFIX}{gap_file.item_id}:{sha}"
+
+
+def load_contributed_gap_keys(conn: sqlite3.Connection) -> set[str]:
+    """Return every gap contribution key already recorded in ``user_prefs``."""
+    rows = conn.execute(
+        "SELECT key FROM user_prefs WHERE key LIKE ?",
+        (GAP_CONTRIBUTED_PREFIX + "%",),
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+def mark_gaps_contributed(
+    conn: sqlite3.Connection, batch: list[ContributionFile], pr_url: str
+) -> int:
+    """Record each gap file in *batch* as submitted. Returns the count marked."""
+    keys = [gap_contribution_key(f) for f in batch if f.item_type == "gap"]
+    conn.executemany(
+        "INSERT OR REPLACE INTO user_prefs (key, value) VALUES (?, ?)",
+        [(k, pr_url) for k in keys],
+    )
+    conn.commit()
+    return len(keys)
+
+
 def _validate_repo(repo: str) -> None:
     if not repo or not _SAFE_REPO.match(repo):
         raise KbContributeError(
@@ -114,6 +147,7 @@ def prepare_contribution_batch(
     reviewed_runbooks: list[dict],
     gap_reports: Optional[list[dict]] = None,
     candidates: Optional[list[dict]] = None,
+    skip_gap_keys: Optional[set[str]] = None,
 ) -> list[ContributionFile]:
     """Assemble anonymized contribution files ready for submission.
 
@@ -122,6 +156,8 @@ def prepare_contribution_batch(
     candidates: candidate runbooks to federate (same shape; state forced to
         'candidate').
     gap_reports: open gap dicts.
+    skip_gap_keys: ``gap_contribution_key`` values already submitted; a gap
+        whose anonymized content is unchanged since then is left out.
     Returns one ContributionFile per item (runbooks + candidates by kb_id, gaps
     by local id). Runbooks/candidates whose signature is missing or starts with
     'chat:' are skipped.
@@ -166,14 +202,15 @@ def prepare_contribution_batch(
         content = yaml.dump(
             anon_gap, default_flow_style=False, sort_keys=False, allow_unicode=True
         )
-        files.append(
-            ContributionFile(
-                filename=filename,
-                content=content,
-                item_id=gap_id,
-                item_type="gap",
-            )
+        gap_file = ContributionFile(
+            filename=filename,
+            content=content,
+            item_id=gap_id,
+            item_type="gap",
         )
+        if skip_gap_keys and gap_contribution_key(gap_file) in skip_gap_keys:
+            continue
+        files.append(gap_file)
 
     return files
 

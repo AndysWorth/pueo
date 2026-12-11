@@ -35,7 +35,6 @@ class ManifestEntry:
     integrations: list[str] = field(default_factory=lambda: ["all"])
     ha_version_min: Optional[str] = None
     ha_version_max: Optional[str] = None
-    quality_score: float = 0.0
     added_at: str = ""
     source_seed: str = ""  # local seed filename this entry mirrors (if any)
 
@@ -100,7 +99,6 @@ def fetch_manifest(repo: str) -> list[ManifestEntry]:
                 integrations=list(item.get("integrations") or ["all"]),
                 ha_version_min=item.get("ha_version_min"),
                 ha_version_max=item.get("ha_version_max"),
-                quality_score=float(item.get("quality_score") or 0.0),
                 added_at=str(item.get("added_at") or ""),
                 source_seed=str(item.get("source_seed") or ""),
             )

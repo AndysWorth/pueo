@@ -30,7 +30,6 @@ class TestManifestEntry:
         e = ManifestEntry(id="x", type="runbook", path="runbooks/x.md", sha256="abc")
         assert e.integrations == ["all"]
         assert e.tags == []
-        assert e.quality_score == 0.0
         assert e.ha_version_min is None
         assert e.state == "seed"
         assert e.community_stats == {}
@@ -43,10 +42,8 @@ class TestManifestEntry:
             sha256="def",
             integrations=["zha", "mqtt"],
             tags=["tag1"],
-            quality_score=0.85,
         )
         assert e.integrations == ["zha", "mqtt"]
-        assert e.quality_score == 0.85
 
     def test_state_and_community_stats(self):
         e = ManifestEntry(
