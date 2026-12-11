@@ -55,6 +55,17 @@ def _init_db(path: str) -> None:
 
 
 class TestFormatEpisodeForEmbedding:
+    def test_includes_date(self):
+        """Retrieved episodes carry their date so old fixes read as history (#1412)."""
+        ep = _make_episode()
+        ep.timestamp = 1_800_000_000.0  # 2027-01-15 UTC
+        assert "date: 2027-01-15" in format_episode_for_embedding(ep)
+
+    def test_omits_date_when_timestamp_zero(self):
+        ep = _make_episode()
+        ep.timestamp = 0
+        assert "date:" not in format_episode_for_embedding(ep)
+
     def test_includes_trigger(self):
         ep = _make_episode(trigger="ha_log")
         text = format_episode_for_embedding(ep)

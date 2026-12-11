@@ -8479,6 +8479,22 @@ class TestFetchMemoryChunks:
         assert len(chunks) == 1
         assert "CM4 EEPROM" in chunks[0].text
         assert chunks[0].metadata.get("instance_fact") is True
+        # ts=1.0 is decades old: the chunk carries its age (#1412).
+        assert "(recorded " in chunks[0].text and "days ago)" in chunks[0].text
+
+    def test_unknown_age_when_ts_missing(self, tmp_path, monkeypatch):
+        import sqlite3
+
+        from utils.agent.agent_loop import _fetch_memory_chunks
+
+        db = self._init_db(tmp_path, monkeypatch)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO agent_memory (key, content, source, ts, signature)"
+                " VALUES ('k', 'fact', 'agent', 0, 'repair:*:restart_required')"
+            )
+        chunks = _fetch_memory_chunks(db, "repair:hacs:restart_required")
+        assert chunks[0].text == "[k] (age unknown) fact"
 
     def test_wildcard_memory_match(self, tmp_path, monkeypatch):
         import sqlite3

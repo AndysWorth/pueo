@@ -177,6 +177,14 @@ def format_episode_for_embedding(
 ) -> str:
     """Serialize a repair episode as a searchable text chunk for ChromaDB embedding."""
     parts = [f"trigger: {episode.trigger}"]
+    if episode.timestamp:
+        # Retrieved episodes carry their date so old fixes read as history (#1412).
+        parts.append(
+            "date: "
+            + datetime.fromtimestamp(episode.timestamp, tz=timezone.utc).strftime(
+                "%Y-%m-%d"
+            )
+        )
     if episode.symptoms:
         parts.append("symptoms: " + "; ".join(episode.symptoms))
     if episode.hypothesis_chain:

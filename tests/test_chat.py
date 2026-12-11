@@ -152,6 +152,37 @@ class TestRememberRecall:
         assert result.success
         assert "192.168.1.50" in result.output
 
+    def test_recall_shows_fact_age(self, executor, db_path):
+        """Each recalled fact carries its age so superseded facts aren't restated (#1412)."""
+        import time
+
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO agent_memory (key, content, source, ts)"
+                " VALUES ('netalertx_conf', 'app.conf has a SyntaxError', 'agent', ?)",
+                (time.time() - 6 * 86400,),
+            )
+        result = asyncio.run(
+            executor.execute(
+                ToolCall(name="recall", arguments={"query": "netalertx SyntaxError"})
+            )
+        )
+        assert result.success
+        assert "(agent, recorded 6 days ago)" in result.output
+
+    def test_recall_unknown_age_when_ts_missing(self, executor, db_path):
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO agent_memory (key, content, source, ts)"
+                " VALUES ('agelessfact', 'no timestamp here', 'agent', 0)"
+            )
+        result = asyncio.run(
+            executor.execute(
+                ToolCall(name="recall", arguments={"query": "agelessfact"})
+            )
+        )
+        assert "recorded at unknown time" in result.output
+
     def test_recall_empty_on_no_match(self, executor):
         result = asyncio.run(
             executor.execute(
@@ -3026,3 +3057,79 @@ class TestKnowledgeInjectionOrdering:
         ), "Knowledge block must appear before user question (trigger is last)"
         assert "<trigger>" in content, "Trigger must be wrapped in <trigger> tag"
         assert "<knowledge>" in content, "Knowledge must be wrapped in <knowledge> tag"
+
+
+class TestAgeLabelPriorTurns:
+    """Prior chat turns older than an hour are labelled historical (#1412)."""
+
+    NOW = 1_800_000_000.0
+
+    def test_old_turns_labelled_recent_untouched(self):
+        import web.dashboard as dashboard
+
+        history = [
+            {"role": "user", "content": "why the error?", "ts": self.NOW - 7 * 86400},
+            {
+                "role": "assistant",
+                "content": "app.conf SyntaxError",
+                "ts": self.NOW - 7 * 86400,
+            },
+            {"role": "user", "content": "and now?", "ts": self.NOW - 60},
+        ]
+        out = dashboard._age_label_prior_turns(history, self.NOW)
+        assert out[0]["content"].startswith("[7 days ago — historical, may be outdated")
+        assert out[1]["content"].endswith("\napp.conf SyntaxError")
+        assert out[2] == {"role": "user", "content": "and now?"}
+
+    def test_drops_non_chat_roles_and_ts_key(self):
+        import web.dashboard as dashboard
+
+        history = [
+            {"role": "pre_inject", "content": "x", "ts": self.NOW},
+            {"role": "tool", "content": "y", "ts": self.NOW},
+            {"role": "assistant", "content": None},
+        ]
+        out = dashboard._age_label_prior_turns(history, self.NOW)
+        assert out == [{"role": "assistant", "content": ""}]
+
+    def test_chat_loop_passes_labelled_history(self, monkeypatch, tmp_path):
+        """_run_chat_loop hands AgentLoop the age-labelled prior turns."""
+        import time
+
+        import web.dashboard as dashboard
+        from utils.agent.agent_loop import AgentLoop
+        from utils.agent.tool_registry import AgentLoopResult
+
+        captured: list = []
+
+        async def _fake_run(
+            self_, message, initial_messages=None, **kw
+        ):  # noqa: ARG001
+            captured.append(initial_messages)
+            return AgentLoopResult(
+                outcome="success", steps=[], episode_stub={"summary": "ok"}
+            )
+
+        async def _fake_pre_inject(msg, _ex):
+            return msg
+
+        monkeypatch.setattr(AgentLoop, "run", _fake_run)
+        monkeypatch.setattr(dashboard, "_pre_inject_chat_context", _fake_pre_inject)
+        db = str(tmp_path / "chat.db")
+        monkeypatch.setattr(ha_agent_advanced, "DB_PATH", db)
+        ha_agent_advanced.init_local_database()
+        monkeypatch.setattr(dashboard, "DB_PATH", db)
+        with sqlite3.connect(db) as conn:
+            sid = conn.execute(
+                "INSERT INTO chat_sessions (created_at, title) VALUES (?, 't')",
+                (time.time(),),
+            ).lastrowid
+        history = [
+            {
+                "role": "assistant",
+                "content": "old finding",
+                "ts": time.time() - 3 * 86400,
+            }
+        ]
+        asyncio.run(dashboard._run_chat_loop(sid, "still broken?", history))
+        assert captured and captured[0][0]["content"].startswith("[3 days ago")

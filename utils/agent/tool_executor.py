@@ -2241,7 +2241,14 @@ class ToolExecutor:
                 return ToolResult(
                     tool_name="recall", success=True, output="Nothing found."
                 )
-            lines = [f"[{r[0]}] ({r[2]}) {r[1]}" for r in rows]
+            from utils.core.timefmt import format_age
+
+            # Show each fact's age so a superseded fact isn't restated as current (#1412).
+            lines = [
+                f"[{r[0]}] ({r[2]}, recorded {format_age(r[3]) or 'at unknown time'}) "
+                f"{r[1]}"
+                for r in rows
+            ]
             return ToolResult(tool_name="recall", success=True, output="\n".join(lines))
         except Exception as exc:
             return ToolResult(

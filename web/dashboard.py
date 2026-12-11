@@ -5449,11 +5449,13 @@ async def post_chat_message(req: ChatMessageRequest) -> JSONResponse:
                 (sid, "user", msg, time.time()),
             )
             history = conn.execute(
-                "SELECT role, content FROM chat_messages"
+                "SELECT role, content, ts FROM chat_messages"
                 " WHERE session_id = ? ORDER BY ts ASC",
                 (sid,),
             ).fetchall()
-        return sid, [{"role": r, "content": c} for r, c in history]  # type: ignore[return-value]
+        return sid, [  # type: ignore[return-value]
+            {"role": r, "content": c, "ts": t} for r, c, t in history
+        ]
 
     try:
         session_id, history = await asyncio.to_thread(
@@ -5619,6 +5621,34 @@ def _chat_episode_meta(
     return meta
 
 
+# Prior chat turns older than this are labelled as historical (#1412).
+_CHAT_TURN_STALE_SECONDS = 3600
+
+
+def _age_label_prior_turns(history: list[dict], now: float) -> list[dict]:
+    """Return prior user/assistant turns, prefixing old ones with their age.
+
+    A chat session can span days. Replayed unlabelled, a week-old finding
+    (e.g. an error that has since been fixed) reads as current, so the model
+    restates it (#1412).
+    """
+    from utils.core.timefmt import format_age
+
+    out: list[dict] = []
+    for m in history:
+        if m.get("role") not in ("user", "assistant"):
+            continue
+        content = m.get("content") or ""
+        ts = m.get("ts")
+        if isinstance(ts, (int, float)) and now - ts > _CHAT_TURN_STALE_SECONDS:
+            content = (
+                f"[{format_age(ts, now)} — historical, may be outdated; "
+                f"re-check live state before restating]\n{content}"
+            )
+        out.append({"role": m["role"], "content": content})
+    return out
+
+
 async def _run_chat_loop(
     session_id: int,
     message: str,
@@ -5730,11 +5760,7 @@ async def _run_chat_loop(
 
     # Pass prior turns as structured messages so the model has proper
     # multi-turn context rather than a flattened text block.
-    prior_messages = [
-        {"role": m["role"], "content": m.get("content") or ""}
-        for m in history
-        if m.get("role") in ("user", "assistant")
-    ]
+    prior_messages = _age_label_prior_turns(history, time.time())
 
     def _store_pre_inject(content: str) -> None:
         with sqlite3.connect(DB_PATH) as _c:

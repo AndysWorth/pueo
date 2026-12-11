@@ -73,6 +73,27 @@ def log_ts_epoch(stamp: str) -> float | None:
     return dt.timestamp()
 
 
+def format_age(ts: object, now: float | None = None) -> str:
+    """Return a relative age such as ``3 days ago`` for an epoch or ISO *ts*.
+
+    Gives LLM prompts a timezone-free sense of how old a stored fact or chat
+    turn is (#1412). Returns ``""`` when *ts* is not a time.
+    """
+    iso = to_utc_iso(ts)
+    if iso is None:
+        return ""
+    then = datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    ref = datetime.now(timezone.utc).timestamp() if now is None else now
+    secs = max(0.0, ref - then.timestamp())
+    if secs < 120:
+        return "just now"
+    if secs < 3600:
+        return f"{int(secs // 60)} min ago"
+    if secs < 48 * 3600:
+        return f"{int(secs // 3600)} h ago"
+    return f"{int(secs // 86400)} days ago"
+
+
 _STYLES = {"datetime": "%Y-%m-%d %H:%M:%S", "date": "%Y-%m-%d", "time": "%H:%M:%S"}
 
 

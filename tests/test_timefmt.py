@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from utils.core.timefmt import log_ts_epoch, time_markup, to_utc_iso
+from utils.core.timefmt import format_age, log_ts_epoch, time_markup, to_utc_iso
 
 _TEMPLATES = Path(__file__).resolve().parent.parent / "web" / "templates"
 
@@ -119,3 +119,38 @@ class TestTemplatesUseLocaltime:
             if slice_pat.search(p.read_text()) or utc_pat.search(p.read_text())
         ]
         assert hits == []
+
+
+class TestFormatAge:
+    """format_age gives prompts a timezone-free age for stored facts (#1412)."""
+
+    NOW = 1_800_000_000.0
+
+    @pytest.mark.parametrize(
+        "delta,expected",
+        [
+            (30, "just now"),
+            (5 * 60, "5 min ago"),
+            (3 * 3600, "3 h ago"),
+            (47 * 3600, "47 h ago"),
+            (9 * 86400, "9 days ago"),
+        ],
+    )
+    def test_buckets(self, delta, expected):
+        assert format_age(self.NOW - delta, now=self.NOW) == expected
+
+    def test_future_clamps_to_just_now(self):
+        assert format_age(self.NOW + 600, now=self.NOW) == "just now"
+
+    def test_accepts_iso_string(self):
+        # NOW is 2027-01-15T08:00:00Z.
+        assert format_age("2027-01-05T08:00:00Z", now=self.NOW) == "10 days ago"
+
+    @pytest.mark.parametrize("value", [None, "", "garbage", 0, True])
+    def test_non_time_returns_empty(self, value):
+        assert format_age(value, now=self.NOW) == ""
+
+    def test_defaults_to_current_time(self):
+        import time
+
+        assert format_age(time.time() - 3 * 86400) == "3 days ago"
