@@ -10374,6 +10374,35 @@ class TestRunbooksTab:
         assert "Seeds never matched (1)" in resp.text
         assert "never:matched:*" in resp.text
 
+    def test_quirk_flagged_seeds_renders(self, db_path, monkeypatch):
+        import web.dashboard as dashboard
+        from fastapi.testclient import TestClient
+        from utils.knowledge.kb_meta_analyzer import MetaAnalysisReport
+
+        fake_report = MetaAnalysisReport(
+            quirk_flagged_seeds=[
+                (
+                    "seed_device_offline.md",
+                    "ha apps info mosquitto",
+                    "real slug is core_mosquitto",
+                )
+            ]
+        )
+
+        import utils.knowledge.kb_meta_analyzer as _meta
+
+        monkeypatch.setattr(
+            _meta, "analyze_local_runbooks", lambda *a, **kw: fake_report
+        )
+
+        resp = TestClient(dashboard.app).get("/runbooks")
+
+        assert resp.status_code == 200
+        assert "Seeds with stale tool examples (1)" in resp.text
+        assert "seed_device_offline.md" in resp.text
+        assert "ha apps info mosquitto" in resp.text
+        assert "real slug is core_mosquitto" in resp.text
+
 
 class TestTurnedOffRoute:
     """'I turned these off' on a device_offline card (#987)."""
