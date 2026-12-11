@@ -86,6 +86,9 @@ _HA_COMMAND_ALLOWLIST: frozenset[str] = frozenset(
         "ha os boards raspberrypi firmware --raw-json",
         "ha supervisor repair",
         "ha su repair",
+        # Non-gated version-cache refresh (Q1 user decision, ADR 060).
+        # Clears Supervisor's stale version cache; treated as read-like (no config writes).
+        "ha refresh-updates",
     }
 )
 
@@ -885,6 +888,8 @@ class ToolExecutor:
         # instead of repeating the full text and spending a budget step on it.
         self._read_logs_domain_cache: dict[tuple[str, str], tuple[int, str]] = {}
         self._read_logs_call_num: int = 0
+        # Security alert that triggered the update analysis (ADR 060); stamped on card.
+        self._security_alert: Optional[dict] = None
 
     def reset(self) -> None:
         """Reset per-loop state. Called by AgentLoop before each run()."""
@@ -962,6 +967,10 @@ class ToolExecutor:
     def set_os_board_context(self, ctx: dict) -> None:
         """Store board/kernel info fetched for an OS update (#1257)."""
         self._os_board_ctx = ctx
+
+    def set_security_alert(self, alert: Optional[dict]) -> None:
+        """Store the security alert that triggered this update analysis (ADR 060)."""
+        self._security_alert = alert
 
     def _derive_os_applicability(self) -> dict:
         """Derive code-based OS applicability from board context + fetched notes."""
@@ -8836,6 +8845,14 @@ class ToolExecutor:
         elif update.component.lower() == "supervisor":
             _component_class_label = "Supervisor (always requires approval)"
         body_parts = [f"Component: {update.component}"]
+        # Security badge: when a security alert triggered this analysis (ADR 060).
+        if self._security_alert:
+            _alert_title = self._security_alert.get("title", "Security alert")
+            _req_v = self._security_alert.get("required_version", "")
+            _sec_line = f"🔒 Security update: {_alert_title}"
+            if _req_v:
+                _sec_line += f" (requires Core ≥ {_req_v})"
+            body_parts.append(_sec_line)
         if _component_class_label:
             body_parts.append(f"Component class: {_component_class_label}")
         else:
@@ -8936,6 +8953,7 @@ class ToolExecutor:
             "instance_impact_summary": recommendation,
             "proposed_config_fixes": proposed_config_fixes,
             "disk_headroom_warning": disk_headroom_warning,
+            "security_alert": self._security_alert,
             "marketplace_notice_pending": _marketplace_notice_pending,
             "prerequisites": prerequisites or [],
             "deprecations": deprecations or [],

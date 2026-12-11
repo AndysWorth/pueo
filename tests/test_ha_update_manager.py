@@ -14562,6 +14562,8 @@ class TestUpdateGoneMinimumElapsed:
                 return monotonic_values[-1]
 
         async def _coro():
+            from utils.ha.ssh_client import FakeSSHClient
+
             with (
                 patch("time.monotonic", side_effect=_mono),
                 patch(
@@ -14592,7 +14594,7 @@ class TestUpdateGoneMinimumElapsed:
                 from agents.ha_log_monitor import poll_for_updates
 
                 try:
-                    await poll_for_updates()
+                    await poll_for_updates(ssh_client=FakeSSHClient())
                 except asyncio.CancelledError:
                     pass
 
@@ -14652,9 +14654,10 @@ class TestUpdateGoneMinimumElapsed:
                 ),
             ):
                 from agents.ha_log_monitor import poll_for_updates
+                from utils.ha.ssh_client import FakeSSHClient
 
                 try:
-                    await poll_for_updates()
+                    await poll_for_updates(ssh_client=FakeSSHClient())
                 except asyncio.CancelledError:
                     pass
 
@@ -14716,9 +14719,10 @@ class TestUpdateGoneMinimumElapsed:
                 ),
             ):
                 from agents.ha_log_monitor import poll_for_updates
+                from utils.ha.ssh_client import FakeSSHClient
 
                 try:
-                    await poll_for_updates()
+                    await poll_for_updates(ssh_client=FakeSSHClient())
                 except asyncio.CancelledError:
                     pass
 
@@ -14782,9 +14786,10 @@ class TestUpdateGoneMinimumElapsed:
                 ),
             ):
                 from agents.ha_log_monitor import poll_for_updates
+                from utils.ha.ssh_client import FakeSSHClient
 
                 try:
-                    await poll_for_updates()
+                    await poll_for_updates(ssh_client=FakeSSHClient())
                 except asyncio.CancelledError:
                     pass
 

@@ -212,7 +212,8 @@ RUN_HA_COMMAND = ToolDefinition(
         "ha apps info <slug> (info for a specific installed app), "
         "ha apps stats <slug> [--raw-json] (RAM/CPU for a running app), "
         "ha os info, "
-        "ha os boards rpi firmware [--raw-json] / ha os boards raspberrypi firmware [--raw-json] (RPi EEPROM firmware info). "
+        "ha os boards rpi firmware [--raw-json] / ha os boards raspberrypi firmware [--raw-json] (RPi EEPROM firmware info), "
+        "ha refresh-updates (clears Supervisor's stale version cache; use when latest_version lags a known release). "
         "State-changing commands (require approval at non-autonomous levels): "
         "ha core restart, ha core stop, "
         "ha supervisor repair (alias: ha su repair), "
@@ -2240,8 +2241,12 @@ FINISH_REPAIR_ISSUE = ToolDefinition(
             },
             "action": {
                 "type": "string",
-                "enum": ["reboot", "restart", "dismiss"],
-                "description": "The action the HITL card should offer.",
+                "enum": ["reboot", "restart", "dismiss", "update"],
+                "description": (
+                    "The action the HITL card should offer. "
+                    "Use 'update' for security alerts that require a newer version — "
+                    "advise-only, never executes a restart."
+                ),
             },
             "summary": {
                 "type": "string",

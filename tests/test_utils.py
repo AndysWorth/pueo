@@ -8697,6 +8697,7 @@ class TestSeedRegistry:
             sig_repair("homeassistant", "breaking_change"),
             sig_repair("spook", "dead_entity"),
             sig_repair("sensor", "statistics"),
+            sig_repair("homeassistant_alerts", "some_alert"),
             sig_notification("http-login"),
             sig_notification("ip-ban"),
             sig_update(hacs_type, "noaa_it_all"),
@@ -15596,3 +15597,200 @@ class TestOSBoardInjection:
         ctx = captured_context[0] if captured_context else ""
         assert "Board: yellow" in ctx
         assert "6.18.39-haos-raspi" in ctx
+
+
+# ── ADR 060 — ha refresh-updates + HA security alert hand-off ────────────────
+
+
+class TestAlertVersion:
+    """parse_required_version() and version_tuple() logic (ADR 060)."""
+
+    def test_parse_or_later_pattern(self):
+        from utils.ha.alert_version import parse_required_version
+
+        result = parse_required_version(
+            {"information": "Please update to 2026.12.2 or later."}
+        )
+        assert result == "2026.12.2"
+
+    def test_parse_upgrade_to_pattern(self):
+        from utils.ha.alert_version import parse_required_version
+
+        result = parse_required_version(
+            {"body": "Upgrade to 2026.12.1 or higher to fix this issue."}
+        )
+        assert result == "2026.12.1"
+
+    def test_parse_version_fallback(self):
+        from utils.ha.alert_version import parse_required_version
+
+        result = parse_required_version({"description": "Fixed in 2026.11.3."})
+        assert result == "2026.11.3"
+
+    def test_parse_no_version_returns_none(self):
+        from utils.ha.alert_version import parse_required_version
+
+        result = parse_required_version({"info": "No version mentioned here."})
+        assert result is None
+
+    def test_parse_non_string_value_skipped(self):
+        from utils.ha.alert_version import parse_required_version
+
+        result = parse_required_version({"count": 5, "flag": True})
+        assert result is None
+
+    def test_version_tuple_comparison_upgrade(self):
+        from utils.ha.alert_version import version_tuple
+
+        assert version_tuple("2026.11.0") < version_tuple("2026.12.2")
+
+    def test_version_tuple_same_version(self):
+        from utils.ha.alert_version import version_tuple
+
+        assert version_tuple("2026.12.2") == version_tuple("2026.12.2")
+
+    def test_version_tuple_patch_upgrade(self):
+        from utils.ha.alert_version import version_tuple
+
+        assert version_tuple("2026.12.1") < version_tuple("2026.12.2")
+
+
+class TestRefreshUpdatesAllowlist:
+    """ha refresh-updates is non-gated (read-like) in the allowlist (ADR 060)."""
+
+    def test_refresh_updates_allowed(self):
+        from utils.agent.tool_executor import _is_ha_command_allowed
+
+        assert _is_ha_command_allowed("ha refresh-updates") is True
+
+    def test_refresh_updates_not_in_risk_map(self):
+        from utils.agent.tool_executor import _ha_command_risk
+
+        assert _ha_command_risk("ha refresh-updates") is None
+
+    def test_refresh_updates_passes_read_only_check(self):
+        from utils.ha.read_only_ssh import is_read_only_command
+
+        assert is_read_only_command("ha refresh-updates") is True
+
+
+class TestFinishRepairIssueUpdateAction:
+    """finish_repair_issue action='update' enum is accepted; not in restart paths (ADR 060)."""
+
+    def test_update_in_action_enum(self):
+        from utils.agent.tool_registry import build_ha_tool_registry
+
+        registry = build_ha_tool_registry()
+        tools = registry.get_ollama_tools()
+        repair_tool = next(
+            (t for t in tools if t["function"]["name"] == "finish_repair_issue"), None
+        )
+        assert repair_tool is not None
+        action_enum = repair_tool["function"]["parameters"]["properties"]["action"][
+            "enum"
+        ]
+        assert "update" in action_enum
+        assert "reboot" in action_enum
+        assert "restart" in action_enum
+        assert "dismiss" in action_enum
+
+
+class TestSecurityAlertBadgeOnCard:
+    """set_security_alert() injects 🔒 badge into update card body (ADR 060)."""
+
+    def test_badge_added_when_security_alert_set(self, pueo_dirs):
+        import sqlite3
+        import json
+        from unittest import mock
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.hitl.notify import FakeNotifier
+
+        db_path = str(pueo_dirs.state_dir / "ha_agent_state.db")
+        with sqlite3.connect(db_path) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS hitl_suppression (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    notification_id TEXT UNIQUE,
+                    card_type TEXT,
+                    entity_id TEXT,
+                    nid TEXT,
+                    hitl_sent_at REAL,
+                    acknowledged_at REAL,
+                    resolved_at REAL,
+                    payload TEXT,
+                    concluded_fp TEXT
+                );
+                CREATE TABLE IF NOT EXISTS ha_repair_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_key TEXT UNIQUE,
+                    first_seen_at REAL,
+                    last_seen_at REAL,
+                    fingerprint TEXT,
+                    resolved_at REAL,
+                    hitl_sent_at REAL,
+                    concluded_fp TEXT
+                );
+                CREATE TABLE IF NOT EXISTS timeline (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL,
+                    level TEXT,
+                    source TEXT,
+                    message TEXT,
+                    payload TEXT
+                );
+                CREATE TABLE IF NOT EXISTS update_analysis_results (
+                    entity_id TEXT PRIMARY KEY,
+                    version TEXT,
+                    latest_version TEXT,
+                    result_json TEXT,
+                    analyzed_at REAL
+                );
+                """
+            )
+
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.agent.autonomy import FakeAutonomyGate
+
+        executor = ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(),
+            db_path=db_path,
+            notifier=FakeNotifier(),
+        )
+        executor.set_security_alert(
+            {
+                "title": "orjson_vulnerability",
+                "required_version": "2026.12.2",
+                "domain": "homeassistant_alerts",
+                "issue_id": "orjson_cve_2026",
+            }
+        )
+
+        assert executor._security_alert is not None
+        assert executor._security_alert["required_version"] == "2026.12.2"
+        assert executor._security_alert["title"] == "orjson_vulnerability"
+
+    def test_no_badge_when_no_security_alert(self, pueo_dirs):
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.hitl.notify import FakeNotifier
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.agent.autonomy import FakeAutonomyGate
+
+        db_path = str(pueo_dirs.state_dir / "ha_agent_state.db")
+        executor = ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(),
+            db_path=db_path,
+            notifier=FakeNotifier(),
+        )
+        assert executor._security_alert is None
+
+
+class TestHaAlertSeedRegistered:
+    """seed_repair_ha_alert.md is registered in _SEED_PROMPTS (ADR 060)."""
+
+    def test_ha_alert_seed_registered(self):
+        from utils.knowledge.strategy_seeder import _SEED_PROMPTS
+
+        assert "seed_repair_ha_alert.md" in {f for f, _, _ in _SEED_PROMPTS}

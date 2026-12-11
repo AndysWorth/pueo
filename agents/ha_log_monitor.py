@@ -2292,7 +2292,48 @@ async def poll_for_updates(
     if _reconciled:
         log.info("poll_for_updates_reconciled", count=_reconciled)
 
+    _REFRESH_INTERVAL_S: float = 86400.0  # once per day
+    _REFRESH_TS_KEY = "update_check:last_refresh_ts"
+
     while True:
+        # Run ha refresh-updates once per day to clear the Supervisor's version cache.
+        # This surfaces security fixes shipped between normal HA update cycles (ADR 060).
+        _now_uc = time.time()
+        _last_refresh = 0.0
+        try:
+            import sqlite3 as _sqlite3_uc
+            import json as _json_uc
+
+            with _sqlite3_uc.connect(DB_PATH) as _conn_uc:
+                _row_uc = _conn_uc.execute(
+                    "SELECT value FROM user_prefs WHERE key = ?", (_REFRESH_TS_KEY,)
+                ).fetchone()
+                if _row_uc:
+                    _last_refresh = float(_json_uc.loads(_row_uc[0]))
+        except Exception:  # nosec B110
+            # Can't read timestamp → skip refresh this iteration (DB not ready).
+            _last_refresh = _now_uc
+        if _now_uc - _last_refresh >= _REFRESH_INTERVAL_S:
+            try:
+                from utils.ha.ssh_client import AsyncSSHClient as _ASC_uc
+
+                _ssh_uc: SSHClientProtocol = ssh_client or _ASC_uc(
+                    HA_HOST, HA_USER, SSH_KEY_PATH
+                )
+                await _ssh_uc.run("ha refresh-updates", check=False)
+                import sqlite3 as _sqlite3_uc2
+                import json as _json_uc2
+
+                with _sqlite3_uc2.connect(DB_PATH) as _conn_uc2:
+                    _conn_uc2.execute(
+                        "INSERT INTO user_prefs (key, value) VALUES (?, ?)"
+                        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (_REFRESH_TS_KEY, _json_uc2.dumps(_now_uc)),
+                    )
+                log.info("update_check_refreshed_versions")
+            except Exception:  # nosec B110
+                pass
+
         try:
             updates = await get_update_status(_client)
         except Exception as exc:
@@ -2851,6 +2892,119 @@ async def poll_for_repairs(
                     _spook_unsent_by_tkey.setdefault(_tkey_s, []).append(issue)
                     continue
                 # ── end Spook digest routing ──────────────────────────────────
+
+                # ── homeassistant_alerts version-required short-circuit (ADR 060) ─
+                # When an HA security alert asks for a newer Core version, bypass the
+                # LLM: run ha refresh-updates, wake update_check, and mark handled.
+                if issue.domain == "homeassistant_alerts":
+                    from utils.ha.alert_version import (
+                        parse_required_version as _parse_req_v,
+                        version_tuple as _vt,
+                    )
+
+                    _alert_placeholders = issue.data.get("translation_placeholders", {})
+                    _req_version = _parse_req_v(_alert_placeholders)
+                    if _req_version:
+                        # Fetch installed version to confirm update is actually needed.
+                        _installed_v: Optional[str] = None
+                        try:
+                            _ec_v, _out_v, _ = await _ssh.run(
+                                "ha core info --raw-json", check=False
+                            )
+                            if _ec_v == 0 and _out_v.strip():
+                                import json as _json_v
+
+                                _core_info_v = _json_v.loads(_out_v)
+                                _installed_v = _core_info_v.get("version")
+                        except Exception:  # nosec B110
+                            pass
+
+                        _needs_update = True
+                        if _installed_v:
+                            try:
+                                _needs_update = _vt(_installed_v) < _vt(_req_version)
+                            except Exception:  # nosec B110
+                                pass
+
+                        if _needs_update:
+                            # 1. Run ha refresh-updates to clear stale version cache.
+                            try:
+                                await _ssh.run("ha refresh-updates", check=False)
+                                log.info(
+                                    "ha_alert_refresh_updates_run",
+                                    issue_key=issue.issue_key,
+                                    required_version=_req_version,
+                                    installed_version=_installed_v,
+                                )
+                            except Exception:  # nosec B110
+                                pass
+
+                            # 2. Wake update_check so the new version appears promptly.
+                            try:
+                                from utils.agent.supervisor import (
+                                    get_supervisor_instance as _get_sv_a,
+                                )
+
+                                _sv_a = _get_sv_a()
+                                if _sv_a is not None:
+                                    _sv_a.wake("update_check")
+                            except Exception:  # nosec B110
+                                pass
+
+                            # 3. Persist security alert info for the update card badge.
+                            _alert_info = {
+                                "title": issue.translation_key
+                                or "homeassistant_alerts",
+                                "required_version": _req_version,
+                                "domain": issue.domain,
+                                "issue_id": issue.issue_id,
+                            }
+                            try:
+                                with _sqlite3.connect(db_path) as _conn_a:
+                                    import json as _json_a
+
+                                    _conn_a.execute(
+                                        "INSERT INTO user_prefs (key, value)"
+                                        " VALUES (?, ?)"
+                                        " ON CONFLICT(key) DO UPDATE"
+                                        " SET value = excluded.value",
+                                        (
+                                            "security_alert:core_update",
+                                            _json_a.dumps(_alert_info),
+                                        ),
+                                    )
+                            except Exception:  # nosec B110
+                                pass
+
+                            # 4. Write a timeline row.
+                            try:
+                                from utils.core.timeline import write_timeline_event
+
+                                await asyncio.to_thread(
+                                    write_timeline_event,
+                                    "WARNING",
+                                    "repair_poll",
+                                    f"Security alert: "
+                                    f"{issue.translation_key or issue.issue_id}"
+                                    f" — requires Core ≥ {_req_version};"
+                                    f" ran refresh-updates, woke update_check",
+                                    {
+                                        "issue_key": issue.issue_key,
+                                        "required_version": _req_version,
+                                        "installed_version": _installed_v,
+                                    },
+                                )
+                            except Exception:  # nosec B110
+                                pass
+
+                            # 5. Mark alert handled (no actionable card from repair poll).
+                            from agents.ha_agent_advanced import (
+                                mark_repair_concluded as _mrc,
+                            )
+
+                            await asyncio.to_thread(_mrc, issue.issue_key, _issue_fp)
+                            continue
+                # ── end homeassistant_alerts short-circuit ────────────────────────
 
                 _backoff_key = f"repair_issue_backoff:{issue.issue_key}"
                 from utils.hitl.hitl_tracker import should_send_card as _ssc
