@@ -291,6 +291,174 @@ def find_any_post_update_pending(
         return None
 
 
+# ── Update in-flight tracking ─────────────────────────────────────────────────
+# Persisted in user_prefs during execute_core_update / execute_os_update so that
+# disk and host-health monitors can suppress false alarms during the image pull.
+# Key: "update:in_flight"
+# Value: JSON {"component": "core"|"os", "version": "...", "started_at": <ts>,
+#              "disk_before_gb": <float>, "min_disk_gb": <float>,
+#              "completed_at": <ts or null>}
+
+_UPDATE_IN_FLIGHT_KEY = "update:in_flight"
+_UPDATE_IN_FLIGHT_SETTLE_SECONDS = (
+    600  # keep active window open 10 min after completion
+)
+_UPDATE_IN_FLIGHT_MAX_TTL_SECONDS = 7200  # 2-h safety timeout for hung updates
+_SUPERVISOR_DISK_FLOOR_GB = 1.0  # HA Supervisor's hard floor for all operations
+
+
+def set_update_in_flight(
+    component: str, version: str, disk_before_gb: float, db_path: Optional[str] = None
+) -> None:
+    """Record that an update execution is about to start; opens the in-flight window."""
+    _db = db_path or DB_PATH
+    value = json.dumps(
+        {
+            "component": component,
+            "version": version,
+            "started_at": time.time(),
+            "disk_before_gb": disk_before_gb,
+            "min_disk_gb": disk_before_gb,
+            "completed_at": None,
+        }
+    )
+    try:
+        with sqlite3.connect(_db) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO user_prefs (key, value) VALUES (?, ?)",
+                (_UPDATE_IN_FLIGHT_KEY, value),
+            )
+    except Exception:  # nosec B110
+        pass
+
+
+def mark_update_in_flight_complete(db_path: Optional[str] = None) -> None:
+    """Record completion time; in-flight window stays open for the settle period."""
+    _db = db_path or DB_PATH
+    try:
+        with sqlite3.connect(_db) as conn:
+            row = conn.execute(
+                "SELECT value FROM user_prefs WHERE key = ?",
+                (_UPDATE_IN_FLIGHT_KEY,),
+            ).fetchone()
+            if not row:
+                return
+            data = json.loads(row[0])
+            data["completed_at"] = time.time()
+            conn.execute(
+                "INSERT OR REPLACE INTO user_prefs (key, value) VALUES (?, ?)",
+                (_UPDATE_IN_FLIGHT_KEY, json.dumps(data)),
+            )
+    except Exception:  # nosec B110
+        pass
+
+
+def update_min_disk_in_flight(disk_gb: float, db_path: Optional[str] = None) -> None:
+    """Record a new minimum disk reading during the in-flight window."""
+    _db = db_path or DB_PATH
+    try:
+        with sqlite3.connect(_db) as conn:
+            row = conn.execute(
+                "SELECT value FROM user_prefs WHERE key = ?",
+                (_UPDATE_IN_FLIGHT_KEY,),
+            ).fetchone()
+            if not row:
+                return
+            data = json.loads(row[0])
+            if disk_gb < data.get("min_disk_gb", disk_gb):
+                data["min_disk_gb"] = disk_gb
+                conn.execute(
+                    "INSERT OR REPLACE INTO user_prefs (key, value) VALUES (?, ?)",
+                    (_UPDATE_IN_FLIGHT_KEY, json.dumps(data)),
+                )
+    except Exception:  # nosec B110
+        pass
+
+
+def get_update_in_flight(db_path: Optional[str] = None) -> Optional[dict]:
+    """Return the in-flight record if the active window is open, else None.
+
+    Active window: not yet completed, OR within settle period after completion.
+    Safety timeout at 2 h from start handles hung updates.
+    The row is kept indefinitely; callers can still read it via
+    get_recent_update_context even after the active window closes.
+    """
+    _db = db_path or DB_PATH
+    now = time.time()
+    try:
+        with sqlite3.connect(_db) as conn:
+            row = conn.execute(
+                "SELECT value FROM user_prefs WHERE key = ?",
+                (_UPDATE_IN_FLIGHT_KEY,),
+            ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row[0])
+        started_at = data.get("started_at", 0)
+        if now - started_at > _UPDATE_IN_FLIGHT_MAX_TTL_SECONDS:
+            return None  # safety timeout
+        completed_at = data.get("completed_at")
+        if completed_at is None:
+            return data  # still running
+        if now - completed_at < _UPDATE_IN_FLIGHT_SETTLE_SECONDS:
+            return data  # in settle window
+        return None
+    except Exception:  # nosec B110
+        return None
+
+
+def is_update_in_flight(db_path: Optional[str] = None) -> bool:
+    """Return True if an update execution window is currently active."""
+    return get_update_in_flight(db_path=db_path) is not None
+
+
+def get_recent_update_context(
+    hours: float = 24.0, db_path: Optional[str] = None
+) -> str:
+    """Return a one-line context string if an update completed within the last N hours.
+
+    Returns empty string if no recent update. Injected into initial_context for
+    disk-recovery and host-health investigations so the LLM knows a disk dip may
+    have been caused by an update image pull.
+    """
+    import datetime as _dt
+
+    _db = db_path or DB_PATH
+    now = time.time()
+    try:
+        with sqlite3.connect(_db) as conn:
+            row = conn.execute(
+                "SELECT value FROM user_prefs WHERE key = ?",
+                (_UPDATE_IN_FLIGHT_KEY,),
+            ).fetchone()
+        if not row:
+            return ""
+        data = json.loads(row[0])
+        completed_at = data.get("completed_at")
+        started_at = data.get("started_at", 0)
+        ref_ts = completed_at if completed_at is not None else started_at
+        if now - ref_ts > hours * 3600:
+            return ""
+        component = data.get("component", "?")
+        version = data.get("version", "?")
+        status = "completed" if completed_at else "in progress"
+        ts_str = _dt.datetime.fromtimestamp(ref_ts, _dt.timezone.utc).strftime(
+            "%Y-%m-%d %H:%M UTC"
+        )
+        line = f"Recent update ({status}): {component} \u2192 {version} at {ts_str}."
+        min_disk = data.get("min_disk_gb")
+        disk_before = data.get("disk_before_gb", 0.0)
+        if min_disk is not None and disk_before > 0 and disk_before - min_disk > 0.1:
+            line += (
+                f" Disk dipped to {min_disk:.1f} GB during the update"
+                f" (before: {disk_before:.1f} GB). This may explain recent disk or"
+                f" memory alerts."
+            )
+        return line
+    except Exception:  # nosec B110
+        return ""
+
+
 # ── Loop pause/resume during reboot ──────────────────────────────────────────
 _REBOOT_PAUSE_LOOPS = [
     "ha_log_monitor",
@@ -2712,6 +2880,7 @@ async def _send_post_update_card(
     advisor_regressions: Optional[list] = None,
     stage: str = "",
     error: str = "",
+    disk_dip_gb: Optional[float] = None,
 ) -> None:
     """Send an informational result card after an update attempt."""
     nid = notification_id or str(uuid.uuid4())
@@ -2756,6 +2925,11 @@ async def _send_post_update_card(
             f"Upgrade advisor regressions ({len(advisor_regressions)}): "
             + "; ".join(advisor_regressions[:3])
         )
+    if disk_dip_gb is not None:
+        body_lines.append(
+            f"Disk dipped to {disk_dip_gb:.1f} GB during the update"
+            f" (Supervisor floor: {_SUPERVISOR_DISK_FLOOR_GB:.1f} GB)."
+        )
     body = "\n".join(body_lines)
     payload: dict = {
         "notification_id": nid,
@@ -2782,6 +2956,8 @@ async def _send_post_update_card(
         }
     if advisor_regressions is not None:
         payload["advisor_regressions"] = advisor_regressions
+    if disk_dip_gb is not None:
+        payload["disk_dip_gb"] = round(disk_dip_gb, 2)
     log.info(
         "post_update_card_sent",
         component=update.component,
@@ -2868,6 +3044,7 @@ async def execute_core_update(
     )
 
     log.info("core_update_start", version=update.latest_version)
+    set_update_in_flight("core", update.latest_version, disk_free_gb or 0.0)
     _emit_step("Creating pre-update backup…")
     backup_slug = await execute_remote_backup(ssh_client=ssh_client)
     record_backup_slug(backup_slug)
@@ -2889,6 +3066,14 @@ async def execute_core_update(
         update.latest_version, ssh_client, timeout_seconds=_CORE_UPDATE_TIMEOUT
     )
     _update_completed_at = time.time() if success else None
+    mark_update_in_flight_complete()
+    _in_flight_rec = get_update_in_flight()
+    _disk_dip_gb: Optional[float] = None
+    if _in_flight_rec:
+        _dip_before = _in_flight_rec.get("disk_before_gb", 0.0)
+        _dip_min = _in_flight_rec.get("min_disk_gb", _dip_before)
+        if _dip_before > 0 and _dip_before - _dip_min > 0.2:
+            _disk_dip_gb = _dip_min
 
     config_check_output = ""
     log_triage_summary = ""
@@ -2966,6 +3151,7 @@ async def execute_core_update(
         log_triage_summary,
         self_check=self_check,
         advisor_regressions=advisor_regressions,
+        disk_dip_gb=_disk_dip_gb,
     )
 
     if not success:
@@ -2995,6 +3181,16 @@ async def execute_os_update(
     )
 
     log.info("os_update_start", version=update.latest_version)
+    _os_disk_before = 0.0
+    try:
+        from utils.disk.resource import get_resource_status as _grs
+
+        _rs = _grs()
+        if _rs is not None:
+            _os_disk_before = _rs.disk_free_gb
+    except Exception:  # nosec B110
+        pass
+    set_update_in_flight("os", update.latest_version, _os_disk_before)
     _emit_step("Creating pre-update backup…")
     backup_slug = await execute_remote_backup(ssh_client=ssh_client)
     record_backup_slug(backup_slug)
@@ -3029,6 +3225,15 @@ async def execute_os_update(
     finally:
         _resume_loops_after_reboot()
 
+    mark_update_in_flight_complete()
+    _os_in_flight = get_update_in_flight()
+    _os_disk_dip_gb: Optional[float] = None
+    if _os_in_flight:
+        _os_dip_before = _os_in_flight.get("disk_before_gb", 0.0)
+        _os_dip_min = _os_in_flight.get("min_disk_gb", _os_dip_before)
+        if _os_dip_before > 0 and _os_dip_before - _os_dip_min > 0.2:
+            _os_disk_dip_gb = _os_dip_min
+
     if success:
         _emit_step("HA is back online")
         set_reboot_pending_after_update(True)
@@ -3039,10 +3244,14 @@ async def execute_os_update(
             "Pueo will reboot automatically once the repair notification appears "
             "— no further approval needed."
         )
-        await _send_post_update_card(update, notifier, True, "", _os_reboot_note)
+        await _send_post_update_card(
+            update, notifier, True, "", _os_reboot_note, disk_dip_gb=_os_disk_dip_gb
+        )
     else:
         _emit_step("OS update timed out — check HA UI")
-        await _send_post_update_card(update, notifier, False, "", "")
+        await _send_post_update_card(
+            update, notifier, False, "", "", disk_dip_gb=_os_disk_dip_gb
+        )
         log.warning(
             "os_update_timed_out",
             version=update.latest_version,

@@ -15216,3 +15216,353 @@ class TestFinishUpdateAnalysisOSOrdering:
             not executor._pending_auto_apply
         ), "auto-apply must be blocked when OS update is pending"
         assert notifier.send.called, "card must be sent instead"
+
+
+# ---------------------------------------------------------------------------
+# Update in-flight tracking helpers  (#1404)
+# ---------------------------------------------------------------------------
+
+
+def _make_prefs_db(tmp_path, name="prefs_test.db"):
+    """Create a minimal DB with both hitl_suppression and user_prefs tables."""
+    import sqlite3 as _sql
+    from pathlib import Path as _P
+
+    db_path = str(_P(tmp_path) / name)
+    with _sql.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS hitl_suppression (
+                card_key TEXT PRIMARY KEY,
+                card_type TEXT DEFAULT '',
+                description TEXT DEFAULT '',
+                first_sent_at REAL DEFAULT 0,
+                last_sent_at REAL DEFAULT 0,
+                send_count INTEGER DEFAULT 1,
+                known_issue INTEGER DEFAULT 0,
+                known_issue_note TEXT DEFAULT '',
+                last_action TEXT,
+                last_action_at REAL,
+                rejection_count INTEGER DEFAULT 0,
+                next_allowed_at REAL,
+                resolved_at REAL
+            );
+            CREATE TABLE IF NOT EXISTS user_prefs (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+            """
+        )
+    return db_path
+
+
+class TestUpdateInFlightHelpers:
+    """Unit tests for set/mark/update/get/is/clear update in-flight helpers."""
+
+    def test_set_and_is_in_flight(self, tmp_path):
+        from agents.ha_update_manager import (
+            is_update_in_flight,
+            set_update_in_flight,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        assert not is_update_in_flight(db_path=db)
+        set_update_in_flight("core", "2026.12.1", 4.3, db_path=db)
+        assert is_update_in_flight(db_path=db)
+
+    def test_mark_complete_stays_active_in_settle_window(self, tmp_path):
+        from agents.ha_update_manager import (
+            is_update_in_flight,
+            mark_update_in_flight_complete,
+            set_update_in_flight,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        set_update_in_flight("core", "2026.12.1", 4.3, db_path=db)
+        mark_update_in_flight_complete(db_path=db)
+        # Should still be active during settle window
+        assert is_update_in_flight(db_path=db)
+
+    def test_expires_after_settle_window(self, tmp_path):
+        import time
+        from unittest.mock import patch
+
+        from agents.ha_update_manager import (
+            _UPDATE_IN_FLIGHT_SETTLE_SECONDS,
+            get_update_in_flight,
+            mark_update_in_flight_complete,
+            set_update_in_flight,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        set_update_in_flight("core", "2026.12.1", 4.3, db_path=db)
+        mark_update_in_flight_complete(db_path=db)
+
+        # Advance time past settle window
+        future = time.time() + _UPDATE_IN_FLIGHT_SETTLE_SECONDS + 1
+        with patch("agents.ha_update_manager.time") as mock_time:
+            mock_time.time.return_value = future
+            result = get_update_in_flight(db_path=db)
+        assert result is None
+
+    def test_safety_timeout_clears_hung_update(self, tmp_path):
+        import time
+        from unittest.mock import patch
+
+        from agents.ha_update_manager import (
+            _UPDATE_IN_FLIGHT_MAX_TTL_SECONDS,
+            get_update_in_flight,
+            set_update_in_flight,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        set_update_in_flight("core", "2026.12.1", 4.3, db_path=db)
+
+        future = time.time() + _UPDATE_IN_FLIGHT_MAX_TTL_SECONDS + 1
+        with patch("agents.ha_update_manager.time") as mock_time:
+            mock_time.time.return_value = future
+            result = get_update_in_flight(db_path=db)
+        assert result is None
+
+    def test_update_min_disk_in_flight(self, tmp_path):
+        from agents.ha_update_manager import (
+            get_update_in_flight,
+            set_update_in_flight,
+            update_min_disk_in_flight,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        set_update_in_flight("core", "2026.12.1", 4.3, db_path=db)
+
+        # Dip below initial
+        update_min_disk_in_flight(2.1, db_path=db)
+        rec = get_update_in_flight(db_path=db)
+        assert rec is not None
+        assert rec["min_disk_gb"] == pytest.approx(2.1)
+
+        # Update that is higher than current min should be ignored
+        update_min_disk_in_flight(3.5, db_path=db)
+        rec2 = get_update_in_flight(db_path=db)
+        assert rec2["min_disk_gb"] == pytest.approx(2.1)
+
+    def test_get_recent_update_context_with_dip(self, tmp_path):
+        import time
+        from unittest.mock import patch
+
+        from agents.ha_update_manager import (
+            get_recent_update_context,
+            mark_update_in_flight_complete,
+            set_update_in_flight,
+            update_min_disk_in_flight,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        set_update_in_flight("core", "2026.12.1", 4.3, db_path=db)
+        update_min_disk_in_flight(1.7, db_path=db)
+        mark_update_in_flight_complete(db_path=db)
+
+        ctx = get_recent_update_context(hours=24.0, db_path=db)
+        assert "core" in ctx
+        assert "2026.12.1" in ctx
+        assert "1.7" in ctx
+        assert "4.3" in ctx
+
+    def test_get_recent_update_context_no_dip(self, tmp_path):
+        from agents.ha_update_manager import (
+            get_recent_update_context,
+            mark_update_in_flight_complete,
+            set_update_in_flight,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        set_update_in_flight("core", "2026.12.1", 4.3, db_path=db)
+        mark_update_in_flight_complete(db_path=db)
+
+        ctx = get_recent_update_context(hours=24.0, db_path=db)
+        assert "core" in ctx
+        assert "dipped" not in ctx
+
+    def test_get_recent_update_context_expired(self, tmp_path):
+        import time
+        from unittest.mock import patch
+
+        from agents.ha_update_manager import (
+            get_recent_update_context,
+            mark_update_in_flight_complete,
+            set_update_in_flight,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        set_update_in_flight("core", "2026.12.1", 4.3, db_path=db)
+        mark_update_in_flight_complete(db_path=db)
+
+        future = time.time() + 25 * 3600
+        with patch("agents.ha_update_manager.time") as mock_time:
+            mock_time.time.return_value = future
+            ctx = get_recent_update_context(hours=24.0, db_path=db)
+        assert ctx == ""
+
+    def test_no_row_returns_no_context(self, tmp_path):
+        from agents.ha_update_manager import get_recent_update_context
+
+        db = _make_prefs_db(tmp_path)
+        assert get_recent_update_context(hours=24.0, db_path=db) == ""
+
+
+class TestExecuteCoreUpdateSetsInFlight:
+    """execute_core_update must set in_flight before the backup."""
+
+    def test_in_flight_set_before_backup(self, tmp_path, monkeypatch):
+        """set_update_in_flight is called before execute_remote_backup."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, call, patch
+
+        db = _make_prefs_db(tmp_path)
+
+        import config as _cfg
+
+        monkeypatch.setattr(_cfg, "DB_PATH", db)
+
+        calls = []
+
+        async def _fake_backup(**kw):
+            calls.append("backup")
+            return "slug123"
+
+        async def _fake_offload(*a, **kw):
+            pass
+
+        with (
+            patch(
+                "agents.ha_update_manager.set_update_in_flight",
+                side_effect=lambda *a, **kw: calls.append("set_in_flight"),
+            ),
+            patch(
+                "agents.ha_update_manager.mark_update_in_flight_complete",
+                side_effect=lambda **kw: calls.append("mark_complete"),
+            ),
+            patch(
+                "agents.ha_update_manager.get_update_in_flight",
+                return_value=None,
+            ),
+            patch(
+                "agents.ha_agent_advanced.execute_remote_backup",
+                new=_fake_backup,
+            ),
+            patch(
+                "agents.ha_agent_advanced.record_backup_slug",
+            ),
+            patch(
+                "agents.ha_agent_advanced.offload_backup_to_local",
+                new=_fake_offload,
+            ),
+            patch(
+                "agents.ha_update_manager._send_update_command",
+                new=AsyncMock(return_value=""),
+            ),
+            patch(
+                "agents.ha_update_manager._send_post_update_card",
+                new=AsyncMock(),
+            ),
+        ):
+            from agents.ha_update_manager import execute_core_update
+            from utils.ha.ha_rest_client import UpdateStatus
+
+            update = UpdateStatus(
+                component="core",
+                entity_id="update.home_assistant_core_update",
+                installed_version="2026.12.0",
+                latest_version="2026.12.1",
+                update_available=True,
+                release_url=None,
+                release_summary=None,
+                in_progress=False,
+            )
+
+            async def _fake_poll(*a, **kw):
+                return True
+
+            from utils.ha.ssh_client import FakeSSHClient
+
+            asyncio.run(
+                execute_core_update(
+                    update=update,
+                    ssh_client=FakeSSHClient({}),
+                    notifier=MagicMock(send=AsyncMock()),
+                    gate=MagicMock(),
+                    _poll=_fake_poll,
+                )
+            )
+
+        # set_in_flight must come before backup
+        assert "set_in_flight" in calls
+        assert "backup" in calls
+        assert calls.index("set_in_flight") < calls.index("backup")
+        # mark_complete must come after backup
+        assert "mark_complete" in calls
+        assert calls.index("backup") < calls.index("mark_complete")
+
+
+class TestSendPostUpdateCardDipLine:
+    """_send_post_update_card includes disk_dip_gb line in body and payload."""
+
+    def test_dip_line_included_when_set(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        from agents.ha_update_manager import _send_post_update_card
+        from utils.ha.ha_rest_client import UpdateStatus
+
+        update = UpdateStatus(
+            component="core",
+            entity_id="update.home_assistant_core_update",
+            installed_version="2026.12.0",
+            latest_version="2026.12.1",
+            update_available=True,
+            release_url=None,
+            release_summary=None,
+            in_progress=False,
+        )
+
+        notifier = MagicMock()
+        notifier.send = AsyncMock()
+
+        asyncio.run(
+            _send_post_update_card(update, notifier, True, "", "", disk_dip_gb=1.7)
+        )
+
+        notifier.send.assert_called_once()
+        _, body, payload = notifier.send.call_args[0]
+        assert "1.7" in body
+        assert "dipped" in body.lower()
+        assert payload.get("disk_dip_gb") == pytest.approx(1.7)
+
+    def test_no_dip_line_when_none(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        from agents.ha_update_manager import _send_post_update_card
+        from utils.ha.ha_rest_client import UpdateStatus
+
+        update = UpdateStatus(
+            component="core",
+            entity_id="update.home_assistant_core_update",
+            installed_version="2026.12.0",
+            latest_version="2026.12.1",
+            update_available=True,
+            release_url=None,
+            release_summary=None,
+            in_progress=False,
+        )
+
+        notifier = MagicMock()
+        notifier.send = AsyncMock()
+
+        asyncio.run(
+            _send_post_update_card(update, notifier, True, "", "", disk_dip_gb=None)
+        )
+
+        notifier.send.assert_called_once()
+        _, body, payload = notifier.send.call_args[0]
+        assert "dipped" not in body.lower()
+        assert "disk_dip_gb" not in payload

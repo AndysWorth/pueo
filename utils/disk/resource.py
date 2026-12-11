@@ -380,6 +380,42 @@ class ResourcePoller:
                 threshold_gb=self._disk_critical_gb,
             )
 
+            # Suppress disk alerts during a known update window (image pull temporarily
+            # consumes several GB). Still alert if below the Supervisor's hard floor
+            # (1.0 GB) + 0.3 GB safety margin — the Supervisor will block ALL operations
+            # at that point regardless.
+            _supervisor_alert_floor = 1.3  # floor + margin
+            try:
+                from agents.ha_update_manager import (
+                    is_update_in_flight as _is_uif,
+                    update_min_disk_in_flight as _upd_min,
+                )
+
+                if (
+                    _is_uif(db_path=self._db_path)
+                    and status.disk_free_gb >= _supervisor_alert_floor
+                ):
+                    _upd_min(status.disk_free_gb, db_path=self._db_path)
+                    try:
+                        from utils.core.timeline import write_timeline_event
+
+                        write_timeline_event(
+                            "WARN",
+                            "resource",
+                            f"Disk dip during update: {status.disk_free_gb:.1f} GB free"
+                            f" (expected during image pull — monitoring suppressed)",
+                            {"disk_free_gb": status.disk_free_gb},
+                        )
+                    except Exception:  # nosec B110
+                        pass
+                    self._alerted.add("disk_critical")
+                    return
+                # Even during an update, track the minimum disk reached.
+                if _is_uif(db_path=self._db_path):
+                    _upd_min(status.disk_free_gb, db_path=self._db_path)
+            except Exception:  # nosec B110
+                pass
+
             # Run auto-safe recovery when first breaching CRITICAL, then retry if
             # disk stays critical beyond the cooldown window.
             cooldown_elapsed = (
@@ -404,17 +440,15 @@ class ResourcePoller:
                         _jnl_mb = _cfg.DISK_RECOVERY_JOURNAL_MAX_MB
                         _self = self
 
-                        _result_future: asyncio.Future = (
-                            asyncio.get_event_loop().create_future()
-                        )
-
+                        # Recovery, offload, and retention all run inside the work item
+                        # so the poll loop is never blocked waiting for them to complete.
                         async def _disk_recovery_coro(
                             inv_ctx: str = _inv_ctx,
                             rdr_days: int = _rdr_days,
                             jnl_mb: int = _jnl_mb,
                         ) -> None:
                             try:
-                                _s = await run_safe_disk_recovery(
+                                await run_safe_disk_recovery(
                                     ssh_client=_self._ssh,
                                     rest_client=_self._rest_client,
                                     recorder_keep_days=rdr_days,
@@ -425,11 +459,20 @@ class ResourcePoller:
                                     notifier=_self._notifier,
                                     db_path=_self._db_path or _cfg.DB_PATH,
                                 )
-                                if not _result_future.done():
-                                    _result_future.set_result(_s)
-                            except Exception as _exc:
-                                if not _result_future.done():
-                                    _result_future.set_exception(_exc)
+                            except Exception:  # nosec B110
+                                pass
+                            try:
+                                from agents import ha_agent_advanced as _adv
+
+                                await _adv.offload_pending_backups(
+                                    ssh_client=_self._ssh
+                                )
+                                await _adv.enforce_ha_retention(
+                                    ssh_client=_self._ssh,
+                                    force_critical=True,
+                                )
+                            except Exception:  # nosec B110
+                                pass
 
                         from utils.agent.work_queue import (
                             PRIORITY_HIGH,
@@ -449,43 +492,8 @@ class ResourcePoller:
                                     coro_factory=_disk_recovery_coro,
                                 )
                             )
-                            auto_summary = await _result_future
                         else:
-                            auto_summary = await run_safe_disk_recovery(
-                                ssh_client=self._ssh,
-                                rest_client=self._rest_client,
-                                recorder_keep_days=_rdr_days,
-                                journal_max_mb=_jnl_mb,
-                                llm_client=self._llm_client,
-                                knowledge_store=self._knowledge_store,
-                                initial_context=_inv_ctx,
-                                notifier=self._notifier,
-                                db_path=self._db_path or _cfg.DB_PATH,
-                            )
-                        # Offload pending backups and enforce retention with force_critical
-                        try:
-                            from agents import ha_agent_advanced as _adv
-
-                            await _adv.offload_pending_backups(ssh_client=self._ssh)
-                            await _adv.enforce_ha_retention(
-                                ssh_client=self._ssh,
-                                force_critical=True,
-                            )
-                        except Exception:  # nosec B110
-                            pass
-
-                        # Re-poll to find out whether recovery actually freed enough space.
-                        try:
-                            post = await poll_host_resources(
-                                self._ssh,
-                                self._disk_warn_gb,
-                                self._disk_critical_gb,
-                                self._mem_warn_mb,
-                            )
-                            disk_free_after_gb = post.disk_free_gb
-                            update_resource_status(post)
-                        except Exception:  # nosec B110
-                            pass
+                            await _disk_recovery_coro()
 
                     self._last_recovery_at = time.monotonic()
                 except Exception as _e:  # nosec B110
@@ -786,6 +794,34 @@ class ResourcePoller:
                     pass
             self._alerted.discard("disk_critical")
             if status.disk_warn:
+                if "disk_warn" not in self._alerted:
+                    # Suppress WARN during update window — same floor check as CRITICAL.
+                    try:
+                        from agents.ha_update_manager import (
+                            is_update_in_flight as _is_uif_w,
+                            update_min_disk_in_flight as _upd_min_w,
+                        )
+
+                        if (
+                            _is_uif_w(db_path=self._db_path)
+                            and status.disk_free_gb >= 1.3
+                        ):
+                            _upd_min_w(status.disk_free_gb, db_path=self._db_path)
+                            try:
+                                from utils.core.timeline import write_timeline_event
+
+                                write_timeline_event(
+                                    "INFO",
+                                    "resource",
+                                    f"Disk warn during update: {status.disk_free_gb:.1f} GB free"
+                                    f" (expected during image pull — monitoring suppressed)",
+                                    {"disk_free_gb": status.disk_free_gb},
+                                )
+                            except Exception:  # nosec B110
+                                pass
+                            self._alerted.add("disk_warn")
+                    except Exception:  # nosec B110
+                        pass
                 if "disk_warn" not in self._alerted:
                     import sqlite3 as _sqlite3
 
