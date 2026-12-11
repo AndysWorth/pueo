@@ -186,6 +186,10 @@ CREATE TABLE IF NOT EXISTS ha_repair_history (
 )
 """
 
+_USER_PREFS_DDL = """
+CREATE TABLE IF NOT EXISTS user_prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL)
+"""
+
 
 def _make_repair_db(tmp_path: Path) -> str:
     db_path = str(tmp_path / "repair_test.db")
@@ -1116,6 +1120,7 @@ def _make_digest_db(tmp_path: Path, *, with_sent_digest: bool = False) -> str:
     with sqlite3.connect(db_path) as conn:
         conn.execute(_HITL_DDL)
         conn.execute(_HA_REPAIR_DDL)
+        conn.execute(_USER_PREFS_DDL)
         if with_sent_digest:
             now = time.time()
             conn.execute(
@@ -1156,6 +1161,7 @@ def _run_one_repair_poll(
     monkeypatch: Any,
     resolved_calls: list,
     verify_calls: list,
+    ssh_client: Any = None,
 ) -> None:
     """Run exactly one iteration of poll_for_repairs with the given issue list.
 
@@ -1191,6 +1197,11 @@ def _run_one_repair_poll(
     def _fake_record_seen(*a: Any, **kw: Any) -> None:
         pass
 
+    # Default SSH client returns a non-zero exit so version check fails safe.
+    if ssh_client is None:
+        ssh_client = MagicMock()
+        ssh_client.run = AsyncMock(return_value=(1, "", ""))
+
     with (
         mock.patch(
             "utils.agent.supervisor.supervised_sleep",
@@ -1220,6 +1231,10 @@ def _run_one_repair_poll(
             "agents.ha_log_monitor._run_spook_digest_investigation",
             new=AsyncMock(),
         ),
+        mock.patch(
+            "agents.ha_log_monitor._ha_recently_started",
+            return_value=False,
+        ),
     ):
         from utils.hitl.notify import FakeNotifier
 
@@ -1232,6 +1247,7 @@ def _run_one_repair_poll(
                     ha_rest_client=MagicMock(),
                     notifier=FakeNotifier(),
                     db_path=db_path,
+                    ssh_client=ssh_client,
                 )
             )
         except asyncio.CancelledError:
@@ -1270,6 +1286,12 @@ class TestSpookDigestDedup:
     def test_digest_resolved_when_issues_gone(self, tmp_path, pueo_dirs):
         """When no Spook issues exist, a previously-sent digest must be resolved."""
         db_path = _make_digest_db(tmp_path, with_sent_digest=True)
+        # Satisfy the two-poll rule: seed first-absent timestamp 31 min ago.
+        with sqlite3.connect(db_path) as _conn:
+            _conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("repair_gone:spook/digest:empty_areas", str(time.time() - 1860)),
+            )
         resolved: list = []
         verify: list = []
 
@@ -1985,3 +2007,281 @@ class TestCheckRepairAlreadySentConclusion:
                 ("reboot_required", new_uuid),
             ).fetchone()
         assert tkey_row is not None  # would be deduped
+
+
+# ---------------------------------------------------------------------------
+# Repair reconciliation — two-poll rule + settle window (issue #1402)
+# ---------------------------------------------------------------------------
+
+
+def _make_history_db(
+    tmp_path: Path,
+    *,
+    issue_key: str = "some_domain/issue-1",
+    translation_key: str = "some_tkey",
+    hitl_sent_seconds_ago: float = 3600.0,
+) -> str:
+    """Create a test DB with one open (sent, unresolved) repair history row."""
+    db_path = str(tmp_path / "repair_hist.db")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(_HA_REPAIR_DDL)
+        conn.execute(_USER_PREFS_DDL)
+        now = time.time()
+        conn.execute(
+            "INSERT INTO ha_repair_history"
+            " (issue_key, translation_key, first_seen_at, hitl_sent_at)"
+            " VALUES (?, ?, ?, ?)",
+            (
+                issue_key,
+                translation_key,
+                now - hitl_sent_seconds_ago,
+                now - hitl_sent_seconds_ago,
+            ),
+        )
+    return db_path
+
+
+def _run_reconcile_poll(
+    db_path: str,
+    active_issue_keys: list,
+    *,
+    recently_started: bool = False,
+    ssh_run_result: tuple = (0, '{"version": "2026.12.2"}', ""),
+) -> tuple:
+    """Run one poll_for_repairs iteration and return (resolved_calls, verify_calls).
+
+    active_issue_keys is the set of issue_key strings that HA currently reports
+    as live (they appear in the repairs list).  All others trigger reconciliation.
+    """
+    resolved_calls: list = []
+    verify_calls: list = []
+
+    _sleep_count = [0]
+
+    async def _fake_sleep(*a: Any, **kw: Any) -> None:
+        _sleep_count[0] += 1
+        if _sleep_count[0] > 1:
+            raise asyncio.CancelledError()
+
+    # Build minimal MagicMock issues so they pass domain/key checks.
+    fake_issues = []
+    for _ik in active_issue_keys:
+        _iss = MagicMock()
+        _iss.issue_key = _ik
+        _iss.domain = _ik.split("/")[0]
+        _iss.translation_key = None
+        _iss.severity = "warning"
+        _iss.breaks_in_ha_version = None
+        _iss.data = {}
+        fake_issues.append(_iss)
+
+    async def _fake_get_issues(_client: Any) -> list:
+        return fake_issues
+
+    def _fake_mark_resolved(key: str) -> None:
+        resolved_calls.append(key)
+        with sqlite3.connect(db_path) as _c:
+            _c.execute(
+                "UPDATE ha_repair_history SET resolved_at = ? WHERE issue_key = ?",
+                (time.time(), key),
+            )
+
+    def _fake_resolve_session(key: str, verification: str, by: str, **kw: Any) -> None:
+        verify_calls.append(key)
+
+    fake_ssh = MagicMock()
+    fake_ssh.run = AsyncMock(return_value=ssh_run_result)
+
+    with (
+        mock.patch("utils.agent.supervisor.supervised_sleep", side_effect=_fake_sleep),
+        mock.patch(
+            "utils.ha.ha_rest_client.get_ha_repair_issues",
+            side_effect=_fake_get_issues,
+        ),
+        mock.patch(
+            "agents.ha_agent_advanced.mark_repair_resolved",
+            side_effect=_fake_mark_resolved,
+        ),
+        mock.patch(
+            "agents.ha_agent_advanced.resolve_session_outcome",
+            side_effect=_fake_resolve_session,
+        ),
+        mock.patch(
+            "agents.ha_agent_advanced.record_repair_seen",
+            side_effect=lambda *a, **kw: None,
+        ),
+        mock.patch("utils.agent.work_queue.get_work_queue_or_none", return_value=None),
+        mock.patch(
+            "agents.ha_log_monitor._run_spook_digest_investigation", new=AsyncMock()
+        ),
+        mock.patch(
+            "agents.ha_log_monitor._ha_recently_started",
+            return_value=recently_started,
+        ),
+    ):
+        from utils.hitl.notify import FakeNotifier
+
+        try:
+            asyncio.run(
+                __import__(
+                    "agents.ha_log_monitor", fromlist=["poll_for_repairs"]
+                ).poll_for_repairs(
+                    ha_ws_client=MagicMock(),
+                    ha_rest_client=MagicMock(),
+                    notifier=FakeNotifier(),
+                    db_path=db_path,
+                    ssh_client=fake_ssh,
+                )
+            )
+        except asyncio.CancelledError:
+            pass
+
+    return resolved_calls, verify_calls
+
+
+class TestRepairReconcileTwoPoll:
+    """Two-poll rule and settle-window guard for repair reconciliation (ADR 008 / #1402)."""
+
+    def test_settle_window_skips_reconciliation(self, tmp_path, pueo_dirs):
+        """No resolution during the HA-start settle window, even with 31 min absence."""
+        db_path = _make_history_db(tmp_path)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("repair_gone:some_domain/issue-1", str(time.time() - 1860)),
+            )
+
+        resolved, _ = _run_reconcile_poll(db_path, [], recently_started=True)
+
+        assert resolved == [], "must not resolve inside the HA-start settle window"
+
+    def test_first_absence_sets_gone_timestamp(self, tmp_path, pueo_dirs):
+        """First poll without the issue writes repair_gone to user_prefs; no resolution."""
+        db_path = _make_history_db(tmp_path)
+
+        resolved, _ = _run_reconcile_poll(db_path, [], recently_started=False)
+
+        assert resolved == [], "must not resolve on first absence"
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT value FROM user_prefs"
+                " WHERE key = 'repair_gone:some_domain/issue-1'"
+            ).fetchone()
+        assert row is not None, "repair_gone timestamp must be written on first absence"
+
+    def test_second_poll_before_30_min_no_resolution(self, tmp_path, pueo_dirs):
+        """No resolution when first_absent was < 30 min ago."""
+        db_path = _make_history_db(tmp_path)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("repair_gone:some_domain/issue-1", str(time.time() - 1500)),  # 25 min
+            )
+
+        resolved, _ = _run_reconcile_poll(db_path, [], recently_started=False)
+
+        assert resolved == [], "must not resolve before REPAIR_GONE_MIN_SECONDS"
+
+    def test_second_poll_after_30_min_resolves(self, tmp_path, pueo_dirs):
+        """Resolution after ≥ 30 min of continuous absence and HA not recently started."""
+        db_path = _make_history_db(tmp_path)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("repair_gone:some_domain/issue-1", str(time.time() - 1860)),  # 31 min
+            )
+
+        resolved, _ = _run_reconcile_poll(db_path, [], recently_started=False)
+
+        assert "some_domain/issue-1" in resolved
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM user_prefs WHERE key = 'repair_gone:some_domain/issue-1'"
+            ).fetchone()
+        assert row is None, "repair_gone must be cleared after resolution"
+
+    def test_issue_reappearance_clears_gone_timestamp(self, tmp_path, pueo_dirs):
+        """When the issue reappears in HA's list its repair_gone entry is cleared."""
+        db_path = _make_history_db(tmp_path)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("repair_gone:some_domain/issue-1", str(time.time() - 600)),  # 10 min
+            )
+
+        resolved, _ = _run_reconcile_poll(
+            db_path,
+            ["some_domain/issue-1"],  # issue is live again
+            recently_started=False,
+        )
+
+        assert resolved == [], "no resolution — issue is still live"
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM user_prefs WHERE key = 'repair_gone:some_domain/issue-1'"
+            ).fetchone()
+        assert row is None, "repair_gone must be cleared when issue reappears"
+
+    def test_ha_alert_installed_less_than_required_blocks_resolution(
+        self, tmp_path, pueo_dirs
+    ):
+        """homeassistant_alerts issue is not resolved when installed < required version."""
+        import json
+
+        db_path = _make_history_db(
+            tmp_path,
+            issue_key="homeassistant_alerts/orjson",
+            translation_key="orjson",
+        )
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("repair_gone:homeassistant_alerts/orjson", str(time.time() - 1860)),
+            )
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                (
+                    "security_alert:core_update",
+                    json.dumps({"required_version": "2026.12.2"}),
+                ),
+            )
+
+        resolved, _ = _run_reconcile_poll(
+            db_path,
+            [],
+            recently_started=False,
+            ssh_run_result=(0, '{"version": "2026.12.1"}', ""),  # installed < required
+        )
+
+        assert resolved == [], "must not resolve when installed < required version"
+
+    def test_ha_alert_installed_gte_required_resolves(self, tmp_path, pueo_dirs):
+        """homeassistant_alerts issue resolves when installed >= required version."""
+        import json
+
+        db_path = _make_history_db(
+            tmp_path,
+            issue_key="homeassistant_alerts/orjson",
+            translation_key="orjson",
+        )
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("repair_gone:homeassistant_alerts/orjson", str(time.time() - 1860)),
+            )
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                (
+                    "security_alert:core_update",
+                    json.dumps({"required_version": "2026.12.2"}),
+                ),
+            )
+
+        resolved, _ = _run_reconcile_poll(
+            db_path,
+            [],
+            recently_started=False,
+            ssh_run_result=(0, '{"version": "2026.12.2"}', ""),  # installed == required
+        )
+
+        assert "homeassistant_alerts/orjson" in resolved

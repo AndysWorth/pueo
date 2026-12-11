@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 import config as _config
 from config import (
     DB_PATH,
+    DEVICE_AVAILABILITY_RESTART_SETTLE_MINUTES,
     HA_API_PORT,
     HA_API_TOKEN,
     HA_DISK_CRITICAL_GB,
@@ -2055,6 +2056,12 @@ def _external_update_message(
 # update restart, so a brief disappearance never triggers a false external resolution.
 UPDATE_GONE_MIN_SECONDS = 900.0
 
+# Minimum continuous absence before a repair issue is treated as externally resolved.
+# 30 min satisfies the ADR 008 two-poll confirmation rule; a brief restart flap
+# (seconds) never triggers a false resolution.  Stored in user_prefs as
+# ``repair_gone:<issue_key>`` → first-absent unix timestamp.
+REPAIR_GONE_MIN_SECONDS = 1800.0
+
 # How long after Pueo auto-applies an update a sibling entity's disappearance is
 # attributed to Pueo rather than to an external action.  Two full fallback poll
 # intervals (2 × 60 min) gives comfortable headroom for the two-poll confirmation
@@ -3496,6 +3503,8 @@ async def poll_for_repairs(
         # ── end Spook digest dispatch ─────────────────────────────────────────
 
         # Reconcile: mark resolved any previously-sent repairs no longer in HA's list.
+        # ADR 008 two-poll rule: require ≥ REPAIR_GONE_MIN_SECONDS of continuous
+        # absence, plus a settle-window guard so a restart flap never fires.
         import sqlite3 as _sqlite3
 
         def _fetch_open_repair_rows() -> list:
@@ -3505,9 +3514,132 @@ async def poll_for_repairs(
                     " WHERE hitl_sent_at IS NOT NULL AND resolved_at IS NULL",
                 ).fetchall()
 
-        open_rows = await asyncio.to_thread(_fetch_open_repair_rows)
-        for issue_key, translation_key in open_rows:
-            if issue_key not in active_keys:
+        def _load_repair_gone(issue_key: str) -> Optional[float]:
+            with _sqlite3.connect(db_path) as _conn:
+                _row = _conn.execute(
+                    "SELECT value FROM user_prefs WHERE key = ?",
+                    (f"repair_gone:{issue_key}",),
+                ).fetchone()
+            return float(_row[0]) if _row else None
+
+        def _set_repair_gone(issue_key: str) -> None:
+            with _sqlite3.connect(db_path) as _conn:
+                _conn.execute(
+                    "INSERT INTO user_prefs (key, value) VALUES (?, ?)"
+                    " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"repair_gone:{issue_key}", str(time.time())),
+                )
+                _conn.commit()
+
+        def _clear_repair_gone(issue_key: str) -> None:
+            with _sqlite3.connect(db_path) as _conn:
+                _conn.execute(
+                    "DELETE FROM user_prefs WHERE key = ?",
+                    (f"repair_gone:{issue_key}",),
+                )
+                _conn.commit()
+
+        def _clear_gone_for_active() -> None:
+            # Remove stale repair_gone entries for issues that reappeared in HA.
+            with _sqlite3.connect(db_path) as _conn:
+                _gone_rows = _conn.execute(
+                    "SELECT key FROM user_prefs WHERE key LIKE 'repair_gone:%'"
+                ).fetchall()
+                _to_del = [
+                    _k
+                    for (_k,) in _gone_rows
+                    if _k[len("repair_gone:") :] in active_keys
+                ]
+                for _k in _to_del:
+                    _conn.execute("DELETE FROM user_prefs WHERE key = ?", (_k,))
+                if _to_del:
+                    _conn.commit()
+
+        # Skip during settle window — repairs list is unreliable right after a restart.
+        _settle_s = DEVICE_AVAILABILITY_RESTART_SETTLE_MINUTES * 60
+        _in_settle = await asyncio.to_thread(_ha_recently_started, _settle_s)
+        if _in_settle:
+            log.info("repair_reconcile_skipped_settle_window")
+        else:
+            # Clear two-poll timestamps for issues that reappeared in HA's list.
+            await asyncio.to_thread(_clear_gone_for_active)
+
+            # Cache installed Core version lazily (SSH call, at most once per cycle).
+            _installed_core_v_cache: list = [False, None]  # [fetched, value]
+
+            async def _get_installed_core_version() -> Optional[str]:
+                if _installed_core_v_cache[0]:
+                    return _installed_core_v_cache[1]
+                _installed_core_v_cache[0] = True
+                try:
+                    _ec_c, _out_c, _ = await _ssh.run(
+                        "ha core info --raw-json", check=False
+                    )
+                    if _ec_c == 0 and _out_c.strip():
+                        import json as _json_c
+
+                        _installed_core_v_cache[1] = _json_c.loads(_out_c).get(
+                            "version"
+                        )
+                except Exception:  # nosec B110
+                    pass
+                return _installed_core_v_cache[1]
+
+            open_rows = await asyncio.to_thread(_fetch_open_repair_rows)
+            for issue_key, translation_key in open_rows:
+                if issue_key in active_keys:
+                    continue
+
+                # Two-poll rule: record first absence; resolve only after REPAIR_GONE_MIN_SECONDS.
+                _first_absent = await asyncio.to_thread(_load_repair_gone, issue_key)
+                if _first_absent is None:
+                    await asyncio.to_thread(_set_repair_gone, issue_key)
+                    log.info("repair_gone_first_detection", issue_key=issue_key)
+                    continue
+
+                _elapsed = time.time() - _first_absent
+                if _elapsed < REPAIR_GONE_MIN_SECONDS or await asyncio.to_thread(
+                    _ha_recently_started, REPAIR_GONE_MIN_SECONDS
+                ):
+                    log.debug(
+                        "repair_gone_wait",
+                        issue_key=issue_key,
+                        elapsed_s=round(_elapsed, 1),
+                    )
+                    continue
+
+                # homeassistant_alerts: also require installed Core ≥ required version.
+                if issue_key.startswith("homeassistant_alerts/"):
+                    try:
+                        with _sqlite3.connect(db_path) as _conn_a:
+                            import json as _json_a
+
+                            _alert_row = _conn_a.execute(
+                                "SELECT value FROM user_prefs"
+                                " WHERE key = 'security_alert:core_update'",
+                            ).fetchone()
+                        if _alert_row:
+                            _alert_info = _json_a.loads(_alert_row[0])
+                            _req_v = _alert_info.get("required_version")
+                            if _req_v:
+                                from utils.ha.alert_version import (
+                                    version_tuple as _vt_r,
+                                )
+
+                                _inst_v = await _get_installed_core_version()
+                                if _inst_v and _vt_r(_inst_v) < _vt_r(_req_v):
+                                    log.info(
+                                        "repair_reconcile_skipped_version_check",
+                                        issue_key=issue_key,
+                                        installed=_inst_v,
+                                        required=_req_v,
+                                    )
+                                    continue
+                    except Exception:  # nosec B110
+                        pass
+
+                # All guards passed — clear two-poll state and mark resolved.
+                await asyncio.to_thread(_clear_repair_gone, issue_key)
                 mark_repair_resolved(issue_key)
                 log.info("repair_resolved", issue_key=issue_key)
                 # Resolve session outcomes and runbook_usage rows by issue_key (subject_key).
