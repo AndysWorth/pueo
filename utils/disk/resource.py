@@ -526,7 +526,7 @@ class ResourcePoller:
                             await self._maybe_send_migrate_card()
                         return
 
-                auto_actions = []
+                auto_actions: list[dict] = []
                 if auto_summary:
                     for act in auto_summary.actions:
                         auto_actions.append(
