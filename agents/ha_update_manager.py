@@ -305,6 +305,8 @@ _UPDATE_IN_FLIGHT_SETTLE_SECONDS = (
 )
 _UPDATE_IN_FLIGHT_MAX_TTL_SECONDS = 7200  # 2-h safety timeout for hung updates
 _SUPERVISOR_DISK_FLOOR_GB = 1.0  # HA Supervisor's hard floor for all operations
+_DEFAULT_UPDATE_DIP_GB = 3.0  # conservative default when no dip history exists
+_EXECUTION_DISK_MARGIN_GB = 0.5  # margin above floor + dip for execution headroom
 
 
 def set_update_in_flight(
@@ -457,6 +459,44 @@ def get_recent_update_context(
         return line
     except Exception:  # nosec B110
         return ""
+
+
+def max_observed_update_dip_gb(db_path: Optional[str] = None) -> float:
+    """Return the largest disk dip seen on the last completed update, in GB.
+
+    Reads the persisted update:in_flight user_prefs row (kept indefinitely after
+    the active window closes) to derive disk_before - min_disk for the most recent
+    completed update.  Returns 0.0 when no history is available.
+    """
+    _db = db_path or DB_PATH
+    try:
+        with sqlite3.connect(_db) as conn:
+            row = conn.execute(
+                "SELECT value FROM user_prefs WHERE key = ?",
+                (_UPDATE_IN_FLIGHT_KEY,),
+            ).fetchone()
+        if not row:
+            return 0.0
+        data = json.loads(row[0])
+        if data.get("completed_at") is None:
+            return 0.0  # still in progress or never completed
+        disk_before = data.get("disk_before_gb", 0.0)
+        min_disk = data.get("min_disk_gb", disk_before)
+        return max(0.0, disk_before - min_disk)
+    except Exception:  # nosec B110
+        return 0.0
+
+
+def required_update_headroom_gb(db_path: Optional[str] = None) -> float:
+    """Minimum free disk (GB) required before a Core or OS update is safe to execute.
+
+    = Supervisor floor (1.0 GB) + max(observed dip, default dip) + execution margin.
+    Used by run_update_preflight (card-time), the card-time warning in
+    tool_executor._finish_update_analysis, and run_execution_disk_preflight
+    (execution-time) so all three check the same threshold.
+    """
+    dip = max(max_observed_update_dip_gb(db_path), _DEFAULT_UPDATE_DIP_GB)
+    return _SUPERVISOR_DISK_FLOOR_GB + dip + _EXECUTION_DISK_MARGIN_GB
 
 
 # ── Loop pause/resume during reboot ──────────────────────────────────────────
@@ -835,7 +875,7 @@ class UpdatePreflight:
     disk_before_gb: float
     disk_after_gb: float
     backups_purged_count: int
-    disk_ok: bool  # True when disk_after_gb >= HA_DISK_WARN_GB + 1.5
+    disk_ok: bool  # True when disk_after_gb >= required_update_headroom_gb()
     supervisor_status: str  # "current" | "update_available" | "unknown"
     problems: list = field(default_factory=list)
 
@@ -861,8 +901,132 @@ class UpdateExecResult:
     error: str = ""
 
 
-# Extra disk headroom required beyond HA_DISK_WARN_GB before an update is considered safe.
-_PREFLIGHT_DISK_BUFFER_GB = 1.5
+# _PREFLIGHT_DISK_BUFFER_GB removed — use required_update_headroom_gb() for the unified threshold.
+
+
+@dataclass
+class ExecutionDiskPreflight:
+    """Result of an execution-time disk preflight check."""
+
+    ok: bool  # True when disk_after_gb >= required_update_headroom_gb()
+    disk_before_gb: float
+    disk_after_gb: float
+    headroom_required_gb: float
+    retention_purged: int  # offloaded HA backups deleted by enforce_ha_retention
+    supervisor_repair_ran: bool
+    message: str  # human-readable reason when ok=False, else empty
+
+
+async def run_execution_disk_preflight(
+    ssh_client: SSHClientProtocol,
+    db_path: Optional[str] = None,
+) -> "ExecutionDiskPreflight":
+    """Execution-time preflight: ensure enough disk before the update backup.
+
+    1. Check free disk >= required_update_headroom_gb().
+    2. If short, run safe cleanup pre-approved by the user update card approval:
+       a. enforce_ha_retention() -- delete confirmed-offloaded backups from HA.
+       b. ha supervisor repair -- clears docker layer cache and stale images.
+    3. Re-poll disk.  Return ok=True if headroom is now sufficient; ok=False to abort.
+    """
+    from .ha_agent_advanced import enforce_ha_retention
+    from utils.disk.resource import get_resource_status, poll_host_resources
+
+    headroom = required_update_headroom_gb(db_path)
+
+    # Always fetch a fresh reading rather than trusting cached monitoring state.
+    # Zero-disk is impossible on a running HA host — treat it as a parse failure.
+    # On any error, fail open: an approved update must not be blocked by a monitoring gap.
+    _fail_open = ExecutionDiskPreflight(
+        ok=True,
+        disk_before_gb=0.0,
+        disk_after_gb=0.0,
+        headroom_required_gb=headroom,
+        retention_purged=0,
+        supervisor_repair_ran=False,
+        message="",
+    )
+    try:
+        status = await poll_host_resources(
+            ssh_client, HA_DISK_WARN_GB, HA_DISK_CRITICAL_GB, HA_MEM_WARN_MB
+        )
+        disk_before = status.disk_free_gb
+        if disk_before <= 0.0:
+            log.warning(
+                "execution_preflight_disk_zero", detail="treating as parse failure"
+            )
+            return _fail_open
+    except Exception as exc:
+        log.warning("execution_preflight_disk_poll_failed", error=str(exc))
+        return _fail_open
+
+    if disk_before >= headroom:
+        return ExecutionDiskPreflight(
+            ok=True,
+            disk_before_gb=disk_before,
+            disk_after_gb=disk_before,
+            headroom_required_gb=headroom,
+            retention_purged=0,
+            supervisor_repair_ran=False,
+            message="",
+        )
+
+    # Safe cleanup step 1: retain offloaded backups (pre-approved by update card).
+    purged = await enforce_ha_retention(ssh_client=ssh_client)
+
+    # Safe cleanup step 2: ha supervisor repair (pre-approved by update card).
+    supervisor_repair_ran = False
+    try:
+        await ssh_client.run("ha supervisor repair", check=False)
+        supervisor_repair_ran = True
+        log.info(
+            "execution_preflight_supervisor_repair",
+            context="pre-approved by update card approval",
+        )
+    except Exception as exc:
+        log.warning("execution_preflight_supervisor_repair_failed", error=str(exc))
+
+    # Re-poll to get a fresh reading after cleanup.
+    status = await poll_host_resources(
+        ssh_client, HA_DISK_WARN_GB, HA_DISK_CRITICAL_GB, HA_MEM_WARN_MB
+    )
+    disk_after = status.disk_free_gb
+    ok = disk_after >= headroom
+
+    if ok:
+        message = ""
+    else:
+        actions = []
+        if purged:
+            actions.append(f"deleted {purged} offloaded backup(s) from HA")
+        if supervisor_repair_ran:
+            actions.append("ran ha supervisor repair")
+        actions_str = ", ".join(actions) if actions else "no cleanup available"
+        message = (
+            f"Disk insufficient for update: {disk_after:.1f} GB free, "
+            f"{headroom:.1f} GB required (Supervisor floor 1.0 GB + "
+            f"expected image pull + 0.5 GB margin). "
+            f"Cleanup: {actions_str}. Free disk manually before retrying."
+        )
+
+    log.info(
+        "execution_preflight_complete",
+        ok=ok,
+        disk_before_gb=round(disk_before, 2),
+        disk_after_gb=round(disk_after, 2),
+        headroom_required_gb=round(headroom, 2),
+        retention_purged=purged,
+        supervisor_repair_ran=supervisor_repair_ran,
+    )
+    return ExecutionDiskPreflight(
+        ok=ok,
+        disk_before_gb=disk_before,
+        disk_after_gb=disk_after,
+        headroom_required_gb=headroom,
+        retention_purged=purged,
+        supervisor_repair_ran=supervisor_repair_ran,
+        message=message,
+    )
 
 
 async def run_update_preflight(
@@ -882,7 +1046,7 @@ async def run_update_preflight(
     from utils.disk.resource import get_resource_status, poll_host_resources
     from utils.ha.ssh_client import AsyncSSHClient
 
-    disk_threshold = HA_DISK_WARN_GB + _PREFLIGHT_DISK_BUFFER_GB
+    disk_threshold = required_update_headroom_gb()
 
     # --- Step 1: get current disk reading ---
     cached = get_resource_status()
@@ -3044,7 +3208,19 @@ async def execute_core_update(
     )
 
     log.info("core_update_start", version=update.latest_version)
-    set_update_in_flight("core", update.latest_version, disk_free_gb or 0.0)
+    _emit_step("Checking disk headroom before backup…")
+    _core_pf = await run_execution_disk_preflight(ssh_client)
+    if not _core_pf.ok:
+        log.warning(
+            "core_update_aborted_disk",
+            disk_free_gb=round(_core_pf.disk_after_gb, 2),
+            headroom_required_gb=round(_core_pf.headroom_required_gb, 2),
+        )
+        await _send_post_update_card(
+            update, notifier, False, _core_pf.message, "", stage="precondition"
+        )
+        return False
+    set_update_in_flight("core", update.latest_version, _core_pf.disk_after_gb)
     _emit_step("Creating pre-update backup…")
     backup_slug = await execute_remote_backup(ssh_client=ssh_client)
     record_backup_slug(backup_slug)
@@ -3181,16 +3357,19 @@ async def execute_os_update(
     )
 
     log.info("os_update_start", version=update.latest_version)
-    _os_disk_before = 0.0
-    try:
-        from utils.disk.resource import get_resource_status as _grs
-
-        _rs = _grs()
-        if _rs is not None:
-            _os_disk_before = _rs.disk_free_gb
-    except Exception:  # nosec B110
-        pass
-    set_update_in_flight("os", update.latest_version, _os_disk_before)
+    _emit_step("Checking disk headroom before backup…")
+    _os_pf = await run_execution_disk_preflight(ssh_client)
+    if not _os_pf.ok:
+        log.warning(
+            "os_update_aborted_disk",
+            disk_free_gb=round(_os_pf.disk_after_gb, 2),
+            headroom_required_gb=round(_os_pf.headroom_required_gb, 2),
+        )
+        await _send_post_update_card(
+            update, notifier, False, _os_pf.message, "", stage="precondition"
+        )
+        return False
+    set_update_in_flight("os", update.latest_version, _os_pf.disk_after_gb)
     _emit_step("Creating pre-update backup…")
     backup_slug = await execute_remote_backup(ssh_client=ssh_client)
     record_backup_slug(backup_slug)

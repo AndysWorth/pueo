@@ -8904,12 +8904,14 @@ class ToolExecutor:
         _rs = get_resource_status()
         disk_headroom_warning: Optional[str] = None
         if update.component in ("core", "os") and _rs is not None:
-            import config as _cfg
+            from agents.ha_update_manager import required_update_headroom_gb
 
-            if _rs.disk_free_gb < _cfg.HA_DISK_CRITICAL_GB + 1.0:
+            _headroom = required_update_headroom_gb()
+            if _rs.disk_free_gb < _headroom:
                 disk_headroom_warning = (
                     f"⚠️ Disk free is {_rs.disk_free_gb:.1f} GB — "
-                    "consider running disk recovery before approving."
+                    f"{_headroom:.1f} GB required for a safe update. "
+                    "Consider running disk recovery before approving."
                 )
                 body_parts.append(disk_headroom_warning)
 

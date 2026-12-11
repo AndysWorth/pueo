@@ -15566,3 +15566,411 @@ class TestSendPostUpdateCardDipLine:
         _, body, payload = notifier.send.call_args[0]
         assert "dipped" not in body.lower()
         assert "disk_dip_gb" not in payload
+
+
+# ── S4: execution-time disk preflight ─────────────────────────────────────────
+
+
+class TestMaxObservedUpdateDipGb:
+    """max_observed_update_dip_gb reads dip history from user_prefs."""
+
+    def test_no_history_returns_zero(self, tmp_path):
+        from agents.ha_update_manager import max_observed_update_dip_gb
+
+        db = _make_prefs_db(tmp_path)
+        assert max_observed_update_dip_gb(db_path=db) == 0.0
+
+    def test_completed_update_returns_dip(self, tmp_path):
+        import json
+        import sqlite3
+        import time
+
+        from agents.ha_update_manager import (
+            _UPDATE_IN_FLIGHT_KEY,
+            max_observed_update_dip_gb,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        value = json.dumps(
+            {
+                "component": "core",
+                "version": "2026.12.1",
+                "started_at": time.time() - 600,
+                "disk_before_gb": 4.3,
+                "min_disk_gb": 1.7,
+                "completed_at": time.time() - 60,
+            }
+        )
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                (_UPDATE_IN_FLIGHT_KEY, value),
+            )
+        assert max_observed_update_dip_gb(db_path=db) == pytest.approx(2.6, abs=1e-6)
+
+    def test_in_progress_update_returns_zero(self, tmp_path):
+        import json
+        import sqlite3
+        import time
+
+        from agents.ha_update_manager import (
+            _UPDATE_IN_FLIGHT_KEY,
+            max_observed_update_dip_gb,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        value = json.dumps(
+            {
+                "component": "core",
+                "version": "2026.12.1",
+                "started_at": time.time() - 60,
+                "disk_before_gb": 4.3,
+                "min_disk_gb": 2.5,
+                "completed_at": None,
+            }
+        )
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                (_UPDATE_IN_FLIGHT_KEY, value),
+            )
+        assert max_observed_update_dip_gb(db_path=db) == 0.0
+
+
+class TestRequiredUpdateHeadroomGb:
+    """required_update_headroom_gb returns correct threshold."""
+
+    def test_default_when_no_history(self, tmp_path):
+        from agents.ha_update_manager import (
+            _DEFAULT_UPDATE_DIP_GB,
+            _EXECUTION_DISK_MARGIN_GB,
+            _SUPERVISOR_DISK_FLOOR_GB,
+            required_update_headroom_gb,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        expected = (
+            _SUPERVISOR_DISK_FLOOR_GB
+            + _DEFAULT_UPDATE_DIP_GB
+            + _EXECUTION_DISK_MARGIN_GB
+        )
+        assert required_update_headroom_gb(db_path=db) == pytest.approx(expected)
+
+    def test_uses_observed_dip_when_larger_than_default(self, tmp_path):
+        import json
+        import sqlite3
+        import time
+
+        from agents.ha_update_manager import (
+            _EXECUTION_DISK_MARGIN_GB,
+            _SUPERVISOR_DISK_FLOOR_GB,
+            _UPDATE_IN_FLIGHT_KEY,
+            required_update_headroom_gb,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        value = json.dumps(
+            {
+                "component": "os",
+                "version": "15.2",
+                "started_at": time.time() - 600,
+                "disk_before_gb": 7.0,
+                "min_disk_gb": 2.0,
+                "completed_at": time.time() - 60,
+            }
+        )
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                (_UPDATE_IN_FLIGHT_KEY, value),
+            )
+        expected = _SUPERVISOR_DISK_FLOOR_GB + 5.0 + _EXECUTION_DISK_MARGIN_GB
+        assert required_update_headroom_gb(db_path=db) == pytest.approx(expected)
+
+    def test_uses_default_when_observed_dip_smaller(self, tmp_path):
+        import json
+        import sqlite3
+        import time
+
+        from agents.ha_update_manager import (
+            _DEFAULT_UPDATE_DIP_GB,
+            _EXECUTION_DISK_MARGIN_GB,
+            _SUPERVISOR_DISK_FLOOR_GB,
+            _UPDATE_IN_FLIGHT_KEY,
+            required_update_headroom_gb,
+        )
+
+        db = _make_prefs_db(tmp_path)
+        value = json.dumps(
+            {
+                "component": "core",
+                "version": "2026.12.1",
+                "started_at": time.time() - 600,
+                "disk_before_gb": 4.3,
+                "min_disk_gb": 3.8,
+                "completed_at": time.time() - 60,
+            }
+        )
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                (_UPDATE_IN_FLIGHT_KEY, value),
+            )
+        expected = (
+            _SUPERVISOR_DISK_FLOOR_GB
+            + _DEFAULT_UPDATE_DIP_GB
+            + _EXECUTION_DISK_MARGIN_GB
+        )
+        assert required_update_headroom_gb(db_path=db) == pytest.approx(expected)
+
+
+class TestRunExecutionDiskPreflight:
+    """run_execution_disk_preflight safe-cleanup flow."""
+
+    def _make_resource_status(self, disk_free_gb: float):
+        from utils.disk.resource import ResourceStatus
+
+        return ResourceStatus(
+            disk_free_gb=disk_free_gb,
+            disk_total_gb=10.0,
+            disk_used_gb=10.0 - disk_free_gb,
+            mem_available_mb=4000.0,
+            mem_total_mb=8000.0,
+            disk_warn=disk_free_gb < 2.0,
+            disk_critical=disk_free_gb < 1.5,
+            mem_warn=False,
+        )
+
+    def test_ok_when_sufficient_disk(self, tmp_path, monkeypatch):
+        """Returns ok=True immediately when disk is above threshold."""
+        import asyncio
+
+        from agents.ha_update_manager import (
+            required_update_headroom_gb,
+            run_execution_disk_preflight,
+        )
+        from utils.ha.ssh_client import FakeSSHClient
+
+        db = _make_prefs_db(tmp_path)
+        headroom = required_update_headroom_gb(db_path=db)
+        disk_free = headroom + 1.0
+
+        async def _fake_poll(ssh_c, *args, **kwargs):
+            return self._make_resource_status(disk_free)
+
+        monkeypatch.setattr("utils.disk.resource.poll_host_resources", _fake_poll)
+        called = []
+
+        async def _fake_retain(**_kw):
+            called.append("retain")
+            return 0
+
+        monkeypatch.setattr(
+            "agents.ha_agent_advanced.enforce_ha_retention", _fake_retain
+        )
+
+        ssh = FakeSSHClient()
+        result = asyncio.run(run_execution_disk_preflight(ssh, db_path=db))
+        assert result.ok is True
+        assert result.retention_purged == 0
+        assert result.supervisor_repair_ran is False
+        assert called == []
+
+    def test_cleanup_and_ok_after_sufficient_disk(self, tmp_path, monkeypatch):
+        """Runs cleanup; returns ok=True when disk after cleanup is sufficient."""
+        import asyncio
+
+        from agents.ha_update_manager import (
+            required_update_headroom_gb,
+            run_execution_disk_preflight,
+        )
+        from utils.ha.ssh_client import FakeSSHClient
+
+        db = _make_prefs_db(tmp_path)
+        headroom = required_update_headroom_gb(db_path=db)
+        disk_before = headroom - 1.0
+        disk_after = headroom + 0.5
+
+        # First call (initial read) returns low disk; second call (re-poll) returns ok.
+        poll_calls = []
+
+        async def _fake_poll(ssh_c, *args, **kwargs):
+            poll_calls.append(len(poll_calls) + 1)
+            disk = disk_before if len(poll_calls) == 1 else disk_after
+            return self._make_resource_status(disk)
+
+        monkeypatch.setattr("utils.disk.resource.poll_host_resources", _fake_poll)
+
+        async def _fake_retain(**_kw):
+            return 2
+
+        monkeypatch.setattr(
+            "agents.ha_agent_advanced.enforce_ha_retention", _fake_retain
+        )
+
+        ssh = FakeSSHClient()
+        result = asyncio.run(run_execution_disk_preflight(ssh, db_path=db))
+        assert result.ok is True
+        assert result.retention_purged == 2
+        assert result.supervisor_repair_ran is True
+        assert any("supervisor repair" in cmd for cmd in ssh.commands_run)
+        assert result.message == ""
+
+    def test_abort_when_still_low_after_cleanup(self, tmp_path, monkeypatch):
+        """Returns ok=False with message when disk remains low after cleanup."""
+        import asyncio
+
+        from agents.ha_update_manager import (
+            required_update_headroom_gb,
+            run_execution_disk_preflight,
+        )
+        from utils.ha.ssh_client import FakeSSHClient
+
+        db = _make_prefs_db(tmp_path)
+        headroom = required_update_headroom_gb(db_path=db)
+        disk_low = headroom - 1.5
+
+        async def _fake_poll(ssh_c, *args, **kwargs):
+            return self._make_resource_status(disk_low)
+
+        monkeypatch.setattr("utils.disk.resource.poll_host_resources", _fake_poll)
+
+        async def _fake_retain(**_kw):
+            return 0
+
+        monkeypatch.setattr(
+            "agents.ha_agent_advanced.enforce_ha_retention", _fake_retain
+        )
+
+        ssh = FakeSSHClient()
+        result = asyncio.run(run_execution_disk_preflight(ssh, db_path=db))
+        assert result.ok is False
+        assert "insufficient" in result.message.lower()
+        assert str(round(headroom, 1)) in result.message
+
+
+class TestExecuteCoreUpdateDiskPreflight:
+    """execute_core_update aborts before backup when preflight fails."""
+
+    def test_aborts_on_failed_preflight(self, tmp_path, monkeypatch):
+        """When preflight returns ok=False, no backup is taken and result is False."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        from agents.ha_update_manager import (
+            ExecutionDiskPreflight,
+            execute_core_update,
+            required_update_headroom_gb,
+        )
+        from utils.ha.ha_rest_client import UpdateStatus
+        from utils.ha.ssh_client import FakeSSHClient
+
+        db = _make_prefs_db(tmp_path)
+        headroom = required_update_headroom_gb(db_path=db)
+
+        pf_result = ExecutionDiskPreflight(
+            ok=False,
+            disk_before_gb=2.0,
+            disk_after_gb=2.0,
+            headroom_required_gb=headroom,
+            retention_purged=0,
+            supervisor_repair_ran=False,
+            message="Disk insufficient for update: 2.0 GB free, 4.5 GB required.",
+        )
+
+        async def _fake_preflight(ssh_c, **_kw):
+            return pf_result
+
+        monkeypatch.setattr(
+            "agents.ha_update_manager.run_execution_disk_preflight", _fake_preflight
+        )
+
+        update = UpdateStatus(
+            component="core",
+            entity_id="update.home_assistant_core_update",
+            installed_version="2026.12.1",
+            latest_version="2026.12.2",
+            update_available=True,
+            release_url=None,
+            release_summary=None,
+            in_progress=False,
+        )
+        notifier = MagicMock()
+        notifier.send = AsyncMock()
+        gate = MagicMock()
+
+        result = asyncio.run(
+            execute_core_update(update, FakeSSHClient(), notifier, gate)
+        )
+        assert result is False
+        notifier.send.assert_called_once()
+        _, body, payload = notifier.send.call_args[0]
+        assert "insufficient" in body.lower()
+
+    def test_proceeds_on_ok_preflight(self, tmp_path, monkeypatch):
+        """When preflight passes, the update proceeds to backup."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from agents.ha_update_manager import (
+            ExecutionDiskPreflight,
+            execute_core_update,
+        )
+        from utils.ha.ha_rest_client import UpdateStatus
+        from utils.ha.ssh_client import FakeSSHClient
+
+        pf_result = ExecutionDiskPreflight(
+            ok=True,
+            disk_before_gb=5.0,
+            disk_after_gb=5.0,
+            headroom_required_gb=4.5,
+            retention_purged=0,
+            supervisor_repair_ran=False,
+            message="",
+        )
+
+        async def _fake_preflight(ssh_c, **_kw):
+            return pf_result
+
+        monkeypatch.setattr(
+            "agents.ha_update_manager.run_execution_disk_preflight", _fake_preflight
+        )
+
+        backup_called = []
+
+        async def _ok_poll(*a, **kw):
+            return True
+
+        update = UpdateStatus(
+            component="core",
+            entity_id="update.home_assistant_core_update",
+            installed_version="2026.12.1",
+            latest_version="2026.12.2",
+            update_available=True,
+            release_url=None,
+            release_summary=None,
+            in_progress=False,
+        )
+        notifier = MagicMock()
+        notifier.send = AsyncMock()
+        gate = MagicMock()
+
+        with (
+            patch(
+                "agents.ha_agent_advanced.execute_remote_backup",
+                AsyncMock(
+                    side_effect=lambda **kw: backup_called.append(True) or "cafedead"
+                ),
+            ),
+            patch("agents.ha_agent_advanced.record_backup_slug"),
+            patch("agents.ha_agent_advanced.offload_backup_to_local", AsyncMock()),
+            patch("agents.ha_update_manager._send_post_update_card", AsyncMock()),
+            patch("agents.ha_update_manager.mark_update_in_flight_complete"),
+            patch("agents.ha_update_manager.get_update_in_flight", return_value=None),
+        ):
+            asyncio.run(
+                execute_core_update(
+                    update, FakeSSHClient(), notifier, gate, _poll=_ok_poll
+                )
+            )
+        assert backup_called == [True]
