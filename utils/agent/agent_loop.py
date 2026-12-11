@@ -394,6 +394,7 @@ def _fetch_memory_chunks(
     """
     import sqlite3
 
+    from utils.core.timefmt import format_age
     from utils.knowledge.knowledge_store import KnowledgeChunk
 
     if not db_path or not signature or ":" not in signature:
@@ -437,7 +438,11 @@ def _fetch_memory_chunks(
             continue
         seen_keys.add(key)
         content = row["content"] or ""
-        text = f"[{key}] {content}".strip()
+        age = format_age(row["ts"])
+        # The age lets the model discount facts a later fix may have superseded (#1412).
+        text = (
+            f"[{key}] ({'recorded ' + age if age else 'age unknown'}) {content}".strip()
+        )
         chunks.append(
             KnowledgeChunk(
                 text=text,
