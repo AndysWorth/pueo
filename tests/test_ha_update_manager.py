@@ -15755,10 +15755,10 @@ class TestRunExecutionDiskPreflight:
         headroom = required_update_headroom_gb(db_path=db)
         disk_free = headroom + 1.0
 
-        monkeypatch.setattr(
-            "utils.disk.resource.get_resource_status",
-            lambda: self._make_resource_status(disk_free),
-        )
+        async def _fake_poll(ssh_c, *args, **kwargs):
+            return self._make_resource_status(disk_free)
+
+        monkeypatch.setattr("utils.disk.resource.poll_host_resources", _fake_poll)
         called = []
 
         async def _fake_retain(**_kw):
@@ -15791,13 +15791,13 @@ class TestRunExecutionDiskPreflight:
         disk_before = headroom - 1.0
         disk_after = headroom + 0.5
 
-        monkeypatch.setattr(
-            "utils.disk.resource.get_resource_status",
-            lambda: self._make_resource_status(disk_before),
-        )
+        # First call (initial read) returns low disk; second call (re-poll) returns ok.
+        poll_calls = []
 
         async def _fake_poll(ssh_c, *args, **kwargs):
-            return self._make_resource_status(disk_after)
+            poll_calls.append(len(poll_calls) + 1)
+            disk = disk_before if len(poll_calls) == 1 else disk_after
+            return self._make_resource_status(disk)
 
         monkeypatch.setattr("utils.disk.resource.poll_host_resources", _fake_poll)
 
@@ -15829,11 +15829,6 @@ class TestRunExecutionDiskPreflight:
         db = _make_prefs_db(tmp_path)
         headroom = required_update_headroom_gb(db_path=db)
         disk_low = headroom - 1.5
-
-        monkeypatch.setattr(
-            "utils.disk.resource.get_resource_status",
-            lambda: self._make_resource_status(disk_low),
-        )
 
         async def _fake_poll(ssh_c, *args, **kwargs):
             return self._make_resource_status(disk_low)

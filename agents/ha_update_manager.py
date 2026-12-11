@@ -934,28 +934,31 @@ async def run_execution_disk_preflight(
 
     headroom = required_update_headroom_gb(db_path)
 
-    # Read the current cached disk status or fetch it via SSH.
-    # On failure, fail open: don't block an approved update due to a monitoring gap.
-    cached = get_resource_status()
-    if cached is not None:
-        disk_before = cached.disk_free_gb
-    else:
-        try:
-            status = await poll_host_resources(
-                ssh_client, HA_DISK_WARN_GB, HA_DISK_CRITICAL_GB, HA_MEM_WARN_MB
+    # Always fetch a fresh reading rather than trusting cached monitoring state.
+    # Zero-disk is impossible on a running HA host — treat it as a parse failure.
+    # On any error, fail open: an approved update must not be blocked by a monitoring gap.
+    _fail_open = ExecutionDiskPreflight(
+        ok=True,
+        disk_before_gb=0.0,
+        disk_after_gb=0.0,
+        headroom_required_gb=headroom,
+        retention_purged=0,
+        supervisor_repair_ran=False,
+        message="",
+    )
+    try:
+        status = await poll_host_resources(
+            ssh_client, HA_DISK_WARN_GB, HA_DISK_CRITICAL_GB, HA_MEM_WARN_MB
+        )
+        disk_before = status.disk_free_gb
+        if disk_before <= 0.0:
+            log.warning(
+                "execution_preflight_disk_zero", detail="treating as parse failure"
             )
-            disk_before = status.disk_free_gb
-        except Exception as exc:
-            log.warning("execution_preflight_disk_poll_failed", error=str(exc))
-            return ExecutionDiskPreflight(
-                ok=True,
-                disk_before_gb=0.0,
-                disk_after_gb=0.0,
-                headroom_required_gb=headroom,
-                retention_purged=0,
-                supervisor_repair_ran=False,
-                message="",
-            )
+            return _fail_open
+    except Exception as exc:
+        log.warning("execution_preflight_disk_poll_failed", error=str(exc))
+        return _fail_open
 
     if disk_before >= headroom:
         return ExecutionDiskPreflight(
