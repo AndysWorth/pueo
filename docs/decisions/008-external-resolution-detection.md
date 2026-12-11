@@ -14,13 +14,22 @@ Nothing appeared in the Event Timeline to explain what happened outside Pueo, le
 
 ### Two-poll confirmation
 
-Before retiring any pending card due to a condition going absent, Pueo now requires the condition to be absent for **two consecutive poll cycles**. On first detection of absence, a timestamp is recorded in an in-memory dict (`_update_gone` for updates). On the second detection, the card is retired and a timeline event is written.
+Before retiring any pending card due to a condition going absent, Pueo requires the condition to be absent for a minimum continuous window before resolution is confirmed:
 
-**Why two polls instead of one?**
-A transient HA boot or entity reload can make update entities disappear for a single poll cycle without any real resolution. Two polls provides enough dwell time (one full poll interval, typically hours for update checks) to distinguish a transient gap from genuine external resolution. A daemon restart resets the timer; at most one extra poll cycle of delay is acceptable given the hour-scale interval.
+- **Update entities** (`poll_for_updates`): absence recorded in an in-memory dict (`_update_gone`); entity must stay absent for `UPDATE_GONE_MIN_SECONDS` (15 min) across at least two poll cycles.
+- **Repair issues** (`poll_for_repairs`): first absence persisted in `user_prefs` as `repair_gone:<issue_key>`; issue must stay absent for `REPAIR_GONE_MIN_SECONDS` (30 min) **and** outside the HA-start settle window (`ha:last_start_ts`). 30 min is long enough that a brief restart flap (seconds) never triggers a false resolution.
 
-**Why not persist the timer to SQLite?**
-The timer is diagnostic state, not safety state. If Pueo restarts, the worst outcome is one extra poll cycle before external resolution is confirmed — not a missed or duplicate card. Adding a migration for a transient timestamp adds schema complexity with negligible benefit.
+On first detection of absence a timestamp is stored. On subsequent polls, once the minimum window and HA-start guard are satisfied, the card is retired and a timeline event is written.
+
+**Why a time window instead of a fixed poll count?**
+Poll intervals vary (minutes for repairs, hours for updates). A time-based window provides consistent guarantees regardless of polling frequency. A daemon restart resets the in-memory update timer; at most one extra poll cycle of delay is acceptable.
+
+**Why persist repair timers to SQLite instead of memory?**
+Repair-poll intervals are short (minutes). An in-memory timer reset on Pueo restart could allow a restart flap to slide past the guard. Persisting to `user_prefs` survives restarts.
+
+### homeassistant_alerts resolution requires version check
+
+For repair issues under the `homeassistant_alerts/` domain, the two-poll and settle-window guards are necessary but not sufficient. Resolution is also gated on `installed_version ≥ required_version`, derived from `security_alert:core_update` in `user_prefs`. This prevents a brief disappearance of the alert during a Core restart flap from being treated as genuine resolution before the fix is actually installed. See ADR 060 for context.
 
 ### Timeline event on external resolution
 
