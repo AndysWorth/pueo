@@ -15,10 +15,14 @@ from utils.knowledge.runbook_distiller import (
     InstanceFact,
     _build_prompt,
     _distillation_timeout_seconds,
+    _durable_facts,
+    _fact_rejection_reason,
     _fact_is_grounded,
     _format_step_trace,
     _grounded_facts,
     _is_alpha_hyphenated,
+    _is_near_duplicate,
+    _fact_tokens,
     _is_pueo_mechanics,
     _is_self_referential_rule,
     _mark_distilled,
@@ -570,12 +574,128 @@ class TestInstanceFactPersistence:
         assert rows[0][3] == "host:x:y"
         assert rows[0][0].startswith("fact_")
 
+    def test_near_duplicate_refreshes_existing_row(self, tmp_path):
+        db_path = _make_db(tmp_path)
+        f = InstanceFact(fact="current_version is 1638442201", evidence_step=1)
+        _write_instance_facts(db_path, "host:x:y", "ep1", [f])
+        g = InstanceFact(fact="current_version: 1638442201", evidence_step=2)
+        assert _write_instance_facts(db_path, "host:x:y", "ep2", [g]) == 1
+        rows = _memory_rows(db_path)
+        assert len(rows) == 1
+        assert rows[0][1] == "current_version is 1638442201"
+        assert rows[0][2] == "distilled:ep2"
+
+    def test_near_duplicate_matched_by_subject_key(self, tmp_path):
+        db_path = _make_db(tmp_path)
+        f = InstanceFact(fact="Bulb firmware is pinned by vendor", evidence_step=1)
+        _write_instance_facts(db_path, "device:offline:lifx", "ep1", [f], "dev1")
+        g = InstanceFact(fact="Bulb firmware is pinned by the vendor", evidence_step=1)
+        _write_instance_facts(db_path, "device:offline:*", "ep2", [g], "dev1")
+        assert len(_memory_rows(db_path)) == 1
+        # Different subject, different signature: stored separately.
+        _write_instance_facts(db_path, "device:offline:*", "ep3", [g], "dev2")
+        assert len(_memory_rows(db_path)) == 2
+
+    def test_distinct_facts_in_one_batch_both_written(self, tmp_path):
+        db_path = _make_db(tmp_path)
+        facts = [
+            InstanceFact(fact="current_version is 1638442201", evidence_step=1),
+            InstanceFact(
+                fact="blocked_reason is eeprom_update_unavailable", evidence_step=1
+            ),
+        ]
+        assert _write_instance_facts(db_path, "host:x:y", "ep1", facts) == 2
+        assert len(_memory_rows(db_path)) == 2
+
     def test_write_noop_without_facts_or_signature(self, tmp_path):
         db_path = _make_db(tmp_path)
         assert _write_instance_facts(db_path, "host:x:y", "ep1", []) == 0
         f = InstanceFact(fact="Board is CM4", evidence_step=1)
         assert _write_instance_facts(db_path, "", "ep1", [f]) == 0
         assert _memory_rows(db_path) == []
+
+
+class TestFactDurability:
+    """Non-durable facts never reach agent_memory (#1416)."""
+
+    @pytest.mark.parametrize(
+        "fact,reason",
+        [
+            ("2026-11-21 21:09 -0500  3577", "raw_data"),
+            (
+                "There are no state_changed events in the buffer for sensor.x",
+                "empty_result",
+            ),
+            (
+                "No log records mentioning 'mobile_app' in the scanned lines",
+                "empty_result",
+            ),
+            (
+                "get_recent_events(entity_id=sensor.x) returned no results",
+                "empty_result",
+            ),
+            ("The mobile_app domain logs did not contain any records", "empty_result"),
+            ("mobile_app does not provide diagnostics (HTTP 404)", "tool_failure"),
+            ("history fetch failed: [Errno 8] nodename not known", "tool_failure"),
+            ("The command ha resolution info is not in the allowlist", "tool_failure"),
+            ("Template rendering fails with a DNS error", "tool_failure"),
+            ("HA Core 2026.12.2 was published 2026-12-10T20:30:43Z.", "point_in_time"),
+            (
+                "Timeout fetching ambient data at 07:47:29 and 07:47:33.",
+                "point_in_time",
+            ),
+            ("HA is currently on 2026.11 with an update available", "point_in_time"),
+            ("LIFX integration uses lifx-async==7.13.1", "point_in_time"),
+            ("The Home Assistant core version is 2026.11.2.", "point_in_time"),
+            ("The device runs iPadOS 26.5.2.", "point_in_time"),
+            ("LIFX entry setup time is approximately 20.7 seconds", "point_in_time"),
+        ],
+    )
+    def test_rejects_non_durable(self, fact, reason):
+        assert _fact_rejection_reason(fact) == reason
+
+    @pytest.mark.parametrize(
+        "fact",
+        [
+            "Board is CM4",
+            "CM4 EEPROM dated 2021-12-02",
+            "The integration domain for sensor.iphony_distance is mobile_app",
+            "Tailscale add-on has ip_address 172.30.32.1 and hostname ts.",
+            "Bulb MAC is a4:12:34:56:78:9a on the LAN",
+            "No integration named 'kasa'; kasa entities come from matter",
+            "The DLNA DMR entry has poll_availability set to false",
+        ],
+    )
+    def test_keeps_durable(self, fact):
+        assert _fact_rejection_reason(fact) is None
+
+    def test_near_duplicate_threshold(self):
+        a = _fact_tokens("current_version is 1638442201")
+        b = _fact_tokens("current_version: 1638442201")
+        c = _fact_tokens("latest_version is 1767975133")
+        assert _is_near_duplicate(a, b)
+        assert not _is_near_duplicate(a, c)
+        assert not _is_near_duplicate(a, frozenset())
+
+    def test_durable_facts_drops_noise_dups_and_caps(self):
+        facts = [
+            InstanceFact(fact="There are no events in the buffer", evidence_step=1),
+            InstanceFact(
+                fact="The integration providing the sensor is 'mobile_app'",
+                evidence_step=1,
+            ),
+            InstanceFact(
+                fact="The integration providing the sensor is `mobile_app`.",
+                evidence_step=2,
+            ),
+        ] + [
+            InstanceFact(fact=f"Add-on option{i} is enabled{i}", evidence_step=3)
+            for i in range(8)
+        ]
+        kept = [f.fact for f in _durable_facts(facts)]
+        assert kept[0] == "The integration providing the sensor is 'mobile_app'"
+        assert len(kept) == 5
+        assert "There are no events in the buffer" not in kept
 
 
 class TestMarkDistilled:
@@ -676,6 +796,30 @@ class TestDistillFactsAndDistilledAt:
             count = conn.execute("SELECT COUNT(*) FROM agent_strategies").fetchone()[0]
         assert count == 0
         assert _distilled_at(db_path, "ep_rpi")
+
+    def test_grounded_but_non_durable_fact_not_saved(self, tmp_path):
+        """A fact grounded in the output but true only now is dropped (#1416)."""
+
+        class _VolatileLLM(_FactsLLM):
+            async def chat(
+                self, model, messages, options, format, think=None
+            ):  # noqa: A002
+                delta = DistilledDelta(
+                    instance_facts=[
+                        InstanceFact(
+                            fact="Firmware update blocked currently", evidence_step=1
+                        ),
+                        InstanceFact(
+                            fact="CM4 EEPROM dated 2021-12-02", evidence_step=1
+                        ),
+                    ],
+                )
+                return {"message": {"content": delta.model_dump_json()}}
+
+        db_path = _make_db(tmp_path)
+        _insert_session(db_path, "ep_rpi", self.SIG)
+        self._run(db_path, _VolatileLLM())
+        assert [r[1] for r in _memory_rows(db_path)] == ["CM4 EEPROM dated 2021-12-02"]
 
     def test_rule_rendered_and_facts_kept_out_of_approach(self, tmp_path):
         db_path = _make_db(tmp_path)

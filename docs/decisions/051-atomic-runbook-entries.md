@@ -49,7 +49,7 @@ Before an item is written, `_gate_item` checks, in order:
 3. **Version scrub**: an item containing `\d+.\d+(.\d+)?` is rejected when the matched seed is a wildcard, or when there is no seed.
 4. **Known tools**: every tool-like name must be registered in the ha, chat or netalertx registry. A tool-like name is a snake_case word followed by `(`, or one starting with a verb a registered tool starts with. Slugs (`core_mosquitto`) and dotted entity ids pass.
 
-Each dropped item is logged as `distillation_entry_rejected reason=…`, and each kept one as `distillation_entry_written action=inserted|reinforced|unchanged`. Instance facts are unchanged: per-step grounding, stored in `agent_memory`.
+Each dropped item is logged as `distillation_entry_rejected reason=…`, and each kept one as `distillation_entry_written action=inserted|reinforced|unchanged`. Instance facts are unchanged: per-step grounding, stored in `agent_memory`. Amended #1416: grounded facts also pass a durability gate and near-duplicate dedupe before the write; see `docs/runbook-lifecycle.md`.
 
 A **failure** verification with a correction first adds 1 to `failure_count` on the live `decision_rule`/`pitfall` entries created at or before the session's `session_outcomes.created_at`, because those are the entries its pre-injected runbook showed. An entry is retired once `failure_count ≥ success_count + 1`.
 
