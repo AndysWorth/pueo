@@ -440,15 +440,20 @@ class ResourcePoller:
                         _jnl_mb = _cfg.DISK_RECOVERY_JOURNAL_MAX_MB
                         _self = self
 
-                        # Recovery, offload, and retention all run inside the work item
-                        # so the poll loop is never blocked waiting for them to complete.
+                        # Recovery runs inside the work item so the poll loop is
+                        # never blocked waiting on a busy queue.  The fallback direct-
+                        # await path captures auto_summary so the HITL card can include
+                        # post-recovery disk state; the work-queue path skips that
+                        # (recovery hasn't run yet when the card is built).
+                        _recovery_out: list = []
+
                         async def _disk_recovery_coro(
                             inv_ctx: str = _inv_ctx,
                             rdr_days: int = _rdr_days,
                             jnl_mb: int = _jnl_mb,
                         ) -> None:
                             try:
-                                await run_safe_disk_recovery(
+                                _s = await run_safe_disk_recovery(
                                     ssh_client=_self._ssh,
                                     rest_client=_self._rest_client,
                                     recorder_keep_days=rdr_days,
@@ -459,6 +464,7 @@ class ResourcePoller:
                                     notifier=_self._notifier,
                                     db_path=_self._db_path or _cfg.DB_PATH,
                                 )
+                                _recovery_out.append(_s)
                             except Exception:  # nosec B110
                                 pass
                             try:
@@ -494,6 +500,22 @@ class ResourcePoller:
                             )
                         else:
                             await _disk_recovery_coro()
+                            # Capture result for card building (work-queue path
+                            # will have auto_summary=None; card omits those fields).
+                            if _recovery_out:
+                                auto_summary = _recovery_out[0]
+                            # Re-poll to get post-recovery free space.
+                            try:
+                                _post = await poll_host_resources(
+                                    self._ssh,
+                                    self._disk_warn_gb,
+                                    self._disk_critical_gb,
+                                    self._mem_warn_mb,
+                                )
+                                disk_free_after_gb = _post.disk_free_gb
+                                update_resource_status(_post)
+                            except Exception:  # nosec B110
+                                pass
 
                     self._last_recovery_at = time.monotonic()
                 except Exception as _e:  # nosec B110
