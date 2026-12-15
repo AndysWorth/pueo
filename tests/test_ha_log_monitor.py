@@ -2047,6 +2047,8 @@ def _run_reconcile_poll(
     *,
     recently_started: bool = False,
     ssh_run_result: tuple = (0, '{"version": "2026.12.2"}', ""),
+    ws_client: Any = None,
+    rest_client: Any = None,
 ) -> tuple:
     """Run one poll_for_repairs iteration and return (resolved_calls, verify_calls).
 
@@ -2126,8 +2128,8 @@ def _run_reconcile_poll(
                 __import__(
                     "agents.ha_log_monitor", fromlist=["poll_for_repairs"]
                 ).poll_for_repairs(
-                    ha_ws_client=MagicMock(),
-                    ha_rest_client=MagicMock(),
+                    ha_ws_client=ws_client or MagicMock(),
+                    ha_rest_client=rest_client or MagicMock(),
                     notifier=FakeNotifier(),
                     db_path=db_path,
                     ssh_client=fake_ssh,
@@ -2137,6 +2139,125 @@ def _run_reconcile_poll(
             pass
 
     return resolved_calls, verify_calls
+
+
+class TestRepairReconcileStatsFlapGuard:
+    """Sensor statistics keys are held, not resolved, while the problem may be live (#1439)."""
+
+    _KEY = "sensor/units_changed_sensor.pace"
+    _GROUP = "sensor/stats:dev-phone"
+
+    def _db(self, tmp_path, key, tkey):
+        db_path = _make_history_db(tmp_path, issue_key=key, translation_key=tkey)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                (f"repair_gone:{key}", str(time.time() - 1860)),
+            )
+        return db_path
+
+    def _clients(self, state="1.2", validation=None, fail=False):
+        ws = MagicMock()
+        rest = MagicMock()
+        if fail:
+            ws.validate_statistics = AsyncMock(side_effect=RuntimeError("ws down"))
+        else:
+            ws.validate_statistics = AsyncMock(return_value=validation or {})
+        ws.get_entity_registry = AsyncMock(
+            return_value=[
+                {"entity_id": "sensor.pace", "device_id": "dev-phone"},
+                {"entity_id": "sensor.steps", "device_id": "dev-phone"},
+                {"entity_id": "binary_sensor.x", "device_id": "dev-phone"},
+            ]
+        )
+        rest.get_states = AsyncMock(
+            return_value=[
+                {"entity_id": "sensor.pace", "state": state},
+                {"entity_id": "sensor.steps", "state": state},
+            ]
+        )
+        return ws, rest
+
+    def _run(self, db_path, ws, rest):
+        return _run_reconcile_poll(db_path, [], ws_client=ws, rest_client=rest)
+
+    def test_unavailable_entity_holds(self, tmp_path, pueo_dirs):
+        db_path = self._db(tmp_path, self._KEY, "units_changed")
+        ws, rest = self._clients(state="unavailable")
+        resolved, verified = self._run(db_path, ws, rest)
+        assert resolved == [] and verified == []
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM user_prefs WHERE key = ?", (f"repair_gone:{self._KEY}",)
+            ).fetchone()
+        assert row is not None, "held key keeps its gone timestamp"
+
+    def test_still_invalid_holds(self, tmp_path, pueo_dirs):
+        db_path = self._db(tmp_path, self._KEY, "units_changed")
+        ws, rest = self._clients(
+            validation={"sensor.pace": [{"type": "units_changed"}]}
+        )
+        resolved, _ = self._run(db_path, ws, rest)
+        assert resolved == []
+
+    def test_fetch_error_holds(self, tmp_path, pueo_dirs):
+        db_path = self._db(tmp_path, self._KEY, "units_changed")
+        ws, rest = self._clients(fail=True)
+        resolved, _ = self._run(db_path, ws, rest)
+        assert resolved == []
+
+    def test_available_and_clear_resolves(self, tmp_path, pueo_dirs):
+        db_path = self._db(tmp_path, self._KEY, "units_changed")
+        ws, rest = self._clients()
+        resolved, verified = self._run(db_path, ws, rest)
+        assert resolved == [self._KEY]
+        assert verified == [self._KEY]
+
+    def test_group_device_offline_holds(self, tmp_path, pueo_dirs):
+        db_path = self._db(tmp_path, self._GROUP, None)
+        ws, rest = self._clients(state="unavailable")
+        resolved, _ = self._run(db_path, ws, rest)
+        assert resolved == []
+
+    def test_group_member_invalid_holds(self, tmp_path, pueo_dirs):
+        db_path = self._db(tmp_path, self._GROUP, None)
+        ws, rest = self._clients(
+            validation={"sensor.steps": [{"type": "state_class_removed"}]}
+        )
+        resolved, _ = self._run(db_path, ws, rest)
+        assert resolved == []
+
+    def test_group_clear_resolves_and_fetches_once(self, tmp_path, pueo_dirs):
+        db_path = self._db(tmp_path, self._GROUP, None)
+        with sqlite3.connect(db_path) as conn:
+            now = time.time()
+            conn.execute(
+                "INSERT INTO ha_repair_history"
+                " (issue_key, translation_key, first_seen_at, hitl_sent_at)"
+                " VALUES (?, ?, ?, ?)",
+                (self._KEY, "units_changed", now - 3600, now - 3600),
+            )
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                (f"repair_gone:{self._KEY}", str(now - 1860)),
+            )
+        ws, rest = self._clients()
+        resolved, _ = self._run(db_path, ws, rest)
+        assert sorted(resolved) == sorted([self._GROUP, self._KEY])
+        assert ws.validate_statistics.await_count == 1
+        assert rest.get_states.await_count == 1
+
+    def test_non_stats_key_never_fetches(self, tmp_path, pueo_dirs):
+        db_path = _make_history_db(tmp_path)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("repair_gone:some_domain/issue-1", str(time.time() - 1860)),
+            )
+        ws, rest = self._clients()
+        resolved, _ = self._run(db_path, ws, rest)
+        assert resolved == ["some_domain/issue-1"]
+        ws.validate_statistics.assert_not_awaited()
 
 
 class TestRepairReconcileTwoPoll:

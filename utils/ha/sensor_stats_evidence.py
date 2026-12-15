@@ -387,6 +387,95 @@ def stats_fix_still_needed(
     return None
 
 
+STATS_GROUP_PREFIX = "sensor/stats:"
+
+# Reasons ``stats_reconcile_hold_reason`` returns.
+HOLD_FETCH_FAILED = "fetch_failed"
+HOLD_STILL_INVALID = "still_invalid"
+HOLD_ENTITY_UNAVAILABLE = "entity_unavailable"
+
+
+def stats_members_for_key(
+    issue_key: str,
+    translation_key: Optional[str],
+    entity_registry: Optional[list[dict]],
+) -> Optional[list[str]]:
+    """Statistic ids behind a sensor statistics repair key, or None if not one.
+
+    - ``sensor/<tkey>_<statistic_id>`` (one HA issue) → ``[statistic_id]``
+    - ``sensor/stats:<statistic_id>`` (group without a device) → ``[statistic_id]``
+    - ``sensor/stats:<device_id>`` → that device's ``sensor.*`` entities.  With no
+      registry (``None``) the members are unknown and this returns ``[]``.
+    """
+    if issue_key.startswith(STATS_GROUP_PREFIX):
+        suffix = issue_key[len(STATS_GROUP_PREFIX) :]
+        if "." in suffix:
+            return [suffix]
+        if entity_registry is None:
+            return []
+        return [
+            e.get("entity_id", "")
+            for e in entity_registry
+            if e.get("device_id") == suffix
+            and str(e.get("entity_id", "")).startswith("sensor.")
+        ]
+    if not issue_key.startswith("sensor/"):
+        return None
+    issue_id = issue_key[len("sensor/") :]
+    tkeys = (
+        [translation_key]
+        if translation_key in STATISTICS_TRANSLATION_KEYS
+        else sorted(STATISTICS_TRANSLATION_KEYS, key=len, reverse=True)
+    )
+    for tkey in tkeys:
+        if tkey and issue_id.startswith(f"{tkey}_"):
+            return [issue_id[len(tkey) + 1 :]]
+    return None
+
+
+def stats_reconcile_hold_reason(
+    issue_key: str,
+    translation_key: Optional[str],
+    validation: Optional[dict[str, list[dict]]],
+    states_by_id: Optional[dict[str, dict]],
+    entity_registry: Optional[list[dict]],
+) -> Optional[str]:
+    """Why a vanished sensor statistics issue must not count as resolved (#1439).
+
+    HA deletes these issues while the entity is unavailable (e.g. a phone that
+    goes offline every night) and recreates them later, so absence alone is not a
+    fix.  Returns None when the key is not a statistics key, or the problem is
+    really gone: every member reports a state, the device is not offline, and
+    ``recorder/validate_statistics`` lists nothing for any member.
+
+    ``None`` inputs mean the fetch failed; the result is then ``fetch_failed``
+    (fail closed).  A device group whose registry lookup failed also holds.
+    """
+    if issue_key.startswith(STATS_GROUP_PREFIX) and entity_registry is None:
+        suffix = issue_key[len(STATS_GROUP_PREFIX) :]
+        if "." not in suffix:
+            return HOLD_FETCH_FAILED
+    members = stats_members_for_key(issue_key, translation_key, entity_registry)
+    if members is None:
+        return None
+    if validation is None or states_by_id is None:
+        return HOLD_FETCH_FAILED
+    if any(validation.get(sid) for sid in members):
+        return HOLD_STILL_INVALID
+    # A member missing from the states list was deleted; it cannot come back
+    # with the same problem, so only members HA still has count.
+    present = [states_by_id[sid] for sid in members if sid in states_by_id]
+    unavailable = [
+        st for st in present if str(st.get("state", "")) in _UNAVAILABLE_STATES
+    ]
+    if not present:
+        return None
+    if issue_key.startswith(STATS_GROUP_PREFIX):
+        # Device offline = every member sensor unavailable.
+        return HOLD_ENTITY_UNAVAILABLE if len(unavailable) == len(present) else None
+    return HOLD_ENTITY_UNAVAILABLE if unavailable else None
+
+
 def device_id_for_issue(
     issue: "HARepairIssue",
     entity_registry: list[dict],
