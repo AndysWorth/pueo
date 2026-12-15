@@ -783,6 +783,230 @@ async def _addon_changelog_url_for_slug(
     return addon_changelog_url(url if isinstance(url, str) else None, slug, version)
 
 
+# A GitHub release link in a changelog: ".../releases" or ".../releases/tag/<t>".
+# Wrapper add-ons (alexbelgium etc.) point at the upstream project this way.
+_UPSTREAM_RELEASE_LINK_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?"
+    r"/releases(?:/tag/([^\s)\]>\"'#?]+))?"
+)
+_GITHUB_REPO_IN_URL_RE = re.compile(
+    r"https?://(?:raw\.githubusercontent\.com|github\.com|api\.github\.com/repos)"
+    r"/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?=[/?#\s]|$)"
+)
+_UPSTREAM_MAX_REPOS = 3
+_UPSTREAM_MAX_TAGS = 5
+_UPSTREAM_PER_PAGE = 20
+_UPSTREAM_BODY_CAP = 6000
+_UPSTREAM_SUFFIX = ".upstream.json"
+
+
+def extract_upstream_release_links(text: str) -> list[str]:
+    """Return the GitHub release URLs in *text*, normalised and de-duplicated.
+
+    Each is ``https://github.com/<o>/<r>/releases`` or
+    ``https://github.com/<o>/<r>/releases/tag/<t>``, in order of first appearance.
+    """
+    seen: list[str] = []
+    for m in _UPSTREAM_RELEASE_LINK_RE.finditer(text or ""):
+        owner, repo, tag = m.group(1), m.group(2), m.group(3)
+        url = f"https://github.com/{owner}/{repo}/releases"
+        if tag:
+            url += f"/tag/{tag}"
+        if url not in seen:
+            seen.append(url)
+    return seen
+
+
+def github_repo_of(url: Optional[str]) -> Optional[str]:
+    """Return ``owner/repo`` for a github.com / raw / API URL, else None."""
+    if not url:
+        return None
+    m = _GITHUB_REPO_IN_URL_RE.match(url.strip())
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+@dataclass
+class UpstreamNotes:
+    """Upstream GitHub release notes for a wrapper add-on update (#1424).
+
+    *complete* is True only when every in-range upstream release was fetched.
+    *text* holds one ``# Upstream <repo> <tag>`` section per release (oldest
+    first); it may be non-empty when incomplete (partial fetch).
+    """
+
+    text: str
+    complete: bool
+    repos: list[str] = field(default_factory=list)
+    reason: str = ""
+
+
+def _cap_body(body: str) -> str:
+    body = (body or "").strip() or "(empty release body)"
+    if len(body) > _UPSTREAM_BODY_CAP:
+        body = body[:_UPSTREAM_BODY_CAP].rstrip() + "\n[…release body truncated]"
+    return body
+
+
+async def _fetch_github_api_json(url: str) -> Any:  # pragma: no cover
+    """GET a GitHub API URL and return the parsed JSON (follows repo renames)."""
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        resp = await client.get(
+            url, headers={"Accept": "application/vnd.github.v3+json"}
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def _fetch_upstream_repo(
+    repo: str,
+    tags: list[str],
+    lo: Optional[tuple[int, ...]],
+    hi: Optional[tuple[int, ...]],
+    fetcher: Any,
+) -> tuple[list[tuple[tuple[int, ...], str, str]], bool, str]:
+    """Fetch one upstream repo's releases.
+
+    Explicit *tags* are fetched one by one (a bare-version tag that 404s is
+    retried with a ``v`` prefix, since app-* repos tag ``v0.31.0``).  Without
+    tags, the release list is range-filtered to (lo, hi].  Returns
+    ``(sections, complete, reason)`` where sections are ``(sort_key, tag, body)``.
+    """
+    api = f"https://api.github.com/repos/{repo}/releases"
+    out: list[tuple[tuple[int, ...], str, str]] = []
+    if tags:
+        for tag in tags[:_UPSTREAM_MAX_TAGS]:
+            candidates = [tag] if tag.startswith("v") else [tag, f"v{tag}"]
+            data: Any = None
+            last_exc: Optional[Exception] = None
+            for cand in candidates:
+                try:
+                    data = await fetcher(f"{api}/tags/{cand}")
+                    break
+                except Exception as exc:  # nosec B112
+                    last_exc = exc
+                    continue
+            if not isinstance(data, dict):
+                return out, False, f"fetch failed for {repo} {tag}: {last_exc}"
+            name = str(data.get("tag_name") or tag)
+            key = _parse_changelog_version(name) or ()
+            out.append((key, name, _cap_body(str(data.get("body") or ""))))
+        return out, len(tags) <= _UPSTREAM_MAX_TAGS, ""
+    if lo is None or hi is None:
+        return out, False, "installed/target version does not parse"
+    try:
+        data = await fetcher(f"{api}?per_page={_UPSTREAM_PER_PAGE}")
+    except Exception as exc:
+        return out, False, f"fetch failed for {repo}: {type(exc).__name__}: {exc}"
+    if not isinstance(data, list):
+        return out, False, f"unexpected release list shape for {repo}"
+    oldest: Optional[tuple[int, ...]] = None
+    for rel in data:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        tag = str(rel.get("tag_name") or "")
+        parsed = _parse_changelog_version(tag)
+        if parsed is None:
+            continue
+        oldest = parsed if oldest is None or parsed < oldest else oldest
+        if rel.get("prerelease"):
+            continue
+        if lo < parsed <= hi:
+            out.append((parsed, tag, _cap_body(str(rel.get("body") or ""))))
+    if not out:
+        return out, False, f"no {repo} release found in the update range"
+    # A full page whose oldest release is still newer than the installed version
+    # may hide in-range releases on page 2.
+    if len(data) >= _UPSTREAM_PER_PAGE and (oldest is None or oldest > lo):
+        return out, False, f"{repo} release list does not reach back to installed"
+    return out, True, ""
+
+
+async def fetch_upstream_release_notes(
+    notes: str,
+    installed: str,
+    target: str,
+    cache_dir: str,
+    entity_id: str,
+    *,
+    own_repo: Optional[str] = None,
+    _fetcher: Any = None,
+) -> Optional[UpstreamNotes]:
+    """Follow GitHub release links in add-on *notes* to the upstream notes (#1424).
+
+    Wrapper add-ons say only "Update to latest version from <o>/<r> (changelog:
+    https://github.com/<o>/<r>/releases)".  For each linked repo other than
+    *own_repo* (at most three), fetch the releases whose tag is in
+    (installed, target] — or exactly the linked tags — via the GitHub API.
+
+    Returns None when *notes* links no upstream releases.  Only complete results
+    are cached (``<entity>_<target>.upstream.json`` beside the notes cache), so
+    a failed fetch is retried on the next run.  Respects ``ALLOW_DIAGNOSTIC_WAN``.
+    """
+    own = (own_repo or "").lower()
+    by_repo: dict[str, list[str]] = {}
+    for url in extract_upstream_release_links(notes):
+        m = _UPSTREAM_RELEASE_LINK_RE.match(url)
+        if not m:  # pragma: no cover — normalised URLs always match
+            continue
+        repo = f"{m.group(1)}/{m.group(2)}"
+        if repo.lower() == own:
+            continue
+        tags = by_repo.setdefault(repo, [])
+        if m.group(3) and m.group(3) not in tags:
+            tags.append(m.group(3))
+    if not by_repo:
+        return None
+    repos = list(by_repo)[:_UPSTREAM_MAX_REPOS]
+
+    _safe_eid = entity_id.replace(".", "_").replace("/", "_")
+    cache_path = Path(cache_dir) / f"{_safe_eid}_{target}{_UPSTREAM_SUFFIX}"
+    if cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text())
+            return UpstreamNotes(
+                text=str(cached["text"]), complete=True, repos=list(cached["repos"])
+            )
+        except Exception as exc:
+            log.warning(
+                "upstream_notes_cache_unreadable", path=str(cache_path), error=str(exc)
+            )
+
+    if not getattr(_config, "ALLOW_DIAGNOSTIC_WAN", True):
+        return UpstreamNotes(
+            text="", complete=False, repos=repos, reason="diagnostic WAN disabled"
+        )
+
+    fetcher = _fetcher or _fetch_github_api_json
+    lo = _parse_changelog_version(installed) if installed else None
+    hi = _parse_changelog_version(target) if target else None
+    parts: list[str] = []
+    complete = len(by_repo) <= _UPSTREAM_MAX_REPOS
+    reasons: list[str] = []
+    for repo in repos:
+        sections, ok, reason = await _fetch_upstream_repo(
+            repo, by_repo[repo], lo, hi, fetcher
+        )
+        if not ok:
+            complete = False
+            reasons.append(reason)
+            log.warning(
+                "upstream_release_notes_incomplete",
+                entity_id=entity_id,
+                repo=repo,
+                reason=reason,
+            )
+        for _key, tag, body in sorted(sections, key=lambda s: s[0]):
+            parts.append(f"# Upstream {repo} {tag}\n\n{body}")
+    text = "\n\n---\n\n".join(parts)
+    result = UpstreamNotes(
+        text=text, complete=complete, repos=repos, reason="; ".join(reasons)
+    )
+    if complete and text:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps({"text": text, "repos": repos}))
+    return result
+
+
 async def _fetch_github_release_notes(version: str) -> str:  # pragma: no cover
     """Fetch release notes body from the GitHub API for a given HA Core version."""
     url = _GITHUB_API_URL.format(version=version)

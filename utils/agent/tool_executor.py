@@ -8322,6 +8322,19 @@ class ToolExecutor:
 
                 notes = slice_changelog_to_range(notes, _installed, _bare_version)
 
+            # Wrapper add-ons point at upstream GitHub releases: fetch the
+            # in-range upstream notes so a skipped upstream Breaking section is
+            # visible (#1424).
+            if not _is_ha_core_ver and _entity_id is not None:
+                notes = await self._append_upstream_release_notes(
+                    notes,
+                    _installed,
+                    _bare_version,
+                    _entity_id,
+                    _release_url or _changelog_url,
+                    _cfg.HA_UPDATE_RELEASE_NOTES_CACHE_DIR,
+                )
+
             if _inter_parts:
                 notes = (
                     "\n\n---\n\n".join(_inter_parts)
@@ -8340,6 +8353,63 @@ class ToolExecutor:
                 output="",
                 error=str(exc),
             )
+
+    async def _append_upstream_release_notes(
+        self,
+        notes: str,
+        installed: str,
+        target: str,
+        entity_id: str,
+        own_url: Optional[str],
+        cache_dir: str,
+    ) -> str:
+        """Append upstream GitHub release notes linked from add-on *notes* (#1424).
+
+        Notes count as complete only when every in-range upstream release was
+        fetched; otherwise completeness drops to ``incomplete`` and a warning is
+        prepended.  When the add-on's own notes were unavailable, its own
+        release link (the derived ``changelog_url``) is followed too, and a
+        complete result replaces the "unavailable" sentinel.
+        """
+        from agents.ha_update_manager import (
+            fetch_upstream_release_notes,
+            github_repo_of,
+        )
+
+        unavailable = notes.startswith("Release notes unavailable")
+        up = await fetch_upstream_release_notes(
+            notes,
+            installed,
+            target,
+            cache_dir,
+            entity_id,
+            own_repo=None if unavailable else github_repo_of(own_url),
+        )
+        if up is None:
+            return notes
+        repos = ", ".join(up.repos)
+        if unavailable:
+            if up.complete and up.text:
+                self._release_notes_completeness = "complete"
+                return (
+                    f"[Release notes from GitHub releases of {repos}, versions "
+                    f"after {installed} up to {target}.]\n\n{up.text}"
+                )
+            return notes
+        if up.text:
+            notes += (
+                f"\n\n---\n\n[This changelog defers to upstream {repos}. Upstream "
+                f"release notes for versions after {installed} up to {target} "
+                f"follow.]\n\n{up.text}"
+            )
+        if not up.complete:
+            self._release_notes_completeness = "incomplete"
+            notes = (
+                f"[WARNING: Upstream release notes from {repos} could not be fully"
+                f" retrieved ({up.reason or 'unknown reason'}). Any 'no breaking"
+                " changes' finding is UNVERIFIED.]\n\n" + notes
+            )
+        return notes
 
     async def _get_pueo_command_catalog(self) -> ToolResult:
         """Return the full Pueo HA dependency manifest grouped by API type."""

@@ -21,6 +21,12 @@ with no "Breaking" section in the release notes can be applied without user revi
 1. `get_update_release_notes(entity_id=<entity>)` — fetch notes for the target version.
    - If body is < 500 chars or returns an error: record as unavailable, set `create_hitl_card=true`.
    - Look for a "Breaking" or "Migration" section. If absent: patch bump is safe.
+   - Wrapper add-ons say only "Update to latest version from <owner>/<repo>". The real changes
+     are in the `# Upstream <repo> <tag>` sections appended after the changelog — read every one,
+     including skipped intermediate versions. An upstream Breaking section counts as breaking
+     unless the evidence shows it does not touch this instance.
+   - A "could not be fully retrieved" warning means the upstream notes are missing: treat the
+     notes as unavailable for the verdict.
 
 2. Check integration dependencies:
    - MQTT broker add-on update → integrations that use the MQTT broker are affected if the

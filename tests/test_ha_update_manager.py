@@ -16491,6 +16491,348 @@ class TestReleaseNotesAddonSlicing:
         assert r.output == _NAX_CHANGELOG
 
 
+_NAX_WRAPPER_SLICED = (
+    "## 26.11.1 (2026-12-05)\n"
+    "- Update to latest version from jokob-sk/NetAlertX "
+    "(changelog : https://github.com/jokob-sk/NetAlertX/releases)\n"
+)
+
+
+def _nax_release(tag, body="notes", **kw):
+    return {"tag_name": tag, "body": body, "draft": False, "prerelease": False, **kw}
+
+
+_NAX_RELEASES = [
+    _nax_release("v26.12.0", "future"),
+    _nax_release("v26.11.2-beta", "beta", prerelease=True),
+    _nax_release("v26.11.1", "fix release"),
+    _nax_release("v26.11.0", "## 💔 Breaking changes\n- old API endpoints phasing out"),
+    _nax_release("v26.10.28", "installed"),
+    _nax_release("v26.10.24", "older"),
+]
+
+
+def _fake_github(responses, calls=None):
+    async def _f(url):
+        if calls is not None:
+            calls.append(url)
+        val = responses.get(url)
+        if isinstance(val, Exception):
+            raise val
+        if val is None:
+            raise httpx.HTTPStatusError(
+                "404", request=httpx.Request("GET", url), response=httpx.Response(404)
+            )
+        return val
+
+    return _f
+
+
+_NAX_LIST_URL = "https://api.github.com/repos/jokob-sk/NetAlertX/releases?per_page=20"
+
+
+class TestExtractUpstreamReleaseLinks:
+    def test_releases_and_tag_links_deduped(self):
+        from agents.ha_update_manager import extract_upstream_release_links
+
+        text = (
+            "see (https://github.com/jokob-sk/NetAlertX/releases) and "
+            "https://github.com/jokob-sk/NetAlertX/releases again, "
+            "[tag](https://github.com/o/r.git/releases/tag/v1.2.3)"
+        )
+        assert extract_upstream_release_links(text) == [
+            "https://github.com/jokob-sk/NetAlertX/releases",
+            "https://github.com/o/r/releases/tag/v1.2.3",
+        ]
+
+    def test_no_links(self):
+        from agents.ha_update_manager import extract_upstream_release_links
+
+        assert extract_upstream_release_links("") == []
+        assert extract_upstream_release_links("https://github.com/o/r/pull/12 x") == []
+
+    @pytest.mark.parametrize(
+        "url,repo",
+        [
+            ("https://github.com/o/r/releases/tag/v1", "o/r"),
+            ("https://raw.githubusercontent.com/o/r/HEAD/x/CHANGELOG.md", "o/r"),
+            ("https://api.github.com/repos/o/r/releases/tags/1", "o/r"),
+            ("https://github.com/o/r", "o/r"),
+            ("https://example.com/o/r", None),
+            (None, None),
+        ],
+    )
+    def test_github_repo_of(self, url, repo):
+        from agents.ha_update_manager import github_repo_of
+
+        assert github_repo_of(url) == repo
+
+
+class TestFetchUpstreamReleaseNotes:
+    def _run(self, tmp_path, notes, responses, installed="26.10.28", **kw):
+        from agents.ha_update_manager import fetch_upstream_release_notes
+
+        calls: list[str] = []
+        res = asyncio.run(
+            fetch_upstream_release_notes(
+                notes,
+                installed,
+                kw.pop("target", "26.11.1"),
+                str(tmp_path),
+                "update.netalertx_full_access_update",
+                _fetcher=_fake_github(responses, calls),
+                **kw,
+            )
+        )
+        return res, calls
+
+    def test_skipped_intermediate_included_in_order(self, tmp_path):
+        res, _ = self._run(
+            tmp_path, _NAX_WRAPPER_SLICED, {_NAX_LIST_URL: _NAX_RELEASES}
+        )
+        assert res.complete
+        assert res.repos == ["jokob-sk/NetAlertX"]
+        assert "# Upstream jokob-sk/NetAlertX v26.11.0" in res.text
+        assert "Breaking changes" in res.text
+        assert res.text.index("v26.11.0") < res.text.index("v26.11.1")
+        for excluded in ("v26.10.28", "v26.12.0", "beta", "older"):
+            assert excluded not in res.text
+
+    def test_complete_result_cached(self, tmp_path):
+        self._run(tmp_path, _NAX_WRAPPER_SLICED, {_NAX_LIST_URL: _NAX_RELEASES})
+        res, calls = self._run(tmp_path, _NAX_WRAPPER_SLICED, {})
+        assert res.complete and "v26.11.0" in res.text
+        assert calls == []
+
+    def test_unreadable_cache_refetches(self, tmp_path):
+        (
+            tmp_path / "update_netalertx_full_access_update_26.11.1.upstream.json"
+        ).write_text("{bad")
+        res, calls = self._run(
+            tmp_path, _NAX_WRAPPER_SLICED, {_NAX_LIST_URL: _NAX_RELEASES}
+        )
+        assert res.complete and calls == [_NAX_LIST_URL]
+
+    def test_no_links_returns_none(self, tmp_path):
+        res, calls = self._run(tmp_path, "## 26.11.1\n- fixes\n", {})
+        assert res is None and calls == []
+
+    def test_own_repo_skipped(self, tmp_path):
+        res, _ = self._run(
+            tmp_path, _NAX_WRAPPER_SLICED, {}, own_repo="Jokob-SK/netalertx"
+        )
+        assert res is None
+
+    def test_wan_off_incomplete_no_fetch(self, tmp_path, monkeypatch):
+        import config
+
+        monkeypatch.setattr(config, "ALLOW_DIAGNOSTIC_WAN", False)
+        res, calls = self._run(
+            tmp_path, _NAX_WRAPPER_SLICED, {_NAX_LIST_URL: _NAX_RELEASES}
+        )
+        assert not res.complete and res.text == "" and calls == []
+        assert "WAN" in res.reason
+
+    def test_fetch_failure_incomplete_not_cached(self, tmp_path):
+        res, _ = self._run(
+            tmp_path, _NAX_WRAPPER_SLICED, {_NAX_LIST_URL: OSError("boom")}
+        )
+        assert not res.complete and res.text == ""
+        assert "boom" in res.reason
+        assert not list(tmp_path.glob("*.upstream.json"))
+
+    def test_unexpected_shape_incomplete(self, tmp_path):
+        res, _ = self._run(tmp_path, _NAX_WRAPPER_SLICED, {_NAX_LIST_URL: {"x": 1}})
+        assert not res.complete
+
+    def test_no_release_in_range_incomplete(self, tmp_path):
+        res, _ = self._run(
+            tmp_path,
+            _NAX_WRAPPER_SLICED,
+            {_NAX_LIST_URL: [_nax_release("v1.0.0"), {"tag_name": "x"}, "junk"]},
+        )
+        assert not res.complete and "no jokob-sk/NetAlertX release" in res.reason
+
+    def test_unparseable_bounds_incomplete(self, tmp_path):
+        res, calls = self._run(
+            tmp_path, _NAX_WRAPPER_SLICED, {_NAX_LIST_URL: _NAX_RELEASES}, installed=""
+        )
+        assert not res.complete and calls == []
+
+    def test_full_page_not_reaching_installed_incomplete(self, tmp_path):
+        page = [_nax_release(f"v26.11.{n}") for n in range(20, 0, -1)]
+        res, _ = self._run(
+            tmp_path,
+            _NAX_WRAPPER_SLICED,
+            {_NAX_LIST_URL: page},
+            target="26.11.20",
+        )
+        assert not res.complete and "reach back" in res.reason
+        assert "v26.11.20" in res.text  # partial text kept
+
+    def test_draft_skipped(self, tmp_path):
+        rel = _NAX_RELEASES + [_nax_release("v26.11.1", "DRAFT", draft=True)]
+        res, _ = self._run(tmp_path, _NAX_WRAPPER_SLICED, {_NAX_LIST_URL: rel})
+        assert "DRAFT" not in res.text
+
+    def test_explicit_tag_retries_with_v_prefix(self, tmp_path):
+        notes = "see https://github.com/hassio-addons/app-tailscale/releases/tag/0.31.0"
+        base = "https://api.github.com/repos/hassio-addons/app-tailscale/releases/tags"
+        res, calls = self._run(
+            tmp_path,
+            notes,
+            {f"{base}/v0.31.0": _nax_release("v0.31.0", "x" * 7000)},
+            installed="0.30.0",
+            target="0.31.0",
+        )
+        assert res.complete
+        assert calls == [f"{base}/0.31.0", f"{base}/v0.31.0"]
+        assert "[…release body truncated]" in res.text
+
+    def test_explicit_tag_failure_incomplete(self, tmp_path):
+        notes = "https://github.com/o/r/releases/tag/v2.0.0"
+        res, _ = self._run(tmp_path, notes, {}, installed="1.0", target="2.0")
+        assert not res.complete and "o/r v2.0.0" in res.reason
+
+    def test_too_many_tags_incomplete(self, tmp_path):
+        notes = " ".join(
+            f"https://github.com/o/r/releases/tag/v1.{n}" for n in range(6)
+        )
+        base = "https://api.github.com/repos/o/r/releases/tags"
+        resp = {f"{base}/v1.{n}": _nax_release(f"v1.{n}", "") for n in range(6)}
+        res, _ = self._run(tmp_path, notes, resp, installed="0.9", target="1.5")
+        assert not res.complete
+        assert "(empty release body)" in res.text
+
+    def test_too_many_repos_incomplete(self, tmp_path):
+        notes = " ".join(f"https://github.com/o/r{n}/releases/tag/v1" for n in range(4))
+        resp = {
+            f"https://api.github.com/repos/o/r{n}/releases/tags/v1": _nax_release("v1")
+            for n in range(4)
+        }
+        res, calls = self._run(tmp_path, notes, resp, installed="0.9", target="1")
+        assert not res.complete and len(res.repos) == 3 and len(calls) == 3
+
+
+class TestReleaseNotesUpstreamWiring:
+    def _executor(self):
+        return TestReleaseNotesAddonSlicing()._executor()
+
+    def _status(self, **kw):
+        return TestReleaseNotesAddonSlicing()._status(**kw)
+
+    def _patch(self, monkeypatch, notes, upstream, seen=None):
+        async def _fake_fetch(version, cache_dir, **kw):
+            return notes
+
+        async def _fake_upstream(n, installed, target, cache_dir, eid, *, own_repo):
+            if seen is not None:
+                seen["own_repo"] = own_repo
+                seen["notes"] = n
+            return upstream
+
+        monkeypatch.setattr(
+            "agents.ha_update_manager.fetch_release_notes_cached", _fake_fetch
+        )
+        monkeypatch.setattr(
+            "agents.ha_update_manager.fetch_upstream_release_notes", _fake_upstream
+        )
+
+    def test_complete_upstream_appended(self, monkeypatch):
+        from agents.ha_update_manager import UpstreamNotes
+
+        seen: dict = {}
+        self._patch(
+            monkeypatch,
+            _NAX_CHANGELOG,
+            UpstreamNotes(
+                text="# Upstream o/r v26.11.0\n\nBreaking",
+                complete=True,
+                repos=["o/r"],
+            ),
+            seen,
+        )
+        ex = self._executor()
+        ex.set_update_status(
+            self._status(
+                changelog_url=(
+                    "https://raw.githubusercontent.com/alexbelgium/hassio-addons/"
+                    "HEAD/netalertx_fa/CHANGELOG.md"
+                )
+            )
+        )
+        r = asyncio.run(ex._get_update_release_notes("26.11.1"))
+        assert seen["own_repo"] == "alexbelgium/hassio-addons"
+        assert "## 26.6.3 (" not in seen["notes"]  # sliced before following
+        assert "defers to upstream o/r" in r.output
+        assert r.output.endswith("Breaking")
+        assert ex._release_notes_completeness == "complete"
+
+    def test_incomplete_upstream_warns(self, monkeypatch):
+        from agents.ha_update_manager import UpstreamNotes
+
+        self._patch(
+            monkeypatch,
+            _NAX_CHANGELOG,
+            UpstreamNotes(text="", complete=False, repos=["o/r"], reason="boom"),
+        )
+        ex = self._executor()
+        ex.set_update_status(self._status())
+        r = asyncio.run(ex._get_update_release_notes("26.11.1"))
+        assert r.output.startswith("[WARNING: Upstream release notes from o/r")
+        assert "(boom)" in r.output and "defers to upstream" not in r.output
+        assert ex._release_notes_completeness == "incomplete"
+
+    def test_no_upstream_links_unchanged(self, monkeypatch):
+        self._patch(monkeypatch, _NAX_CHANGELOG, None)
+        ex = self._executor()
+        ex.set_update_status(self._status(installed_version=""))
+        r = asyncio.run(ex._get_update_release_notes("26.11.1"))
+        assert r.output == _NAX_CHANGELOG
+        assert ex._release_notes_completeness == "complete"
+
+    def test_unavailable_replaced_by_own_releases(self, monkeypatch):
+        from agents.ha_update_manager import UpstreamNotes
+
+        seen: dict = {}
+        self._patch(
+            monkeypatch,
+            "Release notes unavailable via WebSocket or release URL. Fetch the "
+            "changelog directly: https://github.com/o/app-x/releases/tag/1.1",
+            UpstreamNotes(
+                text="# Upstream o/app-x v1.1\n\nok", complete=True, repos=["o/app-x"]
+            ),
+            seen,
+        )
+        ex = self._executor()
+        ex.set_update_status(
+            self._status(
+                installed_version="1.0",
+                latest_version="1.1",
+                changelog_url="https://github.com/o/app-x/releases/tag/1.1",
+            )
+        )
+        r = asyncio.run(ex._get_update_release_notes("1.1"))
+        assert seen["own_repo"] is None
+        assert r.output.startswith("[Release notes from GitHub releases of o/app-x")
+        assert ex._release_notes_completeness == "complete"
+
+    def test_unavailable_and_upstream_failed_stays_unavailable(self, monkeypatch):
+        from agents.ha_update_manager import UpstreamNotes
+
+        sentinel = "Release notes unavailable via WebSocket or release URL."
+        self._patch(
+            monkeypatch,
+            sentinel,
+            UpstreamNotes(text="", complete=False, repos=["o/r"]),
+        )
+        ex = self._executor()
+        ex.set_update_status(self._status())
+        r = asyncio.run(ex._get_update_release_notes("26.11.1"))
+        assert r.output == sentinel
+        assert ex._release_notes_completeness != "complete"
+
+
 class TestStripLongDescription:
     _TEXT = (
         "description: SSH\n"
