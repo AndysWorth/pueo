@@ -3618,6 +3618,44 @@ async def poll_for_repairs(
                     pass
                 return _installed_core_v_cache[1]
 
+            # Sensor statistics flap guard (#1439): fetched lazily, once per cycle.
+            # A failed fetch stays None so the guard holds (fail closed).
+            _stats_cache: dict[str, Any] = {}
+
+            async def _stats_hold_reason(
+                _key: str, _tkey: Optional[str]
+            ) -> Optional[str]:
+                from utils.ha.sensor_stats_evidence import (
+                    stats_members_for_key,
+                    stats_reconcile_hold_reason,
+                )
+
+                if stats_members_for_key(_key, _tkey, []) is None:
+                    return None
+                if not _stats_cache:
+                    try:
+                        _stats_cache["validation"] = await _client.validate_statistics()
+                    except Exception:
+                        _stats_cache["validation"] = None
+                    try:
+                        _stats_cache["states"] = {
+                            st.get("entity_id", ""): st
+                            for st in await _rest.get_states()
+                        }
+                    except Exception:
+                        _stats_cache["states"] = None
+                    try:
+                        _stats_cache["registry"] = await _client.get_entity_registry()
+                    except Exception:
+                        _stats_cache["registry"] = None
+                return stats_reconcile_hold_reason(
+                    _key,
+                    _tkey,
+                    _stats_cache["validation"],
+                    _stats_cache["states"],
+                    _stats_cache["registry"],
+                )
+
             open_rows = await asyncio.to_thread(_fetch_open_repair_rows)
             for issue_key, translation_key in open_rows:
                 if issue_key in active_keys:
@@ -3670,6 +3708,17 @@ async def poll_for_repairs(
                                     continue
                     except Exception:  # nosec B110
                         pass
+
+                # Sensor statistics: HA drops these while the entity is
+                # unavailable; absence is not a fix (#1439).
+                _hold = await _stats_hold_reason(issue_key, translation_key)
+                if _hold is not None:
+                    log.info(
+                        "repair_reconcile_held_stats",
+                        issue_key=issue_key,
+                        reason=_hold,
+                    )
+                    continue
 
                 # All guards passed — clear two-poll state and mark resolved.
                 await asyncio.to_thread(_clear_repair_gone, issue_key)

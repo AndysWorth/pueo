@@ -24579,6 +24579,121 @@ class TestSensorStatsMetadataFix:
         assert notifier.sent[0]["payload"]["metadata_fixes"] == []
 
 
+class TestStatsReconcileHoldReason:
+    """Pure logic for the sensor statistics reconcile flap guard (#1439)."""
+
+    _REG = [
+        {"entity_id": "sensor.pace", "device_id": "dev"},
+        {"entity_id": "sensor.steps", "device_id": "dev"},
+        {"entity_id": "switch.x", "device_id": "dev"},
+        {"entity_id": "sensor.other", "device_id": "dev2"},
+    ]
+
+    @pytest.mark.parametrize(
+        "key,tkey,registry,expected",
+        [
+            (
+                "sensor/units_changed_sensor.pace",
+                "units_changed",
+                None,
+                ["sensor.pace"],
+            ),
+            # Legacy row without translation_key: longest matching prefix wins.
+            ("sensor/entity_no_longer_recorded_sensor.a", None, None, ["sensor.a"]),
+            ("sensor/stats:sensor.pace", None, None, ["sensor.pace"]),
+            ("sensor/stats:dev", None, _REG, ["sensor.pace", "sensor.steps"]),
+            ("sensor/stats:dev", None, None, []),
+            ("sensor/some_other_issue", "some_other", None, None),
+            ("light/units_changed_sensor.pace", "units_changed", None, None),
+        ],
+    )
+    def test_members(self, key, tkey, registry, expected):
+        from utils.ha.sensor_stats_evidence import stats_members_for_key
+
+        assert stats_members_for_key(key, tkey, registry) == expected
+
+    def _reason(self, key, validation, states, registry=_REG, tkey="units_changed"):
+        from utils.ha.sensor_stats_evidence import stats_reconcile_hold_reason
+
+        return stats_reconcile_hold_reason(key, tkey, validation, states, registry)
+
+    @staticmethod
+    def _states(**kw):
+        return {
+            f"sensor.{k}": {"entity_id": f"sensor.{k}", "state": v}
+            for k, v in kw.items()
+        }
+
+    def test_not_stats_key(self):
+        assert self._reason("hacs/x", None, None, tkey="x") is None
+
+    @pytest.mark.parametrize(
+        "validation,states",
+        [(None, {}), ({}, None)],
+    )
+    def test_fetch_failed(self, validation, states):
+        r = self._reason("sensor/units_changed_sensor.pace", validation, states)
+        assert r == "fetch_failed"
+
+    def test_group_registry_failed(self):
+        r = self._reason("sensor/stats:dev", {}, {}, registry=None, tkey=None)
+        assert r == "fetch_failed"
+
+    def test_still_invalid(self):
+        r = self._reason(
+            "sensor/units_changed_sensor.pace",
+            {"sensor.pace": [{"type": "units_changed"}]},
+            self._states(pace="1"),
+        )
+        assert r == "still_invalid"
+
+    @pytest.mark.parametrize("state", ["unavailable", "unknown"])
+    def test_single_unavailable(self, state):
+        r = self._reason(
+            "sensor/units_changed_sensor.pace", {}, self._states(pace=state)
+        )
+        assert r == "entity_unavailable"
+
+    def test_single_clear(self):
+        assert (
+            self._reason("sensor/units_changed_sensor.pace", {}, self._states(pace="1"))
+            is None
+        )
+
+    def test_single_entity_deleted_resolves(self):
+        assert self._reason("sensor/units_changed_sensor.pace", {}, {}) is None
+
+    def test_group_device_offline(self):
+        r = self._reason(
+            "sensor/stats:dev",
+            {},
+            self._states(pace="unavailable", steps="unknown"),
+            tkey=None,
+        )
+        assert r == "entity_unavailable"
+
+    def test_group_partly_available_resolves(self):
+        r = self._reason(
+            "sensor/stats:dev",
+            {},
+            self._states(pace="unavailable", steps="3"),
+            tkey=None,
+        )
+        assert r is None
+
+    def test_group_member_invalid(self):
+        r = self._reason(
+            "sensor/stats:dev",
+            {"sensor.steps": [{"type": "state_class_removed"}]},
+            self._states(pace="1", steps="3"),
+            tkey=None,
+        )
+        assert r == "still_invalid"
+
+    def test_group_device_removed_resolves(self):
+        assert self._reason("sensor/stats:gone", {}, {}, tkey=None) is None
+
+
 class TestSensorStatsSeedRegistered:
     """seed_repair_sensor_statistics.md must be registered in strategy_seeder."""
 
