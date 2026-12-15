@@ -7379,18 +7379,23 @@ class ToolExecutor:
         from agents.ha_agent_advanced import (
             mark_repair_hitl_sent,
             mark_repair_concluded,
+            mark_sensor_stats_group_fp,
         )
         from utils.ha.sensor_stats_evidence import sensor_stats_group_fp
         from utils.ha.ha_rest_client import repair_issue_fingerprint
 
         group_key = self._pending_sensor_stats_group_key
         issues = self._pending_sensor_stats_issues
+        group_fp = sensor_stats_group_fp(
+            [repair_issue_fingerprint(iss) for iss in issues]
+        )
+        if group_key:
+            # The poller re-dispatches the group only when this changes (#1435).
+            await asyncio.to_thread(mark_sensor_stats_group_fp, group_key, group_fp)
 
         if not requires_hitl:
             if group_key:
-                member_fps = [repair_issue_fingerprint(iss) for iss in issues]
-                fp = sensor_stats_group_fp(member_fps)
-                await asyncio.to_thread(mark_repair_concluded, group_key, fp)
+                await asyncio.to_thread(mark_repair_concluded, group_key, group_fp)
             return ToolResult(
                 tool_name="finish_sensor_stats",
                 success=True,

@@ -23872,10 +23872,20 @@ class TestSensorStatsRouting:
             "translation_placeholders": {"statistic_id": sid},
         }
 
-    def _run_one_poll(self, db_path, monkeypatch, issues, entity_registry=None):
-        """Run one poll iteration with sensor stats investigation patched.
+    def _run_one_poll(
+        self,
+        db_path,
+        monkeypatch,
+        issues,
+        entity_registry=None,
+        iterations=1,
+        record_fp=False,
+    ):
+        """Run poll iteration(s) with sensor stats investigation patched.
 
         Returns list of group_keys dispatched to _run_sensor_stats_investigation.
+        With record_fp, the fake investigation stores the group fp the way
+        finish_sensor_stats does.
         """
         import asyncio as asyncio_mod
         import agents.ha_log_monitor as lm
@@ -23885,8 +23895,12 @@ class TestSensorStatsRouting:
 
         dispatched_groups: list[str] = []
 
-        async def fake_stats_investigation(group_key="", **kw):
+        async def fake_stats_investigation(group_key="", group_fp="", **kw):
             dispatched_groups.append(group_key)
+            if record_fp:
+                from agents.ha_agent_advanced import mark_sensor_stats_group_fp
+
+                mark_sensor_stats_group_fp(group_key, group_fp)
 
         async def fake_spook(**kw):
             pass
@@ -23904,7 +23918,7 @@ class TestSensorStatsRouting:
 
         async def one_shot_sleep(_seconds):
             iteration[0] += 1
-            if iteration[0] >= 2:
+            if iteration[0] > iterations:
                 raise asyncio.CancelledError()
 
         monkeypatch.setattr(asyncio_mod, "sleep", one_shot_sleep)
@@ -23979,12 +23993,138 @@ class TestSensorStatsRouting:
         # Should not appear in stats groups
         assert dispatched_groups == []
 
+    # ── fingerprint-driven re-investigation (#1435) ─────────────────────────
+
+    _REG = [{"entity_id": "sensor.iphony_pace", "device_id": "dev-iphony"}]
+    _GK = "sensor/stats:dev-iphony"
+
+    def _units_issue(self, state_unit: str) -> dict:
+        issue = self._stats_issue(
+            "units_changed_sensor.iphony_pace", "sensor.iphony_pace", "units_changed"
+        )
+        issue["translation_placeholders"]["state_unit"] = state_unit
+        return issue
+
+    def _legacy_card_rows(self, db_path) -> None:
+        """Rows as they were before #1435: issue and group cards sent, group resolved."""
+        from agents.ha_agent_advanced import (
+            mark_repair_hitl_sent,
+            mark_repair_resolved,
+            record_repair_seen,
+        )
+
+        issue_key = "sensor/units_changed_sensor.iphony_pace"
+        record_repair_seen(issue_key, translation_key="units_changed")
+        mark_repair_hitl_sent(issue_key)
+        record_repair_seen(self._GK)
+        mark_repair_hitl_sent(self._GK)
+        mark_repair_resolved(self._GK)
+
+    def test_legacy_sent_rows_without_stored_fp_dispatch_once(
+        self, db_path, monkeypatch
+    ):
+        """A per-issue hitl_sent_at no longer hides the issue; legacy group runs once."""
+        self._legacy_card_rows(db_path)
+        groups = self._run_one_poll(
+            db_path,
+            monkeypatch,
+            [self._units_issue("m/s")],
+            self._REG,
+            iterations=2,
+            record_fp=True,
+        )
+        assert groups == [self._GK]
+
+    def test_unchanged_fp_stays_quiet_after_resolve(self, db_path, monkeypatch):
+        """HA deleting and recreating the same issue must not re-investigate."""
+        from agents.ha_agent_advanced import mark_repair_resolved
+
+        issues = [self._units_issue("m/s")]
+        first = self._run_one_poll(
+            db_path, monkeypatch, issues, self._REG, record_fp=True
+        )
+        assert first == [self._GK]
+        # Overnight flap: reconcile resolves the group, then the issue returns.
+        mark_repair_resolved(self._GK)
+        again = self._run_one_poll(
+            db_path, monkeypatch, issues, self._REG, record_fp=True
+        )
+        assert again == []
+
+    def test_changed_fp_reinvestigates_after_sent_card(self, db_path, monkeypatch):
+        """A sent (or rejected) card does not silence a changed issue."""
+        from agents.ha_agent_advanced import mark_repair_hitl_sent
+
+        first = self._run_one_poll(
+            db_path,
+            monkeypatch,
+            [self._units_issue("None")],
+            self._REG,
+            record_fp=True,
+        )
+        assert first == [self._GK]
+        mark_repair_hitl_sent(self._GK)
+        changed = self._run_one_poll(
+            db_path,
+            monkeypatch,
+            [self._units_issue("m/s")],
+            self._REG,
+            record_fp=True,
+        )
+        assert changed == [self._GK]
+
+    def test_failed_investigation_without_fp_waits_for_backoff(
+        self, db_path, monkeypatch
+    ):
+        """No stored fp (session ended without finish) → backoff row gates retry."""
+        import sqlite3
+        from utils.hitl.hitl_tracker import mark_investigation_backoff
+
+        with sqlite3.connect(db_path) as conn:
+            mark_investigation_backoff(conn, f"repair_issue_backoff:{self._GK}")
+        groups = self._run_one_poll(
+            db_path, monkeypatch, [self._units_issue("m/s")], self._REG
+        )
+        assert groups == []
+
 
 # ── finish_sensor_stats tool dispatch ────────────────────────────────────────
 
 
 class TestFinishSensorStats:
     """_finish_sensor_stats sends a card or records conclusion depending on requires_hitl."""
+
+    @pytest.fixture(autouse=True)
+    def _db(self, tmp_path, monkeypatch):
+        from agents import ha_agent_advanced
+
+        path = str(tmp_path / "test.db")
+        monkeypatch.setattr(ha_agent_advanced, "DB_PATH", path)
+        ha_agent_advanced.init_local_database()
+        return path
+
+    @pytest.mark.parametrize("requires_hitl", [True, False])
+    def test_records_group_fp_for_card_and_conclusion(self, _db, requires_hitl):
+        """Both outcomes store the group fp the poller compares against (#1435)."""
+        import sqlite3
+        from agents.ha_agent_advanced import get_sensor_stats_group_fp
+        from utils.ha.ha_rest_client import repair_issue_fingerprint
+        from utils.ha.sensor_stats_evidence import sensor_stats_group_fp
+
+        executor = self._make_executor()
+        issue = self._make_issue("sensor.steps")
+        executor.set_pending_sensor_stats("sensor/stats:dev-123", [issue])
+        asyncio.run(
+            executor._finish_sensor_stats(
+                explanation="x",
+                root_cause="y",
+                options=[],
+                requires_hitl=requires_hitl,
+            )
+        )
+        with sqlite3.connect(_db) as conn:
+            stored = get_sensor_stats_group_fp(conn, "sensor/stats:dev-123")
+        assert stored == sensor_stats_group_fp([repair_issue_fingerprint(issue)])
 
     def _make_issue(self, sid: str) -> object:
         from utils.ha.ha_rest_client import HARepairIssue

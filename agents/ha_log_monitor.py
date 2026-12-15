@@ -2868,12 +2868,20 @@ async def poll_for_repairs(
             from utils.ha.ha_rest_client import repair_issue_fingerprint as _rif
 
             _issue_fp = _rif(issue)
-            already_sent = await asyncio.to_thread(
-                _check_repair_already_sent,
-                issue.issue_key,
-                issue.translation_key or "",
-                _issue_fp,
-            )
+            if (
+                issue.domain == "sensor"
+                and (issue.translation_key or "") in _STATISTICS_TRANSLATION_KEYS
+            ):
+                # The group's fingerprint decides (#1435): a per-issue
+                # hitl_sent_at from an old card must not hide a changed issue.
+                already_sent = False
+            else:
+                already_sent = await asyncio.to_thread(
+                    _check_repair_already_sent,
+                    issue.issue_key,
+                    issue.translation_key or "",
+                    _issue_fp,
+                )
 
             if not already_sent:
                 # ── Sensor statistics digest routing (ADR 058) ───────────────
@@ -3289,19 +3297,26 @@ async def poll_for_repairs(
             _group_fp = sensor_stats_group_fp(_member_fps)
 
             def _check_group_sent(_gk: str = _gk_s, _gfp: str = _group_fp) -> bool:
+                """True when this group was already investigated at this fingerprint.
+
+                The fp stored by finish_sensor_stats survives resolution, so a
+                group HA deletes and recreates unchanged stays quiet, while a
+                changed issue (or a rejected card whose issue changed) is
+                re-investigated (#1435). A legacy group with a sent card but no
+                stored fp dispatches once, which records one.
+                """
+                from agents.ha_agent_advanced import get_sensor_stats_group_fp
+
                 with sqlite3.connect(db_path) as _conn:
+                    _stored = get_sensor_stats_group_fp(_conn, _gk)
+                    if _stored is not None:
+                        return _stored == _gfp
                     _row = _conn.execute(
-                        "SELECT hitl_sent_at, concluded_fp FROM ha_repair_history"
+                        "SELECT concluded_fp FROM ha_repair_history"
                         " WHERE issue_key = ?",
                         (_gk,),
                     ).fetchone()
-                    if _row is None:
-                        return False
-                    if _row[0] is not None:
-                        return True
-                    if _row[1] is not None and _row[1] == _gfp:
-                        return True
-                    return False
+                    return _row is not None and _row[0] == _gfp
 
             if await asyncio.to_thread(_check_group_sent):
                 continue
