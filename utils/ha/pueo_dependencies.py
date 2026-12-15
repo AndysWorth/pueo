@@ -193,6 +193,11 @@ PUEO_HA_DEPENDENCIES: dict[str, list[dict[str, Any]]] = {
             "terms": ["list_statistic_ids"],
         },
         {
+            "cmd": "recorder/validate_statistics",
+            "feature": "live statistics validation (sensor stats repair evidence)",
+            "terms": ["validate_statistics"],
+        },
+        {
             "cmd": "lovelace/dashboards/list",
             "feature": "dashboard listing (lovelace monitor)",
         },

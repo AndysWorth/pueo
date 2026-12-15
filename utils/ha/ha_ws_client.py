@@ -564,6 +564,15 @@ class HAWebSocketClient:  # pragma: no cover
                     out[sid] = entry
         return out
 
+    async def validate_statistics(self) -> dict[str, list[dict]]:
+        """Read-only WS ``recorder/validate_statistics``.
+
+        Returns statistic_id → list of ``{"type": ..., "data": {...}}`` problems.
+        A statistic with no current problem is absent from the result.
+        """
+        result = await self._call("recorder/validate_statistics")
+        return result if isinstance(result, dict) else {}
+
     async def get_lovelace_dashboards(self) -> list[dict]:
         """List all named dashboards via lovelace/dashboards/list."""
         ws = await self._connect_and_auth()
@@ -680,6 +689,8 @@ class FakeHAWebSocketClient:
         self._statistics: dict = {}
         # statistics_metadata: statistic_id → metadata dict (has_mean, has_sum, unit…)
         self._statistics_metadata: dict[str, dict] = {}
+        # validate_statistics: statistic_id → list of problems
+        self._statistics_validation: dict[str, list[dict]] = {}
         self.calls: list[str] = []
         # validate_automation_config: pre-loaded validation result per call index
         self._validate_automation_result: dict = {}
@@ -884,3 +895,11 @@ class FakeHAWebSocketClient:
     def set_statistics_metadata(self, data: dict[str, dict]) -> None:
         """Pre-load statistics metadata for tests."""
         self._statistics_metadata = data
+
+    async def validate_statistics(self) -> dict[str, list[dict]]:
+        self.calls.append("validate_statistics")
+        return dict(self._statistics_validation)
+
+    def set_statistics_validation(self, data: dict[str, list[dict]]) -> None:
+        """Pre-load recorder/validate_statistics output for tests."""
+        self._statistics_validation = data
