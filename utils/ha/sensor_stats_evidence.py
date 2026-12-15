@@ -75,6 +75,15 @@ async def build_sensor_stats_evidence(
         except Exception:
             stats_meta = {}
 
+    # recorder/validate_statistics: the ground truth for whether a problem is live.
+    # None means the call failed (validation state unknown).
+    validation: Optional[dict[str, list[dict]]] = None
+    if statistic_ids:
+        try:
+            validation = await ws_client.validate_statistics()
+        except Exception:
+            validation = None
+
     # Fetch last stats row: one day bucket, last 90 days.
     last_stats_dates: dict[str, str] = {}
     if statistic_ids:
@@ -132,20 +141,52 @@ async def build_sensor_stats_evidence(
         cur_unit = attrs.get("unit_of_measurement", "(none)")
         cur_state_class = attrs.get("state_class", "(none)")
         cur_device_class = attrs.get("device_class", "(none)")
+        cur_value = state.get("state") if state else None
+        lines.append(
+            f"  current state: {cur_value if cur_value is not None else '(not fetched)'}"
+        )
         lines.append(f"  current unit_of_measurement: {cur_unit}")
         lines.append(f"  current state_class: {cur_state_class}")
         lines.append(f"  current device_class: {cur_device_class}")
 
-        # Statistics metadata.
+        # Statistics metadata (recorder/list_statistic_ids shape: the stored unit is
+        # ``statistics_unit_of_measurement``; ``mean_type`` replaces ``has_mean``).
         meta = stats_meta.get(sid, {})
+        meta_unit: Optional[str] = None
         if meta:
-            meta_unit = meta.get("unit_of_measurement", "(none)")
-            has_sum = meta.get("has_sum", False)
-            has_mean = meta.get("has_mean", False)
-            lines.append(f"  statistics metadata unit: {meta_unit}")
-            lines.append(f"  statistics has_sum: {has_sum}, has_mean: {has_mean}")
+            meta_unit = meta.get("statistics_unit_of_measurement")
+            unit_class = meta.get("unit_class")
+            lines.append(
+                f"  statistics metadata unit: {meta_unit if meta_unit is not None else 'None'}"
+                f" (unit_class: {unit_class if unit_class is not None else 'None'})"
+            )
+            lines.append(
+                f"  statistics has_sum: {meta.get('has_sum', False)},"
+                f" mean_type: {meta.get('mean_type', '(not reported)')}"
+            )
         else:
             lines.append("  statistics metadata: not found")
+
+        # Live validation result.
+        problems: Optional[list[dict]] = None
+        if validation is None:
+            lines.append("  recorder validation: unavailable (call failed)")
+        else:
+            problems = validation.get(sid, [])
+            if problems:
+                kinds = ", ".join(str(p.get("type", "?")) for p in problems)
+                lines.append(f"  recorder validation: {kinds}")
+            else:
+                lines.append("  recorder validation: no current problem")
+
+        hint = stats_diagnosis_hint(
+            translation_key=tkey,
+            placeholders=placeholders,
+            state=state or None,
+            metadata=meta or None,
+            problems=problems,
+        )
+        lines.append(f"  diagnosis hint: {hint}")
 
         # Last stats row.
         last_date = last_stats_dates.get(sid)
@@ -188,6 +229,59 @@ async def build_sensor_stats_evidence(
         lines.append("")
 
     return "\n".join(lines)
+
+
+_UNAVAILABLE_STATES: frozenset[str] = frozenset({"unavailable", "unknown"})
+
+# Values ``stats_diagnosis_hint`` can return.
+HINT_SOURCE_BROKEN = "source_broken"
+HINT_METADATA_STALE = "metadata_stale"
+HINT_NOT_CURRENT = "not_current"
+HINT_UNKNOWN = "unknown"
+
+
+def stats_diagnosis_hint(
+    translation_key: str,
+    placeholders: dict,
+    state: Optional[dict],
+    metadata: Optional[dict],
+    problems: Optional[list[dict]],
+) -> str:
+    """Deterministic diagnosis of a sensor statistics issue.
+
+    - ``metadata_stale``: the entity now reports a valid unit and state_class that
+      match what HA says the state unit is, but the stored statistics unit differs.
+      The source is fine; only the recorder metadata needs updating.
+    - ``source_broken``: the entity lacks a state_class or unit that the stored
+      statistics expect (the integration/app re-registered it without them).
+    - ``not_current``: the entity is available and recorder validation reports no
+      problem for it, so the repair is no longer live.
+    - ``unknown``: anything else, including an unavailable entity or missing data.
+    """
+    if not state:
+        return HINT_UNKNOWN
+    if str(state.get("state", "")) in _UNAVAILABLE_STATES:
+        return HINT_UNKNOWN
+    if problems is not None and not problems:
+        return HINT_NOT_CURRENT
+
+    attrs = state.get("attributes", {}) or {}
+    cur_unit = attrs.get("unit_of_measurement")
+    cur_state_class = attrs.get("state_class")
+
+    if translation_key == "state_class_removed" or not cur_state_class:
+        return HINT_SOURCE_BROKEN if not cur_state_class else HINT_UNKNOWN
+
+    if translation_key == "units_changed":
+        if not metadata:
+            return HINT_UNKNOWN
+        meta_unit = metadata.get("statistics_unit_of_measurement")
+        expected_unit = placeholders.get("state_unit")
+        if cur_unit is None and meta_unit is not None:
+            return HINT_SOURCE_BROKEN
+        if cur_unit is not None and cur_unit == expected_unit and cur_unit != meta_unit:
+            return HINT_METADATA_STALE
+    return HINT_UNKNOWN
 
 
 def device_id_for_issue(

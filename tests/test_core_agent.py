@@ -23627,8 +23627,9 @@ class TestBuildSensorStatsEvidence:
             {
                 "sensor.steps": {
                     "statistic_id": "sensor.steps",
-                    "unit_of_measurement": "steps",
-                    "has_mean": False,
+                    "statistics_unit_of_measurement": "steps",
+                    "unit_class": None,
+                    "mean_type": 0,
                     "has_sum": True,
                 }
             }
@@ -23636,8 +23637,104 @@ class TestBuildSensorStatsEvidence:
         result = asyncio.run(
             build_sensor_stats_evidence("sensor/stats:dev-123", issues, ws)
         )
-        assert "steps" in result
-        assert "has_sum" in result
+        assert "statistics metadata unit: steps (unit_class: None)" in result
+        assert "has_sum: True, mean_type: 0" in result
+
+    # Live shape from HA 2026.12 for sensor.iphony_average_active_pace (#1433).
+    _PACE_META = {
+        "statistic_id": "sensor.pace",
+        "display_unit_of_measurement": None,
+        "has_mean": True,
+        "mean_type": 1,
+        "has_sum": False,
+        "source": "recorder",
+        "statistics_unit_of_measurement": None,
+        "unit_class": "unitless",
+    }
+    _PACE_PLACEHOLDERS = {
+        "statistic_id": "sensor.pace",
+        "state_unit": "m/s",
+        "state_unit_class": "speed",
+        "metadata_unit": None,
+        "metadata_unit_class": "unitless",
+    }
+
+    def _pace_issue(self) -> object:
+        from utils.ha.ha_rest_client import HARepairIssue
+
+        return HARepairIssue(
+            domain="sensor",
+            issue_id="units_changed_sensor.pace",
+            severity="warning",
+            issue_key="sensor/units_changed_sensor.pace",
+            breaks_in_ha_version=None,
+            translation_key="units_changed",
+            data={"translation_placeholders": dict(self._PACE_PLACEHOLDERS)},
+        )
+
+    def _pace_state(self, value: str = "1") -> dict:
+        return {
+            "entity_id": "sensor.pace",
+            "state": value,
+            "attributes": {"unit_of_measurement": "m/s", "state_class": "measurement"},
+        }
+
+    def test_live_shape_metadata_stale(self):
+        """Metadata None vs live m/s → hint metadata_stale, validation shown."""
+        from utils.ha.ha_rest_client import FakeHARestClient
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        from utils.ha.sensor_stats_evidence import build_sensor_stats_evidence
+
+        ws = FakeHAWebSocketClient()
+        ws.set_statistics_metadata({"sensor.pace": dict(self._PACE_META)})
+        ws.set_statistics_validation(
+            {"sensor.pace": [{"type": "units_changed", "data": {}}]}
+        )
+        rest = FakeHARestClient(states=[self._pace_state()])
+        result = asyncio.run(
+            build_sensor_stats_evidence(
+                "sensor/stats:dev", [self._pace_issue()], ws, rest
+            )
+        )
+        assert "statistics metadata unit: None (unit_class: unitless)" in result
+        assert "current unit_of_measurement: m/s" in result
+        assert "current state: 1" in result
+        assert "recorder validation: units_changed" in result
+        assert "diagnosis hint: metadata_stale" in result
+        assert "validate_statistics" in ws.calls
+
+    def test_validation_clear_shows_not_current(self):
+        from utils.ha.ha_rest_client import FakeHARestClient
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        from utils.ha.sensor_stats_evidence import build_sensor_stats_evidence
+
+        ws = FakeHAWebSocketClient()
+        ws.set_statistics_metadata({"sensor.pace": dict(self._PACE_META)})
+        rest = FakeHARestClient(states=[self._pace_state()])
+        result = asyncio.run(
+            build_sensor_stats_evidence(
+                "sensor/stats:dev", [self._pace_issue()], ws, rest
+            )
+        )
+        assert "recorder validation: no current problem" in result
+        assert "diagnosis hint: not_current" in result
+
+    def test_validation_failure_reported(self):
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        from utils.ha.sensor_stats_evidence import build_sensor_stats_evidence
+
+        class _NoValidate(FakeHAWebSocketClient):
+            async def validate_statistics(self):
+                raise RuntimeError("boom")
+
+        result = asyncio.run(
+            build_sensor_stats_evidence(
+                "sensor/stats:dev", [self._pace_issue()], _NoValidate()
+            )
+        )
+        assert "recorder validation: unavailable (call failed)" in result
+        assert "current state: (not fetched)" in result
+        assert "diagnosis hint: unknown" in result
 
     def test_graceful_on_ws_error(self):
         """Evidence builder returns usable text even when WS calls raise."""
@@ -23664,6 +23761,86 @@ class TestBuildSensorStatsEvidence:
         # Should still return a string with basic issue info
         assert "sensor/stats:dev-123" in result
         assert "Issue count: 1" in result
+
+
+class TestStatsDiagnosisHint:
+    """stats_diagnosis_hint: deterministic source_broken / metadata_stale split."""
+
+    _PH = {"statistic_id": "sensor.pace", "state_unit": "m/s"}
+    _META_NONE = {"statistics_unit_of_measurement": None, "unit_class": "unitless"}
+    _PROB = [{"type": "units_changed"}]
+
+    def _state(self, value="1", unit="m/s", state_class="measurement") -> dict:
+        attrs = {}
+        if unit is not None:
+            attrs["unit_of_measurement"] = unit
+        if state_class is not None:
+            attrs["state_class"] = state_class
+        return {"state": value, "attributes": attrs}
+
+    def _hint(self, **kw):
+        from utils.ha.sensor_stats_evidence import stats_diagnosis_hint
+
+        args = {
+            "translation_key": "units_changed",
+            "placeholders": self._PH,
+            "state": self._state(),
+            "metadata": self._META_NONE,
+            "problems": self._PROB,
+        }
+        args.update(kw)
+        return stats_diagnosis_hint(**args)
+
+    def test_metadata_stale(self):
+        assert self._hint() == "metadata_stale"
+
+    def test_no_state_is_unknown(self):
+        assert self._hint(state=None) == "unknown"
+
+    def test_unavailable_is_unknown(self):
+        assert self._hint(state=self._state(value="unavailable")) == "unknown"
+        assert self._hint(state=self._state(value="unknown")) == "unknown"
+
+    def test_validation_clear_is_not_current(self):
+        assert self._hint(problems=[]) == "not_current"
+
+    def test_validation_unknown_still_diagnoses(self):
+        assert self._hint(problems=None) == "metadata_stale"
+
+    def test_state_class_removed_without_class_is_source_broken(self):
+        assert (
+            self._hint(
+                translation_key="state_class_removed",
+                state=self._state(state_class=None),
+            )
+            == "source_broken"
+        )
+
+    def test_state_class_removed_with_class_is_unknown(self):
+        assert self._hint(translation_key="state_class_removed") == "unknown"
+
+    def test_units_changed_lost_unit_is_source_broken(self):
+        assert (
+            self._hint(
+                state=self._state(unit=None),
+                metadata={"statistics_unit_of_measurement": "m/s"},
+            )
+            == "source_broken"
+        )
+
+    def test_units_changed_no_metadata_is_unknown(self):
+        assert self._hint(metadata=None) == "unknown"
+
+    def test_unit_mismatch_with_placeholder_is_unknown(self):
+        assert self._hint(state=self._state(unit="km/h")) == "unknown"
+
+    def test_same_unit_as_metadata_is_unknown(self):
+        assert (
+            self._hint(metadata={"statistics_unit_of_measurement": "m/s"}) == "unknown"
+        )
+
+    def test_other_translation_key_is_unknown(self):
+        assert self._hint(translation_key="mean_type_changed") == "unknown"
 
 
 # ── Sensor statistics routing in poll_for_repairs ────────────────────────────
