@@ -573,6 +573,22 @@ class HAWebSocketClient:  # pragma: no cover
         result = await self._call("recorder/validate_statistics")
         return result if isinstance(result, dict) else {}
 
+    async def update_statistics_metadata(
+        self, statistic_id: str, unit_of_measurement: str, unit_class: str | None
+    ) -> None:
+        """WS ``recorder/update_statistics_metadata``: replace the stored unit.
+
+        Writes the recorder DB.  Historic values are not converted.  HA requires
+        ``unit_class`` since 2026.11 (``None`` is valid for units with no converter).
+        Callers must run the backup chain first (ADR 002).
+        """
+        await self._call(
+            "recorder/update_statistics_metadata",
+            statistic_id=statistic_id,
+            unit_class=unit_class,
+            unit_of_measurement=unit_of_measurement,
+        )
+
     async def get_lovelace_dashboards(self) -> list[dict]:
         """List all named dashboards via lovelace/dashboards/list."""
         ws = await self._connect_and_auth()
@@ -691,6 +707,10 @@ class FakeHAWebSocketClient:
         self._statistics_metadata: dict[str, dict] = {}
         # validate_statistics: statistic_id → list of problems
         self._statistics_validation: dict[str, list[dict]] = {}
+        self.statistics_metadata_updates: list[tuple[str, str, str | None]] = []
+        self._update_statistics_metadata_error: Exception | None = None
+        # True: a successful update clears the statistic's validation problems.
+        self._update_statistics_metadata_clears: bool = True
         self.calls: list[str] = []
         # validate_automation_config: pre-loaded validation result per call index
         self._validate_automation_result: dict = {}
@@ -903,3 +923,17 @@ class FakeHAWebSocketClient:
     def set_statistics_validation(self, data: dict[str, list[dict]]) -> None:
         """Pre-load recorder/validate_statistics output for tests."""
         self._statistics_validation = data
+
+    async def update_statistics_metadata(
+        self, statistic_id: str, unit_of_measurement: str, unit_class: str | None
+    ) -> None:
+        self.calls.append(
+            f"update_statistics_metadata:{statistic_id}:{unit_of_measurement}:{unit_class}"
+        )
+        if self._update_statistics_metadata_error is not None:
+            raise self._update_statistics_metadata_error
+        self.statistics_metadata_updates.append(
+            (statistic_id, unit_of_measurement, unit_class)
+        )
+        if self._update_statistics_metadata_clears:
+            self._statistics_validation.pop(statistic_id, None)

@@ -39,12 +39,17 @@ async def build_sensor_stats_evidence(
     issues: "list[HARepairIssue]",
     ws_client: "HAWebSocketClientProtocol",
     rest_client: Optional["HARestClientProtocol"] = None,
+    hints_out: Optional[dict[str, dict]] = None,
 ) -> str:
     """Build a human-readable evidence block for a sensor stats issue group.
 
     Fetches current entity attributes, statistics metadata, device registry
     info, and the last statistics row date.  Returns a plain-text string
     suitable for pre-injection as ``initial_context``.
+
+    When ``hints_out`` is given it is filled with statistic_id →
+    ``{"hint", "metadata_unit", "metadata_unit_class"}`` so ``finish_sensor_stats``
+    can check a proposed metadata fix against the same evidence (#1437).
     """
     statistic_ids = [
         issue.data.get("translation_placeholders", {}).get("statistic_id", "")
@@ -187,6 +192,12 @@ async def build_sensor_stats_evidence(
             problems=problems,
         )
         lines.append(f"  diagnosis hint: {hint}")
+        if hints_out is not None:
+            hints_out[sid] = {
+                "hint": hint,
+                "metadata_unit": meta.get("statistics_unit_of_measurement"),
+                "metadata_unit_class": meta.get("unit_class"),
+            }
 
         # Last stats row.
         last_date = last_stats_dates.get(sid)
@@ -282,6 +293,98 @@ def stats_diagnosis_hint(
         if cur_unit is not None and cur_unit == expected_unit and cur_unit != meta_unit:
             return HINT_METADATA_STALE
     return HINT_UNKNOWN
+
+
+def validate_metadata_fixes(
+    fixes: list,
+    issues: "list[HARepairIssue]",
+    hints: dict[str, dict],
+) -> tuple[list[dict], Optional[str]]:
+    """Check ``finish_sensor_stats.metadata_fixes`` against the issue and evidence.
+
+    A fix is accepted only for a ``units_changed`` issue in this group whose
+    evidence hint is ``metadata_stale`` and whose proposed unit equals the issue's
+    ``state_unit``.  ``unit_class`` always comes from the issue's
+    ``state_unit_class`` placeholder, never from the model.
+
+    Returns ``(normalized, None)`` or ``([], error)``.  Each normalized fix has
+    ``statistic_id``, ``unit``, ``unit_class``, ``old_unit``, ``old_unit_class``,
+    ``issue_id``, ``issue_key``.
+    """
+    by_sid = {
+        iss.data.get("translation_placeholders", {}).get("statistic_id", ""): iss
+        for iss in issues
+    }
+    out: list[dict] = []
+    seen: set[str] = set()
+    for fix in fixes:
+        if not isinstance(fix, dict):
+            return [], "each metadata_fixes item must be an object"
+        sid = str(fix.get("statistic_id", ""))
+        unit = fix.get("unit")
+        iss = by_sid.get(sid) if sid else None
+        if iss is None:
+            return [], f"{sid!r} is not a statistic_id in this issue group"
+        if sid in seen:
+            return [], f"{sid!r} is listed twice"
+        seen.add(sid)
+        if iss.translation_key != "units_changed":
+            return [], (
+                f"{sid}: metadata_fixes applies only to units_changed issues,"
+                f" not {iss.translation_key}"
+            )
+        hint = (hints.get(sid) or {}).get("hint", HINT_UNKNOWN)
+        if hint != HINT_METADATA_STALE:
+            return [], (
+                f"{sid}: diagnosis hint is {hint}, not {HINT_METADATA_STALE};"
+                " omit metadata_fixes for this sensor"
+            )
+        placeholders = iss.data.get("translation_placeholders", {})
+        state_unit = placeholders.get("state_unit")
+        if "state_unit_class" not in placeholders or not state_unit:
+            return [], f"{sid}: the HA issue does not state the new unit class"
+        if unit != state_unit:
+            return [], f"{sid}: unit must be the issue's state_unit {state_unit!r}"
+        out.append(
+            {
+                "statistic_id": sid,
+                "unit": state_unit,
+                "unit_class": placeholders.get("state_unit_class"),
+                "old_unit": (hints.get(sid) or {}).get("metadata_unit"),
+                "old_unit_class": (hints.get(sid) or {}).get("metadata_unit_class"),
+                "issue_id": iss.issue_id,
+                "issue_key": iss.issue_key,
+            }
+        )
+    return out, None
+
+
+def stats_fix_still_needed(
+    fix: dict, validation: dict[str, list[dict]]
+) -> Optional[str]:
+    """Preflight for the card's metadata fix.  Returns None if the fix still applies.
+
+    The live ``recorder/validate_statistics`` result must still list
+    ``units_changed`` for the statistic with the same ``state_unit`` and
+    ``state_unit_class`` the card was built from.
+    """
+    sid = fix.get("statistic_id", "")
+    problems = validation.get(sid, [])
+    match = next((p for p in problems if p.get("type") == "units_changed"), None)
+    if match is None:
+        return f"{sid}: HA no longer reports units_changed for this sensor"
+    data = match.get("data", {}) or {}
+    if data.get("state_unit") != fix.get("unit"):
+        return (
+            f"{sid}: the sensor's unit is now {data.get('state_unit')!r},"
+            f" not {fix.get('unit')!r}"
+        )
+    if data.get("state_unit_class") != fix.get("unit_class"):
+        return (
+            f"{sid}: the unit class is now {data.get('state_unit_class')!r},"
+            f" not {fix.get('unit_class')!r}"
+        )
+    return None
 
 
 def device_id_for_issue(

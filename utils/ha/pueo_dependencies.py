@@ -198,6 +198,11 @@ PUEO_HA_DEPENDENCIES: dict[str, list[dict[str, Any]]] = {
             "terms": ["validate_statistics"],
         },
         {
+            "cmd": "recorder/update_statistics_metadata",
+            "feature": "update stored statistics unit (sensor stats card fix)",
+            "terms": ["update_statistics_metadata"],
+        },
+        {
             "cmd": "lovelace/dashboards/list",
             "feature": "dashboard listing (lovelace monitor)",
         },
