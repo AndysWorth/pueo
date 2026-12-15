@@ -8722,6 +8722,7 @@ class TestSeedRegistry:
             sig_update("core_bc", "homeassistant"),
             sig_update("core_screen", "homeassistant"),
             sig_update("core_pueo", "homeassistant"),
+            sig_update("addon_pueo", "api endpoints"),
             sig_update("os", "home_assistant_operating_system"),
             sig_update("supervisor", "home_assistant_supervisor"),
             sig_host_health("resolution_issue", "rpi_firmware_update_blocked"),

@@ -1802,6 +1802,211 @@ def _bc_session_outcome(
     return loop_outcome
 
 
+async def _run_pueo_impact_sessions(
+    executor: Any,
+    dep_hits: dict[str, list],
+    manifest: dict[str, list[dict]],
+    signature_type: str,
+    subject_key: str,
+    knowledge_store: Optional[Any] = None,
+) -> None:
+    """Run one one-shot ``finish_pueo_impact`` session per dependency term (#1235).
+
+    Shared by the Core release report and add-ons Pueo depends on (#1426).
+    *dep_hits* maps each term to its ``PueoDependencyHit`` list; *manifest* is the
+    section-shaped dependency manifest the hits came from.  Terms already in
+    ``executor._pueo_verdicts`` (carried over) are skipped; a term whose session
+    does not finish gets a ``dev_check`` "assessment did not complete" verdict.
+    """
+    from utils.agent.agent_loop import AgentLoop
+    from utils.agent.tool_registry import build_pueo_impact_registry
+    from utils.agent.work_queue import get_work_queue_or_none
+    from utils.core.prompts import load_agent_prompt
+    from utils.knowledge.runbook_signature import sig_update as _sig_update_pueo
+    from utils.llm.llm_factory import make_llm_client
+
+    # Build a {term: [(section, entry), ...]} index for context rendering.
+    from utils.ha.pueo_dependencies import (
+        dependency_term_index as _dep_term_idx,
+    )
+
+    _term_index = _dep_term_idx(manifest)
+
+    for _dep_term, _dep_hit_list in dep_hits.items():
+        if _dep_term in executor._pueo_verdicts:  # type: ignore[attr-defined]
+            continue
+        _pueo_wq = get_work_queue_or_none()
+        if _pueo_wq is not None:
+            _pueo_wq.set_running_detail(f"assessing pueo impact: {_dep_term}")
+
+        executor._current_pueo_dependency = _dep_term  # type: ignore[attr-defined]
+        executor._current_pueo_snippets = [h.snippet for h in _dep_hit_list]  # type: ignore[attr-defined]
+        executor._pueo_rejection_note = ""  # type: ignore[attr-defined]
+
+        # Render manifest entries for this term.
+        _manifest_lines: list[str] = []
+        for _section, _entry in _term_index.get(_dep_term, []):
+            _key = str(
+                _entry.get("cmd")
+                or _entry.get("path")
+                or _entry.get("domain")
+                or _entry.get("pattern", "")
+            )
+            _note = f" — {_entry['note']}" if _entry.get("note") else ""
+            _manifest_lines.append(f"  - [{_section}] {_key}{_note}")
+        _manifest_block = (
+            "\n".join(_manifest_lines)
+            if _manifest_lines
+            else "  (no manifest entries found)"
+        )
+
+        # Render snippets.
+        _snippet_block = "\n\n".join(f"[{h.source}] {h.snippet}" for h in _dep_hit_list)
+
+        _pueo_context = (
+            f"Pueo-dependency impact assessment for: **{_dep_term}**\n\n"
+            f"## Manifest entries Pueo uses for this term\n\n"
+            f"{_manifest_block}\n\n"
+            f"## Release-note snippets mentioning '{_dep_term}'\n\n"
+            f"{_snippet_block}"
+        )
+
+        _pueo_outcome = "failed"
+        _pueo_num_predict = 500
+        for _attempt in range(2):
+            _pueo_t0 = time.monotonic()
+            try:
+                _pueo_prompt = load_agent_prompt("pueo_impact", "finish_pueo_impact")
+                _pueo_llm = make_llm_client()  # pragma: no cover
+                _pueo_loop = AgentLoop(
+                    llm_client=_pueo_llm,
+                    tool_executor=executor,
+                    tool_registry=build_pueo_impact_registry(),
+                    system_prompt=_pueo_prompt,
+                    terminal_tool_name="finish_pueo_impact",
+                    trigger="update_poll",
+                    activity_type="pueo_impact",
+                    db_path=DB_PATH,
+                    knowledge_store=knowledge_store,
+                    capture_llm=True,
+                    max_tool_calls=1,
+                    distill=False,
+                    think=False,
+                    limit_review=False,
+                    num_predict=_pueo_num_predict,
+                    knowledge_scope="runbook_only",
+                )
+                _retry_note = executor._pueo_rejection_note  # type: ignore[attr-defined]
+                _pueo_result = await _pueo_loop.run(
+                    _pueo_context + (f"\n\nNote: {_retry_note}" if _retry_note else ""),
+                    signature=_sig_update_pueo(
+                        signature_type,
+                        _dep_term,
+                    ),
+                    subject_key=subject_key,
+                )
+                _pueo_elapsed = round(time.monotonic() - _pueo_t0, 1)
+                _pueo_outcome = (
+                    "success"
+                    if _dep_term in executor._pueo_verdicts  # type: ignore[attr-defined]
+                    else _pueo_result.outcome
+                )
+                log.info(
+                    "pueo_impact_done",
+                    dependency=_dep_term,
+                    elapsed=_pueo_elapsed,
+                    outcome=_pueo_outcome,
+                    attempt=_attempt + 1,
+                )
+                if _pueo_outcome == "success":
+                    break
+                if _attempt == 0:
+                    log.warning(
+                        "pueo_impact_incomplete_retrying",
+                        dependency=_dep_term,
+                        outcome=_pueo_outcome,
+                    )
+                    # Truncation: double num_predict for the retry.
+                    if _pueo_result.stuck_reason == "output_truncated":
+                        _pueo_num_predict = _pueo_num_predict * 2
+            except Exception as _pe:
+                _pueo_elapsed = round(time.monotonic() - _pueo_t0, 1)
+                log.warning(
+                    "pueo_impact_failed",
+                    dependency=_dep_term,
+                    attempt=_attempt + 1,
+                    error=str(_pe),
+                )
+        if _pueo_outcome != "success":
+            # Fall back to dev_check so the dependency appears in verdicts.
+            executor._pueo_verdicts[_dep_term] = {  # type: ignore[attr-defined]
+                "dependency": _dep_term,
+                "verdict": "dev_check",
+                "quote": "",
+                "reason": "assessment did not complete",
+            }
+            log.warning(
+                "pueo_impact_incomplete",
+                dependency=_dep_term,
+                outcome=_pueo_outcome,
+            )
+
+
+async def _run_addon_pueo_impact(
+    executor: Any,
+    update: UpdateStatus,
+    slug: str,
+    knowledge_store: Optional[Any] = None,
+) -> None:
+    """Pueo-impact pass for an add-on Pueo itself depends on (#1426).
+
+    No-op unless *slug* matches ``PUEO_ADDON_DEPENDENCIES``.  Fetches the add-on's
+    release notes the same way the analysis tool does (range-sliced changelog plus
+    upstream releases), scans them for the add-on manifest's terms and runs one
+    ``finish_pueo_impact`` session per term with hits.  The verdicts stay on the
+    executor, so ``finish_update_analysis`` applies them as for Core.
+    """
+    from utils.ha.pueo_dependencies import addon_dependency_for
+    from utils.knowledge.ha_release_report import find_pueo_dependency_hits
+
+    dep = addon_dependency_for(slug)
+    if dep is None:
+        return
+    name, entry = dep
+    executor.clear_pueo_impact_state()
+    try:
+        notes = await executor._get_update_release_notes(update.latest_version)
+    except Exception as exc:
+        log.warning("addon_pueo_impact_notes_failed", addon=name, error=str(exc))
+        return
+    if not notes.success or not notes.output:
+        log.info("addon_pueo_impact_no_notes", addon=name, error=notes.error)
+        return
+    hits = find_pueo_dependency_hits(
+        [("release_notes", notes.output)], entry["manifest"]
+    )
+    log.info(
+        "addon_pueo_impact_scan",
+        addon=name,
+        version=update.latest_version,
+        hits=len(hits),
+        dependencies=sorted({h.dependency for h in hits}),
+    )
+    if not hits:
+        return
+    dep_hits: dict[str, list] = {}
+    for hit in hits:
+        dep_hits.setdefault(hit.dependency, []).append(hit)
+    await _run_pueo_impact_sessions(
+        executor,
+        dep_hits,
+        entry["manifest"],
+        "addon_pueo",
+        update.entity_id,
+        knowledge_store,
+    )
+
+
 async def _run_update_analysis(
     update: UpdateStatus,
     ssh_client: Optional[SSHClientProtocol] = None,
@@ -1907,6 +2112,7 @@ async def _run_update_analysis(
         # use it in `ha apps info <slug>` without guessing.  update.component is the
         # HA entity component name (e.g. "matter_server"), which may differ from the
         # actual slug (e.g. "core_matter_server"); resolve via `ha apps list --raw-json`.
+        _resolved_slug: Optional[str] = None
         if _update_type_early == "addon":
             _resolved_slug = await _resolve_addon_slug(
                 update.component,
@@ -2037,6 +2243,15 @@ async def _run_update_analysis(
                     )
             except Exception:  # nosec B110
                 pass
+
+        # ── Add-ons Pueo depends on: Pueo-impact sessions (#1426) ────────────
+        if _update_type_early == "addon":
+            await _run_addon_pueo_impact(
+                executor,
+                update,
+                _resolved_slug or update.component,
+                knowledge_store,
+            )
 
         # ── Core: build report + run screening batches (S3) ──────────────
         # For Core updates only: build the structured release report (step 1),
@@ -2659,12 +2874,8 @@ async def _run_update_analysis(
         # Runs after BC assessment so both passes share the same WorkItem and the
         # no-concurrent-LLM rule is satisfied.
         if _rpt is not None and _rpt.pueo_dependency_hits:
-            from utils.agent.tool_registry import build_pueo_impact_registry
             from utils.knowledge.ha_release_report import (
                 carry_over_pueo_verdicts,
-            )
-            from utils.knowledge.runbook_signature import (
-                sig_update as _sig_update_pueo,
             )
             from utils.ha.pueo_dependencies import PUEO_HA_DEPENDENCIES
 
@@ -2686,136 +2897,14 @@ async def _run_update_analysis(
                     total=len(_dep_hits),
                 )
 
-            # Build a {term: [(section, entry), ...]} index for context rendering.
-            from utils.ha.pueo_dependencies import (
-                dependency_term_index as _dep_term_idx,
+            await _run_pueo_impact_sessions(
+                executor,
+                _dep_hits,
+                PUEO_HA_DEPENDENCIES,
+                "core_pueo",
+                update.entity_id,
+                knowledge_store,
             )
-
-            _term_index = _dep_term_idx(PUEO_HA_DEPENDENCIES)
-
-            for _dep_term, _dep_hit_list in _dep_hits.items():
-                if _dep_term in executor._pueo_verdicts:  # type: ignore[attr-defined]
-                    continue
-                _pueo_wq = get_work_queue_or_none()
-                if _pueo_wq is not None:
-                    _pueo_wq.set_running_detail(f"assessing pueo impact: {_dep_term}")
-
-                executor._current_pueo_dependency = _dep_term  # type: ignore[attr-defined]
-                executor._current_pueo_snippets = [h.snippet for h in _dep_hit_list]  # type: ignore[attr-defined]
-                executor._pueo_rejection_note = ""  # type: ignore[attr-defined]
-
-                # Render manifest entries for this term.
-                _manifest_lines: list[str] = []
-                for _section, _entry in _term_index.get(_dep_term, []):
-                    _key = str(
-                        _entry.get("cmd")
-                        or _entry.get("path")
-                        or _entry.get("domain")
-                        or _entry.get("pattern", "")
-                    )
-                    _note = f" — {_entry['note']}" if _entry.get("note") else ""
-                    _manifest_lines.append(f"  - [{_section}] {_key}{_note}")
-                _manifest_block = (
-                    "\n".join(_manifest_lines)
-                    if _manifest_lines
-                    else "  (no manifest entries found)"
-                )
-
-                # Render snippets.
-                _snippet_block = "\n\n".join(
-                    f"[{h.source}] {h.snippet}" for h in _dep_hit_list
-                )
-
-                _pueo_context = (
-                    f"Pueo-dependency impact assessment for: **{_dep_term}**\n\n"
-                    f"## Manifest entries Pueo uses for this term\n\n"
-                    f"{_manifest_block}\n\n"
-                    f"## Release-note snippets mentioning '{_dep_term}'\n\n"
-                    f"{_snippet_block}"
-                )
-
-                _pueo_outcome = "failed"
-                _pueo_num_predict = 500
-                for _attempt in range(2):
-                    _pueo_t0 = time.monotonic()
-                    try:
-                        _pueo_prompt = load_agent_prompt(
-                            "pueo_impact", "finish_pueo_impact"
-                        )
-                        _pueo_llm = make_llm_client()  # pragma: no cover
-                        _pueo_loop = AgentLoop(
-                            llm_client=_pueo_llm,
-                            tool_executor=executor,
-                            tool_registry=build_pueo_impact_registry(),
-                            system_prompt=_pueo_prompt,
-                            terminal_tool_name="finish_pueo_impact",
-                            trigger="update_poll",
-                            activity_type="pueo_impact",
-                            db_path=DB_PATH,
-                            knowledge_store=knowledge_store,
-                            capture_llm=True,
-                            max_tool_calls=1,
-                            distill=False,
-                            think=False,
-                            limit_review=False,
-                            num_predict=_pueo_num_predict,
-                            knowledge_scope="runbook_only",
-                        )
-                        _retry_note = executor._pueo_rejection_note  # type: ignore[attr-defined]
-                        _pueo_result = await _pueo_loop.run(
-                            _pueo_context
-                            + (f"\n\nNote: {_retry_note}" if _retry_note else ""),
-                            signature=_sig_update_pueo(
-                                "core_pueo",
-                                _dep_term,
-                            ),
-                            subject_key=update.entity_id,
-                        )
-                        _pueo_elapsed = round(time.monotonic() - _pueo_t0, 1)
-                        _pueo_outcome = (
-                            "success"
-                            if _dep_term in executor._pueo_verdicts  # type: ignore[attr-defined]
-                            else _pueo_result.outcome
-                        )
-                        log.info(
-                            "pueo_impact_done",
-                            dependency=_dep_term,
-                            elapsed=_pueo_elapsed,
-                            outcome=_pueo_outcome,
-                            attempt=_attempt + 1,
-                        )
-                        if _pueo_outcome == "success":
-                            break
-                        if _attempt == 0:
-                            log.warning(
-                                "pueo_impact_incomplete_retrying",
-                                dependency=_dep_term,
-                                outcome=_pueo_outcome,
-                            )
-                            # Truncation: double num_predict for the retry.
-                            if _pueo_result.stuck_reason == "output_truncated":
-                                _pueo_num_predict = _pueo_num_predict * 2
-                    except Exception as _pe:
-                        _pueo_elapsed = round(time.monotonic() - _pueo_t0, 1)
-                        log.warning(
-                            "pueo_impact_failed",
-                            dependency=_dep_term,
-                            attempt=_attempt + 1,
-                            error=str(_pe),
-                        )
-                if _pueo_outcome != "success":
-                    # Fall back to dev_check so the dependency appears in verdicts.
-                    executor._pueo_verdicts[_dep_term] = {  # type: ignore[attr-defined]
-                        "dependency": _dep_term,
-                        "verdict": "dev_check",
-                        "quote": "",
-                        "reason": "assessment did not complete",
-                    }
-                    log.warning(
-                        "pueo_impact_incomplete",
-                        dependency=_dep_term,
-                        outcome=_pueo_outcome,
-                    )
 
             # Persist pueo_verdicts to report JSON.
             if executor._pueo_verdicts:  # type: ignore[attr-defined]
@@ -3414,8 +3503,13 @@ async def _send_post_update_card(
     stage: str = "",
     error: str = "",
     disk_dip_gb: Optional[float] = None,
+    link_check: Optional[Any] = None,
 ) -> None:
-    """Send an informational result card after an update attempt."""
+    """Send an informational result card after an update attempt.
+
+    *link_check* is a ``NetAlertXLinkCheck`` from the post-update check of an
+    add-on Pueo depends on (#1426).
+    """
     nid = notification_id or str(uuid.uuid4())
     if update.component == "restart":
         subject = "HA Core restarted" if success else "Restart failed — check HA UI"
@@ -3435,6 +3529,8 @@ async def _send_post_update_card(
         else:
             outcome = "timed out — check HA UI"
         subject = f"Update {outcome}: {update.component} → {update.latest_version}"
+        if link_check is not None and not link_check.ok:
+            subject += " — Pueo's NetAlertX link broken"
     body_lines = [
         f"Component: {update.component}",
         f"Version: {update.installed_version} → {update.latest_version}",
@@ -3458,6 +3554,8 @@ async def _send_post_update_card(
             f"Upgrade advisor regressions ({len(advisor_regressions)}): "
             + "; ".join(advisor_regressions[:3])
         )
+    if link_check is not None:
+        body_lines.append(link_check.summary())
     if disk_dip_gb is not None:
         body_lines.append(
             f"Disk dipped to {disk_dip_gb:.1f} GB during the update"
@@ -3491,6 +3589,8 @@ async def _send_post_update_card(
         payload["advisor_regressions"] = advisor_regressions
     if disk_dip_gb is not None:
         payload["disk_dip_gb"] = round(disk_dip_gb, 2)
+    if link_check is not None:
+        payload["pueo_link_check"] = link_check.as_payload()
     log.info(
         "post_update_card_sent",
         component=update.component,
@@ -3808,6 +3908,55 @@ async def execute_os_update(
     return success
 
 
+async def _post_update_link_check(
+    update: UpdateStatus,
+    ssh_client: SSHClientProtocol,
+    slug: str,
+    _check: Optional[Callable[..., Any]] = None,
+) -> Optional[Any]:
+    """Check Pueo's link to an add-on it depends on after that add-on updated (#1426).
+
+    Returns a ``NetAlertXLinkCheck``, or None when the add-on is not a Pueo
+    dependency with a link check.  Never raises.
+    """
+    from utils.ha.pueo_dependencies import addon_dependency_for
+
+    dep = addon_dependency_for(slug or update.component)
+    if dep is None or dep[0] != "netalertx":
+        return None
+    from netalertx.link_check import NetAlertXLinkCheck, check_netalertx_link
+
+    try:
+        import config as _cfg
+
+        check = _check or check_netalertx_link
+        if _check is None:  # pragma: no cover — real API client
+            from netalertx.api_client import NetAlertXAPIClient
+
+            api: Any = NetAlertXAPIClient(
+                f"http://{_cfg.NETALERTX_HOST}:{_cfg.NETALERTX_API_PORT}",
+                _cfg.NETALERTX_API_TOKEN,
+            )
+        else:
+            api = None
+        result = await check(
+            ssh_client,
+            slug or _cfg.NETALERTX_ADDON_SLUG or update.component,
+            api,
+            configured_token=_cfg.NETALERTX_API_TOKEN,
+        )
+        log.info(
+            "addon_post_update_link_check",
+            component=update.component,
+            ok=result.ok,
+            failed_step=result.failed_step,
+        )
+        return result
+    except Exception as exc:
+        log.warning("addon_post_update_link_check_failed", error=str(exc)[:200])
+        return NetAlertXLinkCheck(ok=False, failed_step="check", detail=str(exc)[:200])
+
+
 async def execute_addon_update(
     update: UpdateStatus,
     ssh_client: SSHClientProtocol,
@@ -3816,8 +3965,14 @@ async def execute_addon_update(
     _poll: Optional[Callable] = None,
     ha_rest_client: Optional[HARestClientProtocol] = None,
     ws_client: Optional[HAWebSocketClientProtocol] = None,
+    _link_check: Optional[Callable[..., Any]] = None,
 ) -> UpdateExecResult:
-    """Execute add-on update: backup → update.install REST service → poll → result card."""
+    """Execute add-on update: backup → update.install REST service → poll → result card.
+
+    After a successful update of an add-on Pueo depends on (NetAlertX), the
+    post-update card carries a link check (#1426).  *_link_check* replaces
+    ``netalertx.link_check.check_netalertx_link`` in tests.
+    """
     global _ssh_transport_update_in_progress
     from .ha_agent_advanced import (
         execute_remote_backup,
@@ -4080,8 +4235,33 @@ async def execute_addon_update(
                     "success": True,
                 },
             )
+            _link = await _post_update_link_check(
+                update,
+                ssh_client,
+                _ep_match.group(1) if _ep_match else "",
+                _link_check,
+            )
+            if _link is not None:
+                await asyncio.to_thread(
+                    _tl,
+                    "INFO" if _link.ok else "WARNING",
+                    f"{update.component}: {_link.summary()}",
+                    {
+                        "component": update.component,
+                        "version": update.latest_version,
+                        "step": "pueo_link_check",
+                        "success": _link.ok,
+                        "failed_step": _link.failed_step,
+                    },
+                )
             await _send_post_update_card(
-                update, notifier, True, "", _restart_note, stage="installed"
+                update,
+                notifier,
+                True,
+                "",
+                _restart_note,
+                stage="installed",
+                link_check=_link,
             )
             return UpdateExecResult(success=True, stage="installed")
         else:

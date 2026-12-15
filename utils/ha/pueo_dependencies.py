@@ -8,7 +8,7 @@ calls a WebSocket command or REST path that is not listed here.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Optional
 
 # SSH commands Pueo uses — kept for backwards compatibility; also in PUEO_HA_DEPENDENCIES.
 PUEO_SSH_COMMANDS = [
@@ -356,6 +356,80 @@ PUEO_HA_DEPENDENCIES: dict[str, list[dict[str, Any]]] = {
         },
     ],
 }
+
+# Add-ons Pueo itself depends on (#1426).  Each value has ``slug_match`` (a
+# substring of the Supervisor slug or update component), a ``feature`` line and a
+# ``manifest`` in the same section shape as PUEO_HA_DEPENDENCIES, so
+# find_pueo_dependency_hits() and the finish_pueo_impact sessions work unchanged.
+# ``tests/test_pueo_dependencies.py`` fails when NetAlertXAPIClient calls a path
+# not listed here.
+PUEO_ADDON_DEPENDENCIES: dict[str, dict[str, Any]] = {
+    "netalertx": {
+        "slug_match": "netalertx",
+        "feature": "network presence evidence, new-device cards, device name sync",
+        "manifest": {
+            "rest_paths": [
+                {"path": "GET /devices", "feature": "device list (presence, sync)"},
+                {"path": "GET /events", "feature": "new-device event poll"},
+                {"path": "GET /metrics", "feature": "scan metrics (health)"},
+                {"path": "POST /graphql", "feature": "settings query"},
+                {
+                    "path": "POST /nettools/trigger-scan",
+                    "feature": "on-demand ARP scan",
+                },
+                {"path": "GET /health", "feature": "post-update link check"},
+                {
+                    "path": "POST /device/<mac>/update-column",
+                    "feature": "device name sync",
+                },
+                {
+                    "path": "POST /device/<mac>/field/lock",
+                    "feature": "device name sync (field lock)",
+                },
+            ],
+            "api": [
+                {
+                    "cmd": "NetAlertX REST API (new, port 20212, Bearer token)",
+                    "feature": "every NetAlertX call Pueo makes",
+                    "note": (
+                        "Pueo uses only the NEW API on port 20212; it never calls"
+                        " the OLD php/server API endpoints"
+                    ),
+                    "terms": ["API endpoints", "API token"],
+                },
+            ],
+            "ssh_file_paths": [
+                {
+                    "path": "app.conf",
+                    "feature": "NetAlertX settings read/write (installer, healer)",
+                    "terms": ["app.conf"],
+                },
+                {
+                    "path": "db/app.db Settings table (API_TOKEN)",
+                    "feature": "API token read via SFTP",
+                    "terms": ["app.db"],
+                },
+            ],
+            "ssh_commands": [
+                {"cmd": "ha apps logs <slug>", "feature": "NetAlertX log monitor"},
+            ],
+        },
+    },
+}
+
+
+def addon_dependency_for(
+    slug_or_component: str,
+) -> Optional[tuple[str, dict[str, Any]]]:
+    """Return ``(name, entry)`` of the Pueo add-on dependency matching a slug, or None."""
+    key = (slug_or_component or "").lower()
+    if not key:
+        return None
+    for name, entry in PUEO_ADDON_DEPENDENCIES.items():
+        if entry["slug_match"] in key:
+            return name, entry
+    return None
+
 
 _PLACEHOLDER_RE = re.compile(r"\s*<[^>]*>")
 _REST_METHOD_RE = re.compile(r"^[A-Z]+\s+")
