@@ -3266,7 +3266,7 @@ async def run_pueo_self_check(
 
 _CORE_UPDATE_TIMEOUT = 480  # seconds
 _OS_UPDATE_TIMEOUT = 480
-_ADDON_UPDATE_TIMEOUT = 180
+_ADDON_UPDATE_TIMEOUT = 480  # matches Core/OS; Docker image pulls take 3-4 min
 _POLL_INTERVAL_CORE = 15
 _POLL_INTERVAL_OS = 15
 _POLL_INTERVAL_ADDON = 10

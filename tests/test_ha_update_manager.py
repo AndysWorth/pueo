@@ -16903,3 +16903,15 @@ class TestStripLongDescription:
         assert r.success and "Allow logging" not in r.output
         r2 = asyncio.run(ex._run_ha_command("ha apps list"))
         assert "Allow logging" in r2.output
+
+
+# ---------------------------------------------------------------------------
+# _ADDON_UPDATE_TIMEOUT regression guard (#1431)
+# ---------------------------------------------------------------------------
+
+
+def test_addon_update_timeout_at_least_480s():
+    """Add-on poll window must match Core/OS (480 s); Docker image pulls take 3-4 min."""
+    from agents.ha_update_manager import _ADDON_UPDATE_TIMEOUT
+
+    assert _ADDON_UPDATE_TIMEOUT >= 480
