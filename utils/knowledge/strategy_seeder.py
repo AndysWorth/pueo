@@ -175,6 +175,11 @@ _SEED_PROMPTS: list[tuple[str, str, str]] = [
         "pueo_impact session, pueo dependency break, hacs removed, ws command removed, rest path renamed, Pueo surface changed",
     ),
     (
+        "seed_update_addon_pueo_impact.md",
+        "Add-on Pueo-dependency impact assessment",
+        "addon pueo_impact session, netalertx api endpoints phasing out, old api, new api, app.conf, api token",
+    ),
+    (
         "seed_update_hacs.md",
         "HACS integration update analysis",
         "HACS update available, HACS integration update, custom integration update",
