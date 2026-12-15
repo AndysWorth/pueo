@@ -643,6 +643,146 @@ def _rewrite_github_release_url(url: str) -> str:
     return url
 
 
+# A changelog version header: "## 26.11.1 (2026-12-05)", "## [1.2.3] - date",
+# "### v0.32.0", "## 26.6.3-1", "## [2026.03.25-ab9deb66]".  Group 1 = dotted
+# numeric core, group 2 = optional "-suffix".
+_CHANGELOG_VERSION_HEADER_RE = re.compile(
+    r"^#{1,4}\s*\[?v?(\d+(?:\.\d+)+)(?:-([0-9A-Za-z]+))?\]?(?=[\s(\-]|$)"
+)
+_VERSION_CORE_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z]+))?")
+
+
+def _parse_changelog_version(version: str) -> Optional[tuple[int, ...]]:
+    """Leniently parse *version* into a comparable int tuple, or None.
+
+    ``v`` prefixes are dropped; a numeric ``-N`` suffix (add-on rebuilds such as
+    ``26.6.3-1``) sorts after the bare version; a non-numeric suffix (a commit
+    hash) is ignored.  Trailing zeros are stripped so ``1.2`` == ``1.2.0``.
+    """
+    m = _VERSION_CORE_RE.match(version.strip())
+    if not m:
+        return None
+    parts = [int(p) for p in m.group(1).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    suffix = m.group(2)
+    rebuild = int(suffix) if suffix and suffix.isdigit() else 0
+    # Pad the core to a fixed width so the rebuild number never compares
+    # against a version component.
+    return tuple(parts + [0] * (6 - len(parts))) + (rebuild,)
+
+
+def slice_changelog_to_range(text: str, installed: str, target: str) -> str:
+    """Keep only the changelog sections for versions in (installed, target].
+
+    Sections start at a markdown header that names a version (see
+    ``_CHANGELOG_VERSION_HEADER_RE``) and run until the next such header.  The
+    text is returned unchanged when either bound does not parse, when no version
+    headers are found, or when no section falls in the range (better to show
+    too much than to hide the target's notes).  A one-line note names the range
+    and lists the skipped intermediate versions so the agent sees them.
+    """
+    lo = _parse_changelog_version(installed) if installed else None
+    hi = _parse_changelog_version(target) if target else None
+    if lo is None or hi is None or lo >= hi:
+        return text
+    lines = text.splitlines()
+    starts: list[tuple[int, str, tuple[int, ...]]] = []
+    for idx, line in enumerate(lines):
+        m = _CHANGELOG_VERSION_HEADER_RE.match(line)
+        if not m:
+            continue
+        label = m.group(1) + (f"-{m.group(2)}" if m.group(2) else "")
+        parsed = _parse_changelog_version(label)
+        if parsed is not None:
+            starts.append((idx, label, parsed))
+    if not starts:
+        return text
+    kept: list[str] = []
+    kept_labels: list[str] = []
+    for n, (idx, label, parsed) in enumerate(starts):
+        if not (lo < parsed <= hi):
+            continue
+        end = starts[n + 1][0] if n + 1 < len(starts) else len(lines)
+        kept.append("\n".join(lines[idx:end]).rstrip())
+        kept_labels.append(label)
+    if not kept:
+        return text
+    if len(kept) == len(starts):
+        return text
+    header = (
+        f"[Changelog trimmed to versions after {installed} up to {target}: "
+        f"{', '.join(kept_labels)}.]"
+    )
+    return header + "\n\n" + "\n\n".join(kept)
+
+
+_GITHUB_REPO_URL_RE = re.compile(
+    r"^https?://github\.com/([^/\s]+)/([^/\s#?]+?)(?:\.git)?"
+    r"(?:/tree/([^/\s]+)(?:/([^\s#?]+?))?)?/?$"
+)
+
+
+def addon_changelog_url(url: Optional[str], slug: str, version: str) -> Optional[str]:
+    """Derive where an add-on's release notes live from Supervisor metadata.
+
+    *url* is the add-on's ``url`` from ``ha apps info <slug> --raw-json``; it
+    may hold several space-separated URLs (the first is used).  Rules:
+
+    - ``github.com/<o>/<r>/tree/<branch>/<path>`` → that folder's CHANGELOG.md
+    - ``github.com/<o>/app-<name>`` (per-app repos, e.g. home-assistant/app-ssh,
+      hassio-addons/app-tailscale) ship GitHub releases and no CHANGELOG.md →
+      the release tag for *version*
+    - ``github.com/<o>/<r>`` (multi-add-on repos) → ``<r>/HEAD/<folder>/CHANGELOG.md``
+      where folder is the slug minus its ``<repo-hash>_`` prefix
+
+    Returns None when the URL is missing or not a GitHub repository URL: the
+    caller must not guess one.
+    """
+    if not url:
+        return None
+    first = url.split()[0] if url.split() else ""
+    m = _GITHUB_REPO_URL_RE.match(first)
+    if not m:
+        return None
+    owner, repo, branch, path = m.group(1), m.group(2), m.group(3), m.group(4)
+    if branch:
+        folder = f"{path.rstrip('/')}/" if path else ""
+        return f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{folder}CHANGELOG.md"
+    if repo.startswith("app-"):
+        if not version:
+            return f"https://github.com/{owner}/{repo}/releases"
+        return f"https://github.com/{owner}/{repo}/releases/tag/{version}"
+    folder = slug.split("_", 1)[1] if "_" in slug else slug
+    if not folder:
+        return None
+    return (
+        f"https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{folder}/CHANGELOG.md"
+    )
+
+
+async def _addon_changelog_url_for_slug(
+    slug: str, ssh_client: Any, version: str
+) -> Optional[str]:
+    """Read the add-on ``url`` via ``ha apps info <slug> --raw-json`` and derive
+    its changelog URL with ``addon_changelog_url``.  None on any error."""
+    try:
+        _, stdout, _ = await ssh_client.run(
+            f"ha apps info {slug} --raw-json", check=False
+        )
+        data = json.loads(stdout)
+        info = data.get("data", {}) if isinstance(data, dict) else {}
+        url = info.get("url") if isinstance(info, dict) else None
+    except Exception as exc:
+        log.warning(
+            "addon_changelog_url_lookup_failed",
+            slug=slug,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        return None
+    return addon_changelog_url(url if isinstance(url, str) else None, slug, version)
+
+
 async def _fetch_github_release_notes(version: str) -> str:  # pragma: no cover
     """Fetch release notes body from the GitHub API for a given HA Core version."""
     url = _GITHUB_API_URL.format(version=version)
@@ -685,6 +825,7 @@ async def fetch_release_notes_cached(
     *,
     entity_id: Optional[str] = None,
     release_url: Optional[str] = None,
+    changelog_url: Optional[str] = None,
     ws_fetcher=None,  # injectable: async callable(entity_id) -> str | None
     _fetcher=None,  # injectable for tests (HA Core GitHub fetch)
     _blog_post_fetcher=None,  # injectable for tests: callable(url) -> bytes|str
@@ -698,8 +839,10 @@ async def fetch_release_notes_cached(
     1. WS ``update/release_notes`` (when ``ws_fetcher`` and ``entity_id`` are
        provided) — most reliable for supervisor add-ons.
     2. ``release_url`` (HTTP fetch) — used when WS notes are absent.
-    3. A concrete CHANGELOG URL derived from the entity's component name in the
-       HA add-ons repo, suitable for the agent to fetch directly.
+    3. A concrete URL for the agent to fetch directly: the release_url repo's
+       CHANGELOG.md, else *changelog_url* (derived from the add-on's Supervisor
+       metadata by ``addon_changelog_url``).  No URL is guessed when neither is
+       known (#1422).
 
     Cache key for non-core: ``{entity_id}_{version}.txt`` to avoid collisions
     between different add-ons that share a version string (e.g. ``0.7.1``).
@@ -780,10 +923,9 @@ async def fetch_release_notes_cached(
                     error=f"{type(exc).__name__}: {exc}",
                 )
 
-        # 3. Build a concrete CHANGELOG URL.  Use the owner/repo from release_url
-        # when available; fall back to home-assistant/addons only when the release_url
-        # itself comes from that repository (i.e. the entity is a real Supervisor
-        # add-on from the official store, not a HACS integration).
+        # 3. Build a concrete URL for the agent: the release_url repo's
+        # CHANGELOG.md (HACS integrations), else the Supervisor-derived add-on
+        # changelog URL.  Never guess one from the entity id (#1422).
         _changelog_url: Optional[str] = None
         if release_url:
             _m = _GITHUB_RELEASE_HTML_RE.match(release_url)
@@ -792,18 +934,8 @@ async def fetch_release_notes_cached(
                 _changelog_url = (
                     f"https://raw.githubusercontent.com/{_repo}/main/CHANGELOG.md"
                 )
-        if _changelog_url is None and entity_id:
-            # No release_url or non-GitHub URL: suggest the HA add-ons CHANGELOG
-            # only for entities that appear to be official Supervisor add-ons.
-            _eid_body = entity_id.removeprefix("update.")
-            if _eid_body.endswith("_update"):
-                _component = _eid_body[: -len("_update")]
-            else:
-                _component = _eid_body
-            _changelog_url = (
-                f"https://raw.githubusercontent.com/home-assistant/addons/master/"
-                f"{_component}/CHANGELOG.md"
-            )
+        if _changelog_url is None and changelog_url:
+            _changelog_url = changelog_url
         if _changelog_url is None:
             return "Release notes unavailable via WebSocket or release URL."
         return (
@@ -1559,6 +1691,10 @@ async def _run_update_analysis(
             )
             if _resolved_slug:
                 initial_context += f"\nSupervisor slug: {_resolved_slug}"
+                if getattr(update, "changelog_url", None) is None:
+                    update.changelog_url = await _addon_changelog_url_for_slug(
+                        _resolved_slug, _ssh, update.latest_version
+                    )
                 if _resolved_slug in _SSH_TRANSPORT_SLUGS:
                     initial_context += (
                         "\nNote: This add-on provides Pueo's SSH transport to HA. "

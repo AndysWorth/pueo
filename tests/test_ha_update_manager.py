@@ -1,5 +1,6 @@
 """Tests for ha_update_manager stuck-loop backoff behavior."""
 
+import asyncio
 import sqlite3
 import sys
 from pathlib import Path
@@ -1218,6 +1219,12 @@ class TestUpdateAnalysisContextBuilding:
                     side_effect=_fake_resolve,
                 )
             )
+            stack.enter_context(
+                mock.patch(
+                    "agents.ha_update_manager._addon_changelog_url_for_slug",
+                    new=mock.AsyncMock(return_value=None),
+                )
+            )
             MockLoop = mocks[0]
             mock_instance = MagicMock()
 
@@ -1897,6 +1904,10 @@ class TestFetchReleaseNotesCachedWS:
                 cache_dir=str(tmp_path / "cache"),
                 entity_id="update.openthread_border_router_update",
                 release_url=None,
+                changelog_url=(
+                    "https://raw.githubusercontent.com/o/r/HEAD/"
+                    "openthread_border_router/CHANGELOG.md"
+                ),
                 ws_fetcher=_fake_ws,
             )
 
@@ -2036,6 +2047,7 @@ class TestFetchReleaseNotesCachedWS:
                 cache_dir=str(tmp_path / "cache"),
                 entity_id="update.addon_update",
                 release_url="https://example.com/releases/1.0.0",
+                changelog_url="https://raw.githubusercontent.com/o/r/HEAD/a/CHANGELOG.md",
                 ws_fetcher=_fake_ws,
             )
 
@@ -4967,8 +4979,8 @@ class TestFetchReleaseNotesCachedGitHubRewrite:
         assert "basnijholt/spook" in result
         assert "home-assistant/addons" not in result
 
-    def test_step3_fallback_no_release_url_uses_addons(self, tmp_path):
-        """Step-3 with no release_url falls back to home-assistant/addons CHANGELOG."""
+    def test_step3_fallback_no_release_url_emits_no_guessed_url(self, tmp_path):
+        """No release_url and no changelog_url: no guessed URL (#1422)."""
         import asyncio
 
         async def _run():
@@ -4983,8 +4995,30 @@ class TestFetchReleaseNotesCachedGitHubRewrite:
             )
 
         result = asyncio.run(_run())
-        assert "home-assistant/addons" in result
-        assert "core_ssh" in result
+        assert result == "Release notes unavailable via WebSocket or release URL."
+        assert "home-assistant/addons" not in result
+
+    def test_step3_fallback_uses_changelog_url(self, tmp_path):
+        """Supervisor-derived changelog_url is offered when nothing else works."""
+        import asyncio
+
+        url = "https://raw.githubusercontent.com/o/r/HEAD/x/CHANGELOG.md"
+
+        async def _run():
+            from agents.ha_update_manager import fetch_release_notes_cached
+
+            return await fetch_release_notes_cached(
+                "5.11.1",
+                cache_dir=str(tmp_path / "cache5"),
+                entity_id="update.x_update",
+                release_url=None,
+                changelog_url=url,
+                ws_fetcher=None,
+            )
+
+        result = asyncio.run(_run())
+        assert result.startswith("Release notes unavailable")
+        assert result.endswith(url)
 
 
 # ---------------------------------------------------------------------------
@@ -8532,6 +8566,12 @@ class TestAddonInitialContextTransportNote:
                 mock.patch(
                     "agents.ha_update_manager._resolve_addon_slug",
                     side_effect=_fake_resolve,
+                )
+            )
+            stack.enter_context(
+                mock.patch(
+                    "agents.ha_update_manager._addon_changelog_url_for_slug",
+                    new=mock.AsyncMock(return_value=None),
                 )
             )
             MockLoop = mocks[0]
@@ -16127,3 +16167,397 @@ class TestExecuteCoreUpdateDiskPreflight:
                 )
             )
         assert backup_called == [True]
+
+
+# ---------------------------------------------------------------------------
+# #1422 — add-on changelog range slicing + Supervisor-derived changelog URL
+# ---------------------------------------------------------------------------
+
+_NAX_CHANGELOG = """## 26.11.1 (2026-12-05)
+- Update to latest upstream
+
+## 26.10.28 (2026-10-28)
+- Update to latest upstream
+
+## 26.6.3-1 (2026-06-19)
+- Suppress misleading capabilities alert
+
+## 26.6.3 (2026-06-05)
+- Update to latest upstream
+"""
+
+
+class TestSliceChangelogToRange:
+    def _s(self, text, lo, hi):
+        from agents.ha_update_manager import slice_changelog_to_range
+
+        return slice_changelog_to_range(text, lo, hi)
+
+    def test_keeps_only_target_section(self):
+        out = self._s(_NAX_CHANGELOG, "26.10.28", "26.11.1")
+        assert "## 26.11.1" in out
+        assert "## 26.10.28" not in out
+        assert out.startswith("[Changelog trimmed to versions after 26.10.28")
+
+    def test_rebuild_suffix_sorts_after_bare_version(self):
+        out = self._s(_NAX_CHANGELOG, "26.6.3", "26.10.28")
+        assert "## 26.6.3-1" in out
+        assert "## 26.10.28" in out
+        assert "## 26.6.3 (" not in out
+        assert "## 26.11.1" not in out
+        assert "26.10.28, 26.6.3-1" in out
+
+    def test_skipped_intermediate_versions_kept(self):
+        out = self._s(_NAX_CHANGELOG, "26.6.3", "26.11.1")
+        for v in ("26.11.1", "26.10.28", "26.6.3-1"):
+            assert f"## {v}" in out
+
+    def test_v_prefix_and_brackets(self):
+        text = (
+            "# Changelog\n\n## [v0.33.0] - 2026-12-01\n- new\n\n" "### v0.32.0\n- old\n"
+        )
+        out = self._s(text, "v0.32.0", "0.33.0")
+        assert "v0.33.0" in out
+        assert "- old" not in out
+        assert "# Changelog" not in out
+
+    def test_calver_with_hash_suffix(self):
+        text = (
+            "## [2026.04.01-deadbeef] - 2026-04-01\n- a\n\n"
+            "## [2026.03.25-ab9deb66] - 2026-03-25\n- b\n"
+        )
+        out = self._s(text, "2026.03.25-ab9deb66", "2026.04.01-deadbeef")
+        assert "- a" in out
+        assert "- b" not in out
+
+    def test_no_version_headers_returns_full_text(self):
+        text = "## What's Changed\n- fix\n## Breaking\n- api gone\n"
+        assert self._s(text, "1.0", "2.0") == text
+
+    def test_unparseable_bounds_return_full_text(self):
+        assert self._s(_NAX_CHANGELOG, "", "26.11.1") == _NAX_CHANGELOG
+        assert self._s(_NAX_CHANGELOG, "abc", "26.11.1") == _NAX_CHANGELOG
+        assert self._s(_NAX_CHANGELOG, "26.11.1", "26.10.28") == _NAX_CHANGELOG
+
+    def test_nothing_in_range_returns_full_text(self):
+        assert self._s(_NAX_CHANGELOG, "27.0", "27.1") == _NAX_CHANGELOG
+
+    def test_all_sections_in_range_returns_full_text(self):
+        assert self._s(_NAX_CHANGELOG, "1.0", "30.0") == _NAX_CHANGELOG
+
+    def test_trailing_zero_equivalence(self):
+        from agents.ha_update_manager import _parse_changelog_version
+
+        assert _parse_changelog_version("1.2") == _parse_changelog_version("1.2.0")
+        assert _parse_changelog_version("v1.2.0") == _parse_changelog_version("1.2")
+        assert _parse_changelog_version("x1") is None
+
+
+class TestAddonChangelogUrl:
+    def _u(self, url, slug, version="1.0.0"):
+        from agents.ha_update_manager import addon_changelog_url
+
+        return addon_changelog_url(url, slug, version)
+
+    def test_third_party_multi_addon_repo(self):
+        assert self._u(
+            "https://github.com/alexbelgium/hassio-addons", "db21ed7f_netalertx_fa"
+        ) == (
+            "https://raw.githubusercontent.com/alexbelgium/hassio-addons/HEAD/"
+            "netalertx_fa/CHANGELOG.md"
+        )
+
+    def test_core_per_app_repo_uses_release_tag(self):
+        assert (
+            self._u("https://github.com/home-assistant/app-ssh", "core_ssh", "10.6.0")
+            == "https://github.com/home-assistant/app-ssh/releases/tag/10.6.0"
+        )
+
+    def test_per_app_repo_without_version(self):
+        assert (
+            self._u("https://github.com/hassio-addons/app-tailscale", "a_t", "")
+            == "https://github.com/hassio-addons/app-tailscale/releases"
+        )
+
+    def test_multiple_urls_uses_first(self):
+        url = (
+            "https://github.com/home-assistant/app-matter-server "
+            "https://github.com/home-assistant/addons/tree/master/matter_server"
+        )
+        assert self._u(url, "core_matter_server", "9.3.0") == (
+            "https://github.com/home-assistant/app-matter-server/releases/tag/9.3.0"
+        )
+
+    def test_tree_url_uses_branch_and_path(self):
+        assert self._u(
+            "https://github.com/home-assistant/addons/tree/master/matter_server",
+            "core_matter_server",
+        ) == (
+            "https://raw.githubusercontent.com/home-assistant/addons/master/"
+            "matter_server/CHANGELOG.md"
+        )
+
+    def test_tree_url_without_path(self):
+        assert self._u("https://github.com/o/r/tree/dev", "x_y") == (
+            "https://raw.githubusercontent.com/o/r/dev/CHANGELOG.md"
+        )
+
+    def test_unknown_url_returns_none(self):
+        assert self._u(None, "core_ssh") is None
+        assert self._u("", "core_ssh") is None
+        assert self._u("   ", "core_ssh") is None
+        assert self._u("https://example.com/addon", "x_y") is None
+
+    def test_slug_without_prefix(self):
+        assert self._u("https://github.com/o/r.git", "local") == (
+            "https://raw.githubusercontent.com/o/r/HEAD/local/CHANGELOG.md"
+        )
+
+    def test_for_slug_reads_supervisor_url(self):
+        import asyncio
+        import json
+
+        from agents.ha_update_manager import _addon_changelog_url_for_slug
+        from utils.ha.ssh_client import FakeSSHClient
+
+        payload = json.dumps(
+            {"data": {"url": "https://github.com/alexbelgium/hassio-addons"}}
+        )
+        ssh = FakeSSHClient(
+            command_results={
+                "ha apps info db21ed7f_netalertx_fa --raw-json": (0, payload, "")
+            }
+        )
+        url = asyncio.run(
+            _addon_changelog_url_for_slug("db21ed7f_netalertx_fa", ssh, "26.11.1")
+        )
+        assert url and url.endswith("/netalertx_fa/CHANGELOG.md")
+
+    def test_for_slug_bad_output_returns_none(self):
+        import asyncio
+
+        from agents.ha_update_manager import _addon_changelog_url_for_slug
+        from utils.ha.ssh_client import FakeSSHClient
+
+        ssh = FakeSSHClient(
+            command_results={"ha apps info core_ssh --raw-json": (1, "boom", "")}
+        )
+        assert asyncio.run(_addon_changelog_url_for_slug("core_ssh", ssh, "1")) is None
+
+    def test_for_slug_non_dict_payload_returns_none(self):
+        import asyncio
+
+        from agents.ha_update_manager import _addon_changelog_url_for_slug
+        from utils.ha.ssh_client import FakeSSHClient
+
+        ssh = FakeSSHClient(
+            command_results={"ha apps info core_ssh --raw-json": (0, "[1]", "")}
+        )
+        assert asyncio.run(_addon_changelog_url_for_slug("core_ssh", ssh, "1")) is None
+
+
+class TestAddonChangelogUrlWiring:
+    def test_analysis_sets_changelog_url_on_update(self, tmp_path, pueo_dirs):
+        import asyncio
+        import json
+        from contextlib import ExitStack
+        from unittest import mock
+        from unittest.mock import MagicMock
+
+        from utils.agent.tool_registry import AgentLoopResult
+        from utils.ha.ssh_client import FakeSSHClient
+        from utils.hitl.notify import FakeNotifier
+
+        class _Upd:
+            component = "netalertx_full_access"
+            entity_id = "update.netalertx_full_access_update"
+            installed_version = "26.10.28"
+            latest_version = "26.11.1"
+            release_url = None
+            release_summary = None
+            changelog_url = None
+
+        upd = _Upd()
+        db_path = _make_db(tmp_path)
+        ssh = FakeSSHClient(
+            command_results={
+                "ha apps info db21ed7f_netalertx_fa --raw-json": (
+                    0,
+                    json.dumps(
+                        {
+                            "data": {
+                                "url": "https://github.com/alexbelgium/hassio-addons"
+                            }
+                        }
+                    ),
+                    "",
+                )
+            }
+        )
+
+        async def _fake_resolve(component, ssh_client, entity_picture=None):
+            return "db21ed7f_netalertx_fa"
+
+        with ExitStack() as stack:
+            mocks = [stack.enter_context(p) for p in _base_patches(db_path)]
+            stack.enter_context(
+                mock.patch(
+                    "agents.ha_update_manager._resolve_addon_slug",
+                    side_effect=_fake_resolve,
+                )
+            )
+            inst = MagicMock()
+
+            async def _run(ctx, **kwargs):
+                return AgentLoopResult(outcome="success")
+
+            inst.run = _run
+            mocks[0].return_value = inst
+            mocks[4].return_value = MagicMock()
+
+            from agents.ha_update_manager import _run_update_analysis
+
+            asyncio.run(
+                _run_update_analysis(
+                    update=upd, notifier=FakeNotifier(), ssh_client=ssh
+                )
+            )
+
+        assert upd.changelog_url == (
+            "https://raw.githubusercontent.com/alexbelgium/hassio-addons/HEAD/"
+            "netalertx_fa/CHANGELOG.md"
+        )
+
+
+class TestReleaseNotesAddonSlicing:
+    def _executor(self):
+        from unittest.mock import MagicMock
+
+        from utils.agent.tool_executor import ToolExecutor
+
+        return ToolExecutor(
+            ha_ssh_client=MagicMock(),
+            gate=MagicMock(),
+            notifier=MagicMock(),
+            db_path=":memory:",
+        )
+
+    def _status(self, **kw):
+        from utils.ha.ha_rest_client import UpdateStatus
+
+        base = dict(
+            component="netalertx_full_access",
+            entity_id="update.netalertx_full_access_update",
+            installed_version="26.6.3",
+            latest_version="26.11.1",
+            update_available=True,
+            release_url=None,
+            release_summary=None,
+            in_progress=False,
+        )
+        base.update(kw)
+        return UpdateStatus(**base)
+
+    def test_addon_notes_sliced_and_changelog_url_passed(self, monkeypatch):
+        seen = {}
+
+        async def _fake_fetch(version, cache_dir, **kw):
+            seen.update(kw)
+            return _NAX_CHANGELOG
+
+        monkeypatch.setattr(
+            "agents.ha_update_manager.fetch_release_notes_cached", _fake_fetch
+        )
+        ex = self._executor()
+        ex.set_update_status(self._status(changelog_url="https://x/CHANGELOG.md"))
+        r = asyncio.run(ex._get_update_release_notes("26.11.1"))
+        assert r.success
+        assert seen["changelog_url"] == "https://x/CHANGELOG.md"
+        assert "## 26.6.3 (" not in r.output
+        assert "## 26.6.3-1" in r.output
+        assert "## 26.11.1" in r.output
+        assert ex._release_notes_completeness == "complete"
+
+    def test_no_installed_version_not_sliced(self, monkeypatch):
+        async def _fake_fetch(version, cache_dir, **kw):
+            return _NAX_CHANGELOG
+
+        monkeypatch.setattr(
+            "agents.ha_update_manager.fetch_release_notes_cached", _fake_fetch
+        )
+        ex = self._executor()
+        ex.set_update_status(self._status(installed_version=""))
+        r = asyncio.run(ex._get_update_release_notes("26.11.1"))
+        assert r.output == _NAX_CHANGELOG
+
+
+class TestStripLongDescription:
+    _TEXT = (
+        "description: SSH\n"
+        "long_description: |\n"
+        "  # Home Assistant App: SSH server\n"
+        "\n"
+        "  Allow logging in remotely.\n"
+        "machine: []\n"
+        "name: Terminal & SSH\n"
+    )
+
+    def test_yaml_block_removed(self):
+        from utils.agent.tool_executor import (
+            _LONG_DESC_OMITTED,
+            _strip_long_description,
+        )
+
+        out = _strip_long_description(self._TEXT)
+        assert "Allow logging" not in out
+        assert f"long_description: {_LONG_DESC_OMITTED}" in out
+        assert "machine: []\nname: Terminal & SSH\n" in out
+        assert out.endswith("\n")
+
+    def test_yaml_null_kept(self):
+        from utils.agent.tool_executor import _strip_long_description
+
+        text = "long_description: null\nname: x"
+        assert _strip_long_description(text) == text
+
+    def test_json_field_replaced(self):
+        import json
+
+        from utils.agent.tool_executor import (
+            _LONG_DESC_OMITTED,
+            _strip_long_description,
+        )
+
+        raw = json.dumps({"result": "ok", "data": {"long_description": "x" * 5000}})
+        out = json.loads(_strip_long_description(raw))
+        assert out["data"]["long_description"] == _LONG_DESC_OMITTED
+
+    def test_json_without_field_unchanged(self):
+        from utils.agent.tool_executor import _strip_long_description
+
+        raw = '{"data": {"slug": "x"}}'
+        assert _strip_long_description(raw) == raw
+        assert _strip_long_description("{not json") == "{not json"
+
+    def test_run_ha_command_strips_only_apps_info(self):
+        from unittest.mock import MagicMock
+
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.ha.ssh_client import FakeSSHClient
+
+        ssh = FakeSSHClient(
+            command_results={
+                "ha apps info core_ssh": (0, self._TEXT, ""),
+                "ha apps list": (0, self._TEXT, ""),
+            }
+        )
+        ex = ToolExecutor(
+            ha_ssh_client=ssh,
+            gate=MagicMock(),
+            notifier=MagicMock(),
+            db_path=":memory:",
+        )
+        r = asyncio.run(ex._run_ha_command("ha apps info core_ssh"))
+        assert r.success and "Allow logging" not in r.output
+        r2 = asyncio.run(ex._run_ha_command("ha apps list"))
+        assert "Allow logging" in r2.output
