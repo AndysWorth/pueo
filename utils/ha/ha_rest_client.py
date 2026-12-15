@@ -27,6 +27,9 @@ class UpdateStatus:
     state_known: bool = True
     # /api/hassio/addons/<slug>/icon for Supervisor add-ons; brands URL for HACS integrations.
     entity_picture: Optional[str] = None
+    # Supervisor add-ons only: where the release notes live, derived from the
+    # add-on's `url` metadata at analysis time (#1422).  None = unknown.
+    changelog_url: Optional[str] = None
 
 
 _COMPONENT_MAP = {

@@ -219,6 +219,49 @@ def _filter_log_by_domain(text: str, domain: str, limit: int) -> str:
     return "\n".join(kept[-limit:])
 
 
+_APP_INFO_CMD_RE = re.compile(r"^ha (?:apps|addons) info\b")
+_LONG_DESC_OMITTED = "[omitted by Pueo: add-on README text]"
+
+
+def _strip_long_description(output: str) -> str:
+    """Drop the ``long_description`` README block from ``ha apps info`` output.
+
+    It runs to several KB of add-on README prose with no diagnostic signal
+    (#1422).  Handles both ``--raw-json`` (JSON ``data.long_description``) and
+    the default YAML text form (``long_description: |`` + indented lines).
+    """
+    stripped = output.lstrip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            return output
+        inner = data.get("data") if isinstance(data, dict) else None
+        if isinstance(inner, dict) and inner.get("long_description"):
+            inner["long_description"] = _LONG_DESC_OMITTED
+            return json.dumps(data)
+        return output
+    lines = output.splitlines()
+    out: list[str] = []
+    skipping = False
+    for line in lines:
+        if skipping:
+            if not line.strip() or line[0] in " \t":
+                continue
+            skipping = False
+        if line.startswith("long_description:") and line.rstrip().endswith(
+            ("|", "|-", "|+", ">", ">-")
+        ):
+            out.append(f"long_description: {_LONG_DESC_OMITTED}")
+            skipping = True
+            continue
+        out.append(line)
+    result = "\n".join(out)
+    if output.endswith("\n"):
+        result += "\n"
+    return result
+
+
 def _is_ha_command_allowed(normalized: str) -> bool:
     """Return True if a normalized command is in the static allowlist or matches a
     validated parameterized pattern.
@@ -1744,6 +1787,8 @@ class ToolExecutor:
                         f"{(stderr.strip() or stdout.strip() or '(no output)')[:500]}"
                     ),
                 )
+            if stdout and _APP_INFO_CMD_RE.match(normalized):
+                stdout = _strip_long_description(stdout)
             return ToolResult(
                 tool_name="run_ha_command",
                 success=True,
@@ -8083,6 +8128,7 @@ class ToolExecutor:
             # get_update_release_notes("openthread_border_router 3.2.1") where the
             # argument is "component version" rather than a bare version string.
             _release_url: Optional[str] = None
+            _changelog_url: Optional[str] = None
             _entity_id: Optional[str] = None
             _bare_version = target_version  # may be overridden below
             if self._pending_update_status is not None:
@@ -8095,6 +8141,9 @@ class ToolExecutor:
                     _pv in target_version or (_pv_norm and _pv_norm in _tv_norm)
                 ):
                     _release_url = self._pending_update_status.release_url
+                    _changelog_url = getattr(
+                        self._pending_update_status, "changelog_url", None
+                    )
                     _entity_id = self._pending_update_status.entity_id
                     _bare_version = _pv
                 elif _pv:
@@ -8212,6 +8261,7 @@ class ToolExecutor:
                 _cfg.HA_UPDATE_RELEASE_NOTES_CACHE_DIR,
                 entity_id=_entity_id,
                 release_url=_release_url,
+                changelog_url=_changelog_url,
                 ws_fetcher=_ws_fetcher,
             )
             # Cached blog-URL stubs carry an internal "STUB:" marker for the
@@ -8262,6 +8312,15 @@ class ToolExecutor:
                 )
                 notes = format_core_notes_for_analysis(notes, _installed_integrations)
                 self._installed_bc_found = "**Affects this instance:**" in notes
+
+            # Add-on / HACS changelogs carry the whole history: keep only the
+            # sections between the installed and target versions so skipped
+            # intermediate releases are visible and the cap isn't spent on
+            # history (#1422).
+            if not _is_ha_core_ver and _installed and _entity_id is not None:
+                from agents.ha_update_manager import slice_changelog_to_range
+
+                notes = slice_changelog_to_range(notes, _installed, _bare_version)
 
             if _inter_parts:
                 notes = (
