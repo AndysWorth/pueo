@@ -756,8 +756,12 @@ async def fetch_release_notes_cached(
                     cache_path.parent.mkdir(parents=True, exist_ok=True)
                     cache_path.write_text(ws_notes)
                     return ws_notes
-            except Exception:  # nosec B110
-                pass
+            except Exception as exc:  # nosec B110
+                log.warning(
+                    "release_notes_ws_failed",
+                    entity_id=entity_id,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
 
         # 2. Try release_url HTTP fetch.  Rewrite HTML github.com release URLs to
         # the API form so the JSON body field is directly accessible.
@@ -768,8 +772,13 @@ async def fetch_release_notes_cached(
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 cache_path.write_text(notes)
                 return notes
-            except Exception:  # nosec B110
-                pass
+            except Exception as exc:  # nosec B110
+                log.warning(
+                    "release_notes_url_failed",
+                    entity_id=entity_id,
+                    url=_api_url,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
 
         # 3. Build a concrete CHANGELOG URL.  Use the owner/repo from release_url
         # when available; fall back to home-assistant/addons only when the release_url

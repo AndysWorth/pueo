@@ -4,6 +4,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -1938,6 +1939,122 @@ class TestFetchReleaseNotesCachedWS:
         assert call_count == 2
         assert "addon_a" in r1
         assert "addon_b" in r2
+
+    def test_ws_dict_shape_returned_and_cached(self, tmp_path):
+        """HA 2026.12+ dict result via the fake WS client yields notes + cache (#1420)."""
+        import asyncio
+        from unittest.mock import patch
+
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        fake = FakeHAWebSocketClient(
+            update_release_notes={
+                "update.netalertx_update": {"release_notes": "## 26.11.1\nFixes."}
+            }
+        )
+
+        async def _run():
+            from agents.ha_update_manager import fetch_release_notes_cached
+
+            return await fetch_release_notes_cached(
+                "26.11.1",
+                cache_dir=str(tmp_path / "cache"),
+                entity_id="update.netalertx_update",
+                release_url=None,
+                ws_fetcher=fake.get_update_release_notes,
+            )
+
+        with patch(
+            "agents.ha_update_manager._fetch_release_notes_from_url"
+        ) as mock_url:
+            result = asyncio.run(_run())
+
+        mock_url.assert_not_called()
+        assert result == "## 26.11.1\nFixes."
+        cached = list((tmp_path / "cache").rglob("*"))
+        assert any(
+            p.is_file() and p.read_text() == "## 26.11.1\nFixes." for p in cached
+        )
+
+    def test_ws_exception_logs_warning_and_falls_back(self, tmp_path):
+        """A WS error is logged (not swallowed silently) and release_url is tried."""
+        import asyncio
+        from unittest.mock import MagicMock, patch
+
+        async def _fake_ws(entity_id):
+            raise AttributeError("'dict' object has no attribute 'strip'")
+
+        async def _fake_url(url):
+            return "notes from url"
+
+        async def _run():
+            from agents.ha_update_manager import fetch_release_notes_cached
+
+            return await fetch_release_notes_cached(
+                "1.0.0",
+                cache_dir=str(tmp_path / "cache"),
+                entity_id="update.addon_update",
+                release_url="https://example.com/releases/1.0.0",
+                ws_fetcher=_fake_ws,
+            )
+
+        mock_log = MagicMock()
+        with (
+            patch("agents.ha_update_manager.log", mock_log),
+            patch(
+                "agents.ha_update_manager._fetch_release_notes_from_url",
+                side_effect=_fake_url,
+            ),
+        ):
+            result = asyncio.run(_run())
+
+        assert result == "notes from url"
+        events = [c.args[0] for c in mock_log.warning.call_args_list]
+        assert events == ["release_notes_ws_failed"]
+        kw = mock_log.warning.call_args.kwargs
+        assert kw["entity_id"] == "update.addon_update"
+        assert "AttributeError" in kw["error"]
+
+    def test_url_exception_logs_warning_and_falls_back(self, tmp_path):
+        """A release_url fetch error is logged and the CHANGELOG pointer is returned."""
+        import asyncio
+        from unittest.mock import MagicMock, patch
+
+        async def _fake_ws(entity_id):
+            return None
+
+        async def _boom(url):
+            raise httpx.HTTPStatusError(
+                "404", request=httpx.Request("GET", url), response=MagicMock()
+            )
+
+        async def _run():
+            from agents.ha_update_manager import fetch_release_notes_cached
+
+            return await fetch_release_notes_cached(
+                "1.0.0",
+                cache_dir=str(tmp_path / "cache"),
+                entity_id="update.addon_update",
+                release_url="https://example.com/releases/1.0.0",
+                ws_fetcher=_fake_ws,
+            )
+
+        mock_log = MagicMock()
+        with (
+            patch("agents.ha_update_manager.log", mock_log),
+            patch(
+                "agents.ha_update_manager._fetch_release_notes_from_url",
+                side_effect=_boom,
+            ),
+        ):
+            result = asyncio.run(_run())
+
+        assert "CHANGELOG.md" in result
+        mock_log.warning.assert_called_once()
+        assert mock_log.warning.call_args.args[0] == "release_notes_url_failed"
+        kw = mock_log.warning.call_args.kwargs
+        assert kw["url"] == "https://example.com/releases/1.0.0"
+        assert "HTTPStatusError" in kw["error"]
 
     def test_core_cache_key_unchanged(self, tmp_path):
         """HA Core versions continue to use the bare version as cache key."""
@@ -4284,6 +4401,42 @@ class TestFakeWSClientReleaseNotes:
         fake = FakeHAWebSocketClient()
         result = asyncio.run(fake.get_update_release_notes("update.unknown"))
         assert result is None
+
+    def test_returns_notes_from_dict_shape(self):
+        """HA 2026.12+ WS result {"release_notes": str} is unwrapped (#1420)."""
+        import asyncio
+
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        fake = FakeHAWebSocketClient(
+            update_release_notes={"update.nax": {"release_notes": "## 26.11.1"}}
+        )
+        assert asyncio.run(fake.get_update_release_notes("update.nax")) == (
+            "## 26.11.1"
+        )
+
+
+class TestExtractReleaseNotes:
+    """extract_release_notes accepts the pre- and post-2026.12 WS shapes (#1420)."""
+
+    def test_string_shape(self):
+        from utils.ha.ha_ws_client import extract_release_notes
+
+        assert extract_release_notes("## 1.0\nFix.") == "## 1.0\nFix."
+
+    def test_dict_shape(self):
+        from utils.ha.ha_ws_client import extract_release_notes
+
+        assert extract_release_notes({"release_notes": "## 1.0"}) == "## 1.0"
+
+    @pytest.mark.parametrize(
+        "raw",
+        [None, "", {}, {"release_notes": None}, {"release_notes": ""}, 42, ["x"]],
+    )
+    def test_other_shapes_give_none(self, raw):
+        from utils.ha.ha_ws_client import extract_release_notes
+
+        assert extract_release_notes(raw) is None
 
 
 # ---------------------------------------------------------------------------
