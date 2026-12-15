@@ -2449,7 +2449,8 @@ FINISH_SENSOR_STATS = ToolDefinition(
     description=(
         "Report findings for a sensor statistics repair group and close the session. "
         "Always set requires_hitl=true — statistics issues are never benign. "
-        "The card will show affected entities and an 'Ignore all in HA' action."
+        "The card will show affected entities and an 'Ignore all in HA' action, plus "
+        "an 'Update stored unit' button per metadata_fixes item."
     ),
     parameters={
         "type": "object",
@@ -2477,6 +2478,21 @@ FINISH_SENSOR_STATS = ToolDefinition(
             "requires_hitl": {
                 "type": "boolean",
                 "description": "Must be true — sensor statistics issues always need user attention.",
+            },
+            "metadata_fixes": {
+                "type": "array",
+                "description": "Only for units_changed sensors whose diagnosis hint is metadata_stale: adds an 'Update stored unit' button.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "statistic_id": {"type": "string"},
+                        "unit": {
+                            "type": "string",
+                            "description": "The issue's state_unit.",
+                        },
+                    },
+                    "required": ["statistic_id", "unit"],
+                },
             },
             "summary": {
                 "type": "string",

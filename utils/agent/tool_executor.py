@@ -829,6 +829,8 @@ class ToolExecutor:
         # Sensor statistics repair group; read by _finish_sensor_stats.
         self._pending_sensor_stats_issues: list[Any] = []
         self._pending_sensor_stats_group_key: str = ""
+        # statistic_id → evidence hint + stored unit (#1437).
+        self._pending_sensor_stats_hints: dict[str, dict] = {}
         # Recurring log error under investigation (#1132); read by finish_log_investigation.
         self._pending_log_error: Optional[dict] = None
         self._pending_update_status: Optional[Any] = None
@@ -1061,6 +1063,10 @@ class ToolExecutor:
         """Store the sensor stats group so _finish_sensor_stats can build the card."""
         self._pending_sensor_stats_group_key = group_key
         self._pending_sensor_stats_issues = list(issues)
+
+    def set_sensor_stats_hints(self, hints: dict[str, dict]) -> None:
+        """Store per-statistic evidence hints so metadata_fixes can be checked."""
+        self._pending_sensor_stats_hints = dict(hints)
 
     def set_pending_log_error(self, error: dict) -> None:
         """Store the recurring log error so finish_log_investigation can build the card.
@@ -1404,6 +1410,7 @@ class ToolExecutor:
                     root_cause=args.get("root_cause", ""),
                     options=args.get("options") or [],
                     requires_hitl=bool(args.get("requires_hitl", True)),
+                    metadata_fixes=args.get("metadata_fixes") or [],
                 )
             if name == "finish_notification_investigation":
                 self._capture_declared_runbook(args)
@@ -7372,6 +7379,7 @@ class ToolExecutor:
         root_cause: str,
         options: list,
         requires_hitl: bool,
+        metadata_fixes: Optional[list] = None,
     ) -> ToolResult:
         """Create a CARD_TYPE_SENSOR_STATS card for the sensor statistics repair group."""
         from utils.hitl.card_types import CARD_TYPE_SENSOR_STATS
@@ -7381,11 +7389,27 @@ class ToolExecutor:
             mark_repair_concluded,
             mark_sensor_stats_group_fp,
         )
-        from utils.ha.sensor_stats_evidence import sensor_stats_group_fp
+        from utils.ha.sensor_stats_evidence import (
+            sensor_stats_group_fp,
+            validate_metadata_fixes,
+        )
         from utils.ha.ha_rest_client import repair_issue_fingerprint
 
         group_key = self._pending_sensor_stats_group_key
         issues = self._pending_sensor_stats_issues
+        # Validate before any state is written, so a rejected call can be retried.
+        fixes: list[dict] = []
+        if metadata_fixes:
+            fixes, fix_error = validate_metadata_fixes(
+                metadata_fixes, issues, self._pending_sensor_stats_hints
+            )
+            if fix_error:
+                return ToolResult(
+                    tool_name="finish_sensor_stats",
+                    success=False,
+                    output="",
+                    error=f"metadata_fixes rejected: {fix_error}",
+                )
         group_fp = sensor_stats_group_fp(
             [repair_issue_fingerprint(iss) for iss in issues]
         )
@@ -7446,6 +7470,7 @@ class ToolExecutor:
             "root_cause": root_cause,
             "options": options,
             "entities": entity_list,
+            "metadata_fixes": fixes,
             "severity": max((iss.severity for iss in issues), default="warning"),
             "title": f"Sensor statistics issues — {len(issues)} affected sensor(s)",
             "body": body,

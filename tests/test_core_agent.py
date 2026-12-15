@@ -24260,6 +24260,325 @@ class TestFinishSensorStats:
         assert "No pending sensor stats group" in result.error
 
 
+class TestSensorStatsMetadataFix:
+    """metadata_fixes on finish_sensor_stats: validation, card payload, preflight (#1437)."""
+
+    _PH = {
+        "statistic_id": "sensor.pace",
+        "state_unit": "m/s",
+        "state_unit_class": "speed",
+        "metadata_unit": None,
+        "metadata_unit_class": "unitless",
+    }
+    _HINTS = {
+        "sensor.pace": {
+            "hint": "metadata_stale",
+            "metadata_unit": None,
+            "metadata_unit_class": "unitless",
+        }
+    }
+
+    @pytest.fixture(autouse=True)
+    def _db(self, tmp_path, monkeypatch):
+        from agents import ha_agent_advanced
+
+        path = str(tmp_path / "test.db")
+        monkeypatch.setattr(ha_agent_advanced, "DB_PATH", path)
+        ha_agent_advanced.init_local_database()
+        return path
+
+    def _issue(self, tkey="units_changed", placeholders=None, sid="sensor.pace"):
+        from utils.ha.ha_rest_client import HARepairIssue
+
+        ph = dict(placeholders if placeholders is not None else self._PH)
+        ph["statistic_id"] = sid
+        return HARepairIssue(
+            domain="sensor",
+            issue_id=f"{tkey}_{sid}",
+            severity="warning",
+            issue_key=f"sensor/{tkey}_{sid}",
+            breaks_in_ha_version=None,
+            translation_key=tkey,
+            data={"translation_placeholders": ph},
+        )
+
+    # ── validate_metadata_fixes ──────────────────────────────────────────────
+
+    def test_valid_fix_normalized_with_unit_class_from_issue(self):
+        from utils.ha.sensor_stats_evidence import validate_metadata_fixes
+
+        out, err = validate_metadata_fixes(
+            [{"statistic_id": "sensor.pace", "unit": "m/s", "unit_class": "bogus"}],
+            [self._issue()],
+            self._HINTS,
+        )
+        assert err is None
+        assert out == [
+            {
+                "statistic_id": "sensor.pace",
+                "unit": "m/s",
+                "unit_class": "speed",
+                "old_unit": None,
+                "old_unit_class": "unitless",
+                "issue_id": "units_changed_sensor.pace",
+                "issue_key": "sensor/units_changed_sensor.pace",
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        "fixes,issue_kwargs,hints,needle",
+        [
+            (["x"], {}, None, "must be an object"),
+            (
+                [{"statistic_id": "sensor.other", "unit": "m/s"}],
+                {},
+                None,
+                "not a statistic_id",
+            ),
+            (
+                [{"statistic_id": "sensor.pace", "unit": "m/s"}] * 2,
+                {},
+                None,
+                "listed twice",
+            ),
+            (
+                [{"statistic_id": "sensor.pace", "unit": "m/s"}],
+                {"tkey": "state_class_removed"},
+                None,
+                "only to units_changed",
+            ),
+            (
+                [{"statistic_id": "sensor.pace", "unit": "m/s"}],
+                {},
+                {"sensor.pace": {"hint": "source_broken"}},
+                "source_broken",
+            ),
+            (
+                [{"statistic_id": "sensor.pace", "unit": "m/s"}],
+                {},
+                {},
+                "unknown",
+            ),
+            (
+                [{"statistic_id": "sensor.pace", "unit": "m/s"}],
+                {"placeholders": {"state_unit": "m/s"}},
+                None,
+                "unit class",
+            ),
+            (
+                [{"statistic_id": "sensor.pace", "unit": "km/h"}],
+                {},
+                None,
+                "state_unit 'm/s'",
+            ),
+        ],
+    )
+    def test_rejections(self, fixes, issue_kwargs, hints, needle):
+        from utils.ha.sensor_stats_evidence import validate_metadata_fixes
+
+        out, err = validate_metadata_fixes(
+            fixes,
+            [self._issue(**issue_kwargs)],
+            self._HINTS if hints is None else hints,
+        )
+        assert out == []
+        assert err is not None and needle in err
+
+    # ── stats_fix_still_needed ───────────────────────────────────────────────
+
+    _FIX = {"statistic_id": "sensor.pace", "unit": "m/s", "unit_class": "speed"}
+
+    def test_preflight_passes_when_validation_matches(self):
+        from utils.ha.sensor_stats_evidence import stats_fix_still_needed
+
+        v = {"sensor.pace": [{"type": "units_changed", "data": dict(self._PH)}]}
+        assert stats_fix_still_needed(self._FIX, v) is None
+
+    @pytest.mark.parametrize(
+        "validation,needle",
+        [
+            ({}, "no longer reports"),
+            ({"sensor.pace": [{"type": "mean_type_changed"}]}, "no longer reports"),
+            (
+                {
+                    "sensor.pace": [
+                        {"type": "units_changed", "data": {"state_unit": "km/h"}}
+                    ]
+                },
+                "now 'km/h'",
+            ),
+            (
+                {
+                    "sensor.pace": [
+                        {
+                            "type": "units_changed",
+                            "data": {"state_unit": "m/s", "state_unit_class": None},
+                        }
+                    ]
+                },
+                "unit class is now None",
+            ),
+        ],
+    )
+    def test_preflight_blocks(self, validation, needle):
+        from utils.ha.sensor_stats_evidence import stats_fix_still_needed
+
+        reason = stats_fix_still_needed(self._FIX, validation)
+        assert reason is not None and needle in reason
+
+    # ── build_sensor_stats_evidence hints_out ────────────────────────────────
+
+    def test_evidence_fills_hints_out(self):
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+        from utils.ha.sensor_stats_evidence import build_sensor_stats_evidence
+
+        class _Rest:
+            async def get_state(self, sid):
+                return {
+                    "state": "1.2",
+                    "attributes": {
+                        "unit_of_measurement": "m/s",
+                        "state_class": "measurement",
+                    },
+                }
+
+        ws = FakeHAWebSocketClient()
+        ws.set_statistics_metadata(
+            {
+                "sensor.pace": {
+                    "statistic_id": "sensor.pace",
+                    "statistics_unit_of_measurement": None,
+                    "unit_class": "unitless",
+                }
+            }
+        )
+        ws.set_statistics_validation(
+            {"sensor.pace": [{"type": "units_changed", "data": dict(self._PH)}]}
+        )
+        hints: dict = {}
+        asyncio.run(
+            build_sensor_stats_evidence(
+                "sensor/stats:dev", [self._issue()], ws, _Rest(), hints_out=hints
+            )
+        )
+        assert hints == self._HINTS
+
+    # ── FakeHAWebSocketClient.update_statistics_metadata ─────────────────────
+
+    def test_fake_update_records_and_clears_validation(self):
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        ws = FakeHAWebSocketClient()
+        ws.set_statistics_validation({"sensor.pace": [{"type": "units_changed"}]})
+        asyncio.run(ws.update_statistics_metadata("sensor.pace", "m/s", "speed"))
+        assert ws.statistics_metadata_updates == [("sensor.pace", "m/s", "speed")]
+        assert "update_statistics_metadata:sensor.pace:m/s:speed" in ws.calls
+        assert asyncio.run(ws.validate_statistics()) == {}
+
+    def test_fake_update_error_raises_without_recording(self):
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        ws = FakeHAWebSocketClient()
+        ws._update_statistics_metadata_error = RuntimeError("boom")
+        with pytest.raises(RuntimeError):
+            asyncio.run(ws.update_statistics_metadata("sensor.pace", "m/s", "speed"))
+        assert ws.statistics_metadata_updates == []
+
+    def test_real_client_sends_unit_class(self, monkeypatch):
+        from utils.ha.ha_ws_client import HAWebSocketClient
+
+        sent: list = []
+
+        async def fake_call(self, type_, **payload):
+            sent.append((type_, payload))
+            return None
+
+        monkeypatch.setattr(HAWebSocketClient, "_call", fake_call)
+        ws = HAWebSocketClient("127.0.0.1", 8123, "t")
+        asyncio.run(ws.update_statistics_metadata("sensor.pace", "m/s", "speed"))
+        assert sent == [
+            (
+                "recorder/update_statistics_metadata",
+                {
+                    "statistic_id": "sensor.pace",
+                    "unit_class": "speed",
+                    "unit_of_measurement": "m/s",
+                },
+            )
+        ]
+
+    # ── finish_sensor_stats ──────────────────────────────────────────────────
+
+    def _executor(self, notifier):
+        from utils.agent.autonomy import FakeAutonomyGate
+        from utils.agent.tool_executor import ToolExecutor
+        from utils.ha.ssh_client import FakeSSHClient
+
+        ex = ToolExecutor(
+            ha_ssh_client=FakeSSHClient(),
+            gate=FakeAutonomyGate(auto_execute_result=True, approval_result=True),
+            notifier=notifier,
+        )
+        ex.set_pending_sensor_stats("sensor/stats:dev", [self._issue()])
+        ex.set_sensor_stats_hints(self._HINTS)
+        return ex
+
+    def _call(self, ex, fixes):
+        from utils.agent.tool_executor import ToolCall
+
+        return asyncio.run(
+            ex.execute(
+                ToolCall(
+                    tool_call_id="tc",
+                    name="finish_sensor_stats",
+                    arguments={
+                        "explanation": "Stored unit is stale.",
+                        "root_cause": "Metadata stale.",
+                        "options": [{"label": "Update", "instructions": "Button"}],
+                        "requires_hitl": True,
+                        "metadata_fixes": fixes,
+                    },
+                )
+            )
+        )
+
+    def test_finish_with_valid_fix_puts_it_on_card(self):
+        from utils.hitl.notify import FakeNotifier
+
+        notifier = FakeNotifier()
+        result = self._call(
+            self._executor(notifier), [{"statistic_id": "sensor.pace", "unit": "m/s"}]
+        )
+        assert result.success is True
+        fixes = notifier.sent[0]["payload"]["metadata_fixes"]
+        assert fixes[0]["unit_class"] == "speed"
+        assert fixes[0]["old_unit_class"] == "unitless"
+
+    def test_finish_with_mismatched_fix_rejected_without_state(self, _db):
+        import sqlite3
+
+        from agents.ha_agent_advanced import get_sensor_stats_group_fp
+        from utils.hitl.notify import FakeNotifier
+
+        notifier = FakeNotifier()
+        result = self._call(
+            self._executor(notifier), [{"statistic_id": "sensor.pace", "unit": "km/h"}]
+        )
+        assert result.success is False
+        assert "metadata_fixes rejected" in (result.error or "")
+        assert notifier.sent == []
+        with sqlite3.connect(_db) as conn:
+            assert get_sensor_stats_group_fp(conn, "sensor/stats:dev") is None
+
+    def test_finish_without_fixes_has_empty_list(self):
+        from utils.hitl.notify import FakeNotifier
+
+        notifier = FakeNotifier()
+        result = self._call(self._executor(notifier), [])
+        assert result.success is True
+        assert notifier.sent[0]["payload"]["metadata_fixes"] == []
+
+
 class TestSensorStatsSeedRegistered:
     """seed_repair_sensor_statistics.md must be registered in strategy_seeder."""
 

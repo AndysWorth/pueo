@@ -13365,6 +13365,323 @@ class TestSensorStatsIgnoreAll:
         assert resp.headers["location"] == "/queue"
 
 
+# ── /sensor-stats/{nid}/fix-unit (#1437) ─────────────────────────────────────
+
+
+class TestSensorStatsFixUnit:
+    """Update-stored-unit card action: preflight → backup → WS write → re-validate."""
+
+    _FIX = {
+        "statistic_id": "sensor.pace",
+        "unit": "m/s",
+        "unit_class": "speed",
+        "old_unit": None,
+        "old_unit_class": "unitless",
+        "issue_id": "units_changed_sensor.pace",
+        "issue_key": "sensor/units_changed_sensor.pace",
+    }
+    _PROBLEM = {
+        "type": "units_changed",
+        "data": {
+            "statistic_id": "sensor.pace",
+            "state_unit": "m/s",
+            "state_unit_class": "speed",
+        },
+    }
+
+    @pytest.fixture()
+    def watch_dir(self, tmp_path):
+        d = tmp_path / "hitl"
+        d.mkdir()
+        return d
+
+    def _card(self, watch_dir, nid="fx1", fixes=None, entities=1):
+        import time
+
+        data = {
+            "notification_id": nid,
+            "subject": "Sensor statistics issues",
+            "body": "1 affected sensor",
+            "payload": {
+                "card_type": "sensor_stats",
+                "group_key": "sensor/stats:dev-iphone",
+                "suppression_key": "sensor_stats:sensor/stats:dev-iphone",
+                "root_cause": "Stored statistics unit is stale.",
+                "explanation": "Source fixed; metadata still unitless.",
+                "options": [],
+                "entities": [
+                    {"entity_id": f"sensor.e{i}", "translation_key": "units_changed"}
+                    for i in range(entities)
+                ],
+                "metadata_fixes": [dict(self._FIX)] if fixes is None else fixes,
+                "episode_id": "ep-1",
+            },
+            "sent_at": int(time.time()),
+        }
+        path = watch_dir / f"{nid}.json"
+        path.write_text(json.dumps(data))
+        return data, path
+
+    @pytest.fixture()
+    def env(self, monkeypatch):
+        """Patch backup, DB writes, timeline and verifier; record call order."""
+        import agents.ha_agent_advanced as adv
+        import agents.ha_agent_sandbox_engine as sbx
+        import utils.core.timeline as tl
+        import web.dashboard as dashboard
+        from utils.ha.ha_ws_client import FakeHAWebSocketClient
+
+        order: list[str] = []
+        ws = FakeHAWebSocketClient()
+        ws.set_statistics_validation({"sensor.pace": [dict(self._PROBLEM)]})
+        orig_update = ws.update_statistics_metadata
+
+        async def _update(*a, **k):
+            order.append("ws_update")
+            return await orig_update(*a, **k)
+
+        ws.update_statistics_metadata = _update  # type: ignore[method-assign]
+
+        state = {"backup_error": None, "verified": [], "resolved": [], "hitl": []}
+
+        async def _backup(*a, **k):
+            order.append("backup")
+            if state["backup_error"]:
+                raise state["backup_error"]
+            return "slug-1"
+
+        def _record(slug, name=""):
+            order.append(f"record:{slug}")
+
+        async def _verify(payload, verification="success"):
+            state["verified"].append(verification)
+
+        monkeypatch.setattr(sbx, "execute_remote_backup", _backup)
+        monkeypatch.setattr(sbx, "record_backup_slug", _record)
+        monkeypatch.setattr(adv, "mark_repair_resolved", state["resolved"].append)
+        monkeypatch.setattr(tl, "write_timeline_event", lambda *a, **k: None)
+        monkeypatch.setattr(dashboard, "_verify_card_execution", _verify)
+        monkeypatch.setattr(
+            dashboard, "_hitl_write", lambda fn, *a: state["hitl"].append(a)
+        )
+        state["ws"] = ws
+        state["order"] = order
+        return state
+
+    def _run(self, watch_dir, data, path, ws, sid="sensor.pace"):
+        import web.dashboard as dashboard
+
+        asyncio.run(
+            dashboard._execute_sensor_stats_fix_unit(
+                "fx1", sid, data, path, watch_dir, ws=ws
+            )
+        )
+
+    def test_success_backup_before_write_then_close(self, watch_dir, env):
+        data, path = self._card(watch_dir)
+        self._run(watch_dir, data, path, env["ws"])
+        assert env["order"] == ["backup", "record:slug-1", "ws_update"]
+        assert env["ws"].statistics_metadata_updates == [
+            ("sensor.pace", "m/s", "speed")
+        ]
+        assert env["verified"] == ["success"]
+        assert "sensor/units_changed_sensor.pace" in env["resolved"]
+        assert "sensor/stats:dev-iphone" in env["resolved"]
+        assert env["hitl"] == [("sensor_stats:sensor/stats:dev-iphone",)]
+        assert (watch_dir / "fx1.approved").exists()
+        assert not (watch_dir / "fx1.in_progress").exists()
+        stored = json.loads(path.read_text())["payload"]
+        assert stored["_fixed"] == ["sensor.pace"]
+        assert stored["metadata_fixes"][0]["old_unit_class"] == "unitless"
+
+    def test_group_not_resolved_when_other_entities_remain(self, watch_dir, env):
+        data, path = self._card(watch_dir, entities=2)
+        self._run(watch_dir, data, path, env["ws"])
+        assert "sensor/stats:dev-iphone" not in env["resolved"]
+        assert (watch_dir / "fx1.approved").exists()
+
+    def test_backup_failure_aborts_before_ws_write(self, watch_dir, env):
+        env["backup_error"] = RuntimeError("backup failed")
+        data, path = self._card(watch_dir)
+        self._run(watch_dir, data, path, env["ws"])
+        assert env["ws"].statistics_metadata_updates == []
+        assert "ws_update" not in env["order"]
+        assert json.loads(path.read_text())["fix_error"] == "backup failed"
+        assert not (watch_dir / "fx1.approved").exists()
+        assert env["verified"] == []
+
+    def test_preflight_skips_when_issue_gone(self, watch_dir, env):
+        env["ws"].set_statistics_validation({})
+        data, path = self._card(watch_dir)
+        self._run(watch_dir, data, path, env["ws"])
+        assert env["order"] == []
+        errors = json.loads(path.read_text())["payload"]["_errors"]
+        assert "no longer reports units_changed" in errors[0]
+        assert not (watch_dir / "fx1.approved").exists()
+
+    def test_revalidation_failure_records_error_and_failure(self, watch_dir, env):
+        env["ws"]._update_statistics_metadata_clears = False
+        data, path = self._card(watch_dir)
+        self._run(watch_dir, data, path, env["ws"])
+        assert env["order"] == ["backup", "record:slug-1", "ws_update"]
+        assert env["verified"] == ["failure"]
+        errors = json.loads(path.read_text())["payload"]["_errors"]
+        assert "still reports units_changed" in errors[0]
+        assert not (watch_dir / "fx1.approved").exists()
+
+    def test_card_stays_open_until_all_fixes_applied(self, watch_dir, env):
+        other = dict(self._FIX, statistic_id="sensor.other")
+        data, path = self._card(watch_dir, fixes=[dict(self._FIX), other], entities=2)
+        self._run(watch_dir, data, path, env["ws"])
+        assert env["verified"] == []
+        assert not (watch_dir / "fx1.approved").exists()
+        assert json.loads(path.read_text())["payload"]["_fixed"] == ["sensor.pace"]
+
+    def test_unknown_statistic_id_is_noop(self, watch_dir, env):
+        data, path = self._card(watch_dir)
+        self._run(watch_dir, data, path, env["ws"], sid="sensor.nope")
+        assert env["order"] == []
+        assert env["ws"].calls == []
+
+    # ── route ────────────────────────────────────────────────────────────────
+
+    def _queue(self, monkeypatch):
+        import utils.agent.work_queue as wq_mod
+
+        queued: list = []
+
+        class FakeQueue:
+            async def submit(self, item):
+                queued.append(item)
+                return True
+
+        monkeypatch.setattr(wq_mod, "_work_queue", FakeQueue())
+        return queued
+
+    def test_route_queues_work_item(self, monkeypatch, watch_dir):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        self._card(watch_dir)
+        queued = self._queue(monkeypatch)
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post(
+            "/sensor-stats/fx1/fix-unit",
+            data={"statistic_id": "sensor.pace"},
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+        assert len(queued) == 1
+        item = queued[0]
+        assert item.dedup_key == "card_fx1"
+        assert item.activity_type == "card_execution"
+        assert "sensor.pace" in item.description
+
+    @pytest.mark.parametrize(
+        "sid,card_type",
+        [
+            ("sensor.other", "sensor_stats"),
+            ("", "sensor_stats"),
+            ("sensor.pace", "ha_repair"),
+        ],
+    )
+    def test_route_rejects_unlisted_fix_or_wrong_card(
+        self, monkeypatch, watch_dir, sid, card_type
+    ):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        data, path = self._card(watch_dir)
+        data["payload"]["card_type"] = card_type
+        path.write_text(json.dumps(data))
+        queued = self._queue(monkeypatch)
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post(
+            "/sensor-stats/fx1/fix-unit",
+            data={"statistic_id": sid},
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+        assert queued == []
+
+    def test_route_missing_card_and_busy(self, monkeypatch, watch_dir):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        queued = self._queue(monkeypatch)
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post(
+            "/sensor-stats/missing/fix-unit",
+            data={"statistic_id": "sensor.pace"},
+            follow_redirects=False,
+        )
+        assert resp.headers["location"] == "/queue"
+        self._card(watch_dir)
+        (watch_dir / "fx1.in_progress").touch()
+        resp = client.post(
+            "/sensor-stats/fx1/fix-unit",
+            data={"statistic_id": "sensor.pace"},
+            follow_redirects=False,
+        )
+        assert resp.headers["location"] == "/queue?busy=1"
+        assert queued == []
+
+    def test_route_without_queue_creates_task(self, monkeypatch, watch_dir):
+        from fastapi.testclient import TestClient
+        import utils.agent.work_queue as wq_mod
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        monkeypatch.setattr(wq_mod, "_work_queue", None)
+        ran: list = []
+
+        async def _fake(nid, sid, *a, **k):
+            ran.append((nid, sid))
+
+        monkeypatch.setattr(dashboard, "_execute_sensor_stats_fix_unit", _fake)
+        self._card(watch_dir)
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        client.post(
+            "/sensor-stats/fx1/fix-unit",
+            data={"statistic_id": "sensor.pace"},
+            follow_redirects=False,
+        )
+        assert ran == [("fx1", "sensor.pace")]
+
+    # ── template ─────────────────────────────────────────────────────────────
+
+    def test_queue_renders_update_button(self, monkeypatch, watch_dir):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        self._card(watch_dir)
+        html = TestClient(dashboard.app).get("/queue").text
+        assert "/sensor-stats/fx1/fix-unit" in html
+        assert "Update stored unit to m/s" in html
+        assert "historic values are not converted" in html
+        assert "(was no unit, unitless)" in html
+
+    def test_queue_shows_fixed_and_hides_button_without_fixes(
+        self, monkeypatch, watch_dir
+    ):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        data, path = self._card(watch_dir)
+        data["payload"]["_fixed"] = ["sensor.pace"]
+        path.write_text(json.dumps(data))
+        self._card(watch_dir, nid="fx2", fixes=[])
+        html = TestClient(dashboard.app).get("/queue").text
+        assert "sensor.pace now stores m/s" in html
+        assert "/sensor-stats/fx1/fix-unit" not in html
+        assert "/sensor-stats/fx2/fix-unit" not in html
+
+
 # ── Card history ───────────────────────────────────────────────────────────────
 
 

@@ -1225,16 +1225,22 @@ async def _run_sensor_stats_investigation(
     system_prompt = load_agent_prompt("repair_issue", "finish_sensor_stats")
 
     # Pre-build the evidence block so the model starts with the key facts.
+    hints: dict[str, dict] = {}
     try:
         evidence = (
             await build_sensor_stats_evidence(
-                group_key, issues, ha_ws_client, ha_rest_client  # type: ignore[arg-type]
+                group_key,
+                issues,
+                ha_ws_client,  # type: ignore[arg-type]
+                ha_rest_client,
+                hints_out=hints,
             )
             if ha_ws_client
             else ""
         )
     except Exception:  # nosec B110
         evidence = ""
+    executor.set_sensor_stats_hints(hints)
 
     initial_context = truncate_to_budget(
         evidence
