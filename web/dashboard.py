@@ -59,6 +59,9 @@ from utils.hitl.card_types import (
     CARD_TYPE_AUTOMATION_CREATE,
     CARD_TYPE_UPDATE,
     CARD_TYPE_DEVICE_RECURRING,
+    CARD_TYPE_KNOWN_ISSUE_REMINDER,
+    CARD_TYPE_NETALERTX_SETUP,
+    CARD_TYPE_NETALERTX_UNINSTALL,
     hacs_unloaded_card_key,
 )
 
@@ -2743,6 +2746,32 @@ _CARD_DISPATCH: dict[
     # touches .approved via the else branch below.
 }
 
+# Card types that approve() handles entirely in its own branches before reaching
+# _CARD_DISPATCH.  These must NOT appear in _CARD_DISPATCH (enforced by the guard
+# test).  Note: update, unregistered_entity, and companion_setup have pre-processing
+# branches in approve() but still delegate to _CARD_DISPATCH; they live there only.
+_APPROVE_SPECIAL_CASED: frozenset[str] = frozenset(
+    {
+        CARD_TYPE_REPAIR,  # first if-branch; returns before dispatch
+        CARD_TYPE_DEVICE_RECURRING,  # mark_routine + ack; returns before dispatch
+        CARD_TYPE_SENSOR_STATS,  # _submit_sensor_stats_fixes; returns before dispatch
+    }
+)
+
+# Card types where touching .approved IS the meaningful action.  An installer or
+# background loop polls the file via FileNotifier, or the card has dedicated routes
+# that handle the action.  None of these belongs in _CARD_DISPATCH or
+# _APPROVE_SPECIAL_CASED (enforced by the guard test).
+_APPROVE_ACK_ONLY: dict[str, str] = {
+    # In the is_actionable tuple – covered by the guard test.
+    CARD_TYPE_NETALERTX_SETUP: "Installer loop polls .approved via FileNotifier to continue",
+    CARD_TYPE_NETALERTX_UNINSTALL: "Uninstaller loop polls .approved via FileNotifier to continue",
+    CARD_TYPE_KNOWN_ISSUE_REMINDER: "Own /remind,/remind-off,/resolve routes handle actions; Approve is a fallback ack",
+    # Conditional in is_actionable – not in the tuple, not covered by guard test.
+    CARD_TYPE_HOST_HEALTH: "Acknowledge-only; informational cards excluded from is_actionable",
+    CARD_TYPE_SPOOK_DIGEST: "Per-item Fix/Ignore routes handle actions; top-level Approve is an ack",
+}
+
 
 @app.post("/approve/{nid}")
 async def approve(nid: str, request: Request = None) -> RedirectResponse:  # type: ignore[assignment]
@@ -2860,6 +2889,15 @@ async def approve(nid: str, request: Request = None) -> RedirectResponse:  # typ
                     f"{device_name} routine offline — stop alerting",
                 )
             (watch_dir / f"{nid}.approved").touch()
+            return RedirectResponse(url="/queue", status_code=303)
+
+        if card_type == CARD_TYPE_SENSOR_STATS:
+            # Approve runs all pending stored-unit fixes (#1443).
+            # With no pending fixes the card is stale — redirect without touching DB.
+            sids = _pending_sensor_stats_fixes(payload)
+            if sids:
+                (watch_dir / f"{nid}.in_progress").touch()
+                await _submit_sensor_stats_fixes(nid, sids, data, json_path, watch_dir)
             return RedirectResponse(url="/queue", status_code=303)
 
         handler = _CARD_DISPATCH.get(card_type)
@@ -3460,6 +3498,235 @@ async def sensor_stats_ignore_all(nid: str) -> RedirectResponse:
         asyncio.create_task(
             _execute_sensor_stats_ignore_all(nid, data, json_path, watch_dir)
         )
+    return RedirectResponse(url="/queue", status_code=303)
+
+
+async def _execute_sensor_stats_fix_unit(
+    nid: str,
+    statistic_id: str,
+    data: dict,
+    json_path: Path,
+    watch_dir: Path,
+    ws: Any = None,
+) -> None:
+    """Update one sensor's stored statistics unit (CARD_TYPE_SENSOR_STATS, #1437).
+
+    MEDIUM risk; runs only from the card button.  Order: preflight
+    ``validate_statistics`` (abort if the problem is gone or changed) → HA backup
+    + ``record_backup_slug`` (ADR 002) → WS ``recorder/update_statistics_metadata``
+    → re-validate.  The re-validation is the system verifier (ADR 046).  The old
+    unit and unit_class stay in the card payload for a manual revert.
+    """
+    import config as _config
+    from agents.ha_agent_advanced import mark_repair_resolved
+    from agents.ha_agent_sandbox_engine import execute_remote_backup, record_backup_slug
+    from utils.ha.sensor_stats_evidence import stats_fix_still_needed
+    from utils.hitl.hitl_tracker import mark_card_resolved
+
+    payload = data.get("payload", {})
+    group_key = payload.get("group_key", "")
+    fixes = [f for f in payload.get("metadata_fixes", []) if isinstance(f, dict)]
+    fix = next((f for f in fixes if f.get("statistic_id") == statistic_id), None)
+
+    def _record_error(msg: str) -> None:
+        errors = list(payload.get("_errors") or [])
+        errors.append(msg)
+        payload["_errors"] = errors
+        data["payload"] = payload
+        json_path.write_text(json.dumps(data, indent=2))
+
+    async def _timeline(level: str, text: str) -> None:
+        try:
+            from utils.core.timeline import write_timeline_event
+
+            await asyncio.to_thread(
+                write_timeline_event,
+                level,
+                "sensor_stats",
+                text,
+                {"group_key": group_key, "statistic_id": statistic_id, "nid": nid},
+            )
+        except Exception:  # nosec B110  # pragma: no cover
+            pass
+
+    if fix is None:
+        return
+    (watch_dir / f"{nid}.in_progress").touch()
+    try:
+        if ws is None:  # pragma: no cover - real client in production only
+            from utils.ha.ha_ws_client import HAWebSocketClient
+
+            ws = HAWebSocketClient(
+                _config.HA_HOST, _config.HA_API_PORT, _config.HA_API_TOKEN
+            )
+
+        # Preflight: the fix must still match what HA reports right now.
+        reason = stats_fix_still_needed(fix, await ws.validate_statistics())
+        if reason:
+            _record_error(f"Not applied: {reason}")
+            log.warning("sensor_stats_fix_unit_skipped", nid=nid, reason=reason)
+            await _timeline("WARNING", f"Sensor stats unit update skipped: {reason}")
+            return
+
+        slug = await execute_remote_backup()
+        await asyncio.to_thread(record_backup_slug, slug, "pre-statistics-unit-update")
+
+        await ws.update_statistics_metadata(
+            statistic_id, fix.get("unit", ""), fix.get("unit_class")
+        )
+
+        remaining = (await ws.validate_statistics()).get(statistic_id, [])
+        if remaining:
+            kinds = ", ".join(str(p.get("type", "?")) for p in remaining)
+            _record_error(f"{statistic_id}: HA still reports {kinds} after the update")
+            log.warning(
+                "sensor_stats_fix_unit_not_verified",
+                nid=nid,
+                statistic_id=statistic_id,
+                problems=kinds,
+            )
+            await _timeline(
+                "ERROR",
+                f"Sensor stats unit update not verified: {statistic_id} ({kinds})",
+            )
+            await _verify_card_execution(payload, "failure")
+            return
+
+        await asyncio.to_thread(mark_repair_resolved, fix.get("issue_key", ""))
+        done = list(payload.get("_fixed") or [])
+        if statistic_id not in done:
+            done.append(statistic_id)
+        payload["_fixed"] = done
+        data["payload"] = payload
+        json_path.write_text(json.dumps(data, indent=2))
+        log.info(
+            "sensor_stats_fix_unit_applied",
+            nid=nid,
+            statistic_id=statistic_id,
+            unit=fix.get("unit"),
+            unit_class=fix.get("unit_class"),
+            backup_slug=slug,
+        )
+        await _timeline(
+            "INFO",
+            f"Sensor stats unit updated: {statistic_id}"
+            f" {fix.get('old_unit')} → {fix.get('unit')} (backup {slug})",
+        )
+
+        # Close the card once every proposed fix is applied and verified.
+        if all(f.get("statistic_id") in done for f in fixes):
+            await _verify_card_execution(payload, "success")
+            suppression_key = payload.get("suppression_key", "")
+            if suppression_key:
+                await asyncio.to_thread(
+                    _hitl_write, mark_card_resolved, suppression_key
+                )
+            if group_key and len(fixes) >= len(payload.get("entities", [])):
+                await asyncio.to_thread(mark_repair_resolved, group_key)
+            (watch_dir / f"{nid}.approved").touch()
+    except Exception as exc:
+        data["fix_error"] = str(exc)
+        json_path.write_text(json.dumps(data, indent=2))
+        log.error("sensor_stats_fix_unit_failed", nid=nid, error=str(exc))
+        await _timeline(
+            "ERROR", f"Sensor stats unit update failed: {statistic_id} — {exc}"
+        )
+    finally:
+        (watch_dir / f"{nid}.in_progress").unlink(missing_ok=True)
+
+
+def _pending_sensor_stats_fixes(payload: dict) -> list:
+    """Return statistic_ids in metadata_fixes that have not been applied yet."""
+    done = set(payload.get("_fixed") or [])
+    return [
+        f["statistic_id"]
+        for f in payload.get("metadata_fixes", [])
+        if isinstance(f, dict) and f.get("statistic_id") not in done
+    ]
+
+
+async def _execute_sensor_stats_fix_all(
+    nid: str,
+    sids: list,
+    data: dict,
+    json_path: "Path",
+    watch_dir: "Path",
+    ws: Any = None,
+) -> None:
+    """Run _execute_sensor_stats_fix_unit for each sid in order (#1443).
+
+    Stops at the first sid that is not added to payload["_fixed"] (preflight skip,
+    failed re-validation, or exception), leaving subsequent fixes pending.
+    """
+    for sid in sids:
+        payload_before = set(data.get("payload", {}).get("_fixed") or [])
+        await _execute_sensor_stats_fix_unit(
+            nid, sid, data, json_path, watch_dir, ws=ws
+        )
+        # Re-read payload from disk — the executor writes it
+        data = json.loads(json_path.read_text())
+        payload_after = set(data.get("payload", {}).get("_fixed") or [])
+        if sid not in payload_after - payload_before:
+            break  # this fix did not apply; stop
+
+
+async def _submit_sensor_stats_fixes(
+    nid: str,
+    sids: list,
+    data: dict,
+    json_path: "Path",
+    watch_dir: "Path",
+) -> None:
+    """Queue all pending sensor_stats metadata fixes as one WorkItem (#1443)."""
+    from utils.agent.work_queue import PRIORITY_HIGH, WorkItem, get_work_queue_or_none
+
+    _wq = get_work_queue_or_none()
+    if _wq is not None:
+        await _wq.submit(
+            WorkItem(
+                priority=PRIORITY_HIGH,
+                activity_type="card_execution",
+                description=f"Card {nid}: update stored unit(s) for {', '.join(sids)}",
+                dedup_key=f"card_{nid}",
+                suppress_while_running=frozenset(),
+                coro_factory=lambda: _execute_sensor_stats_fix_all(
+                    nid, sids, data, json_path, watch_dir
+                ),
+            )
+        )
+    else:
+        asyncio.create_task(
+            _execute_sensor_stats_fix_all(nid, sids, data, json_path, watch_dir)
+        )
+
+
+@app.post("/sensor-stats/{nid}/fix-unit")
+async def sensor_stats_fix_unit(nid: str, request: Request) -> RedirectResponse:
+    """Apply one metadata fix from a CARD_TYPE_SENSOR_STATS card (#1437)."""
+    watch_dir = Path(NOTIFY_WATCH_DIR)
+    json_path = watch_dir / f"{nid}.json"
+    if not (json_path.exists() and _status(nid, watch_dir) == "PENDING"):
+        return RedirectResponse(url="/queue", status_code=303)
+
+    form = await request.form()
+    statistic_id = str(form.get("statistic_id", ""))
+    data = json.loads(json_path.read_text())
+    payload = data.get("payload", {})
+    if payload.get("card_type") != CARD_TYPE_SENSOR_STATS:
+        return RedirectResponse(url="/queue", status_code=303)
+    # Only a fix the finish tool validated and stored on the card may run.
+    known = {
+        f.get("statistic_id")
+        for f in payload.get("metadata_fixes", [])
+        if isinstance(f, dict)
+    }
+    if not statistic_id or statistic_id not in known:
+        return RedirectResponse(url="/queue", status_code=303)
+
+    if (watch_dir / f"{nid}.in_progress").exists():
+        return RedirectResponse(url="/queue?busy=1", status_code=303)
+
+    await _submit_sensor_stats_fixes(nid, [statistic_id], data, json_path, watch_dir)
     return RedirectResponse(url="/queue", status_code=303)
 
 

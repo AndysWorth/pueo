@@ -643,6 +643,370 @@ def _rewrite_github_release_url(url: str) -> str:
     return url
 
 
+# A changelog version header: "## 26.11.1 (2026-12-05)", "## [1.2.3] - date",
+# "### v0.32.0", "## 26.6.3-1", "## [2026.03.25-ab9deb66]".  Group 1 = dotted
+# numeric core, group 2 = optional "-suffix".
+_CHANGELOG_VERSION_HEADER_RE = re.compile(
+    r"^#{1,4}\s*\[?v?(\d+(?:\.\d+)+)(?:-([0-9A-Za-z]+))?\]?(?=[\s(\-]|$)"
+)
+_VERSION_CORE_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z]+))?")
+
+
+def _parse_changelog_version(version: str) -> Optional[tuple[int, ...]]:
+    """Leniently parse *version* into a comparable int tuple, or None.
+
+    ``v`` prefixes are dropped; a numeric ``-N`` suffix (add-on rebuilds such as
+    ``26.6.3-1``) sorts after the bare version; a non-numeric suffix (a commit
+    hash) is ignored.  Trailing zeros are stripped so ``1.2`` == ``1.2.0``.
+    """
+    m = _VERSION_CORE_RE.match(version.strip())
+    if not m:
+        return None
+    parts = [int(p) for p in m.group(1).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    suffix = m.group(2)
+    rebuild = int(suffix) if suffix and suffix.isdigit() else 0
+    # Pad the core to a fixed width so the rebuild number never compares
+    # against a version component.
+    return tuple(parts + [0] * (6 - len(parts))) + (rebuild,)
+
+
+def slice_changelog_to_range(text: str, installed: str, target: str) -> str:
+    """Keep only the changelog sections for versions in (installed, target].
+
+    Sections start at a markdown header that names a version (see
+    ``_CHANGELOG_VERSION_HEADER_RE``) and run until the next such header.  The
+    text is returned unchanged when either bound does not parse, when no version
+    headers are found, or when no section falls in the range (better to show
+    too much than to hide the target's notes).  A one-line note names the range
+    and lists the skipped intermediate versions so the agent sees them.
+    """
+    lo = _parse_changelog_version(installed) if installed else None
+    hi = _parse_changelog_version(target) if target else None
+    if lo is None or hi is None or lo >= hi:
+        return text
+    lines = text.splitlines()
+    starts: list[tuple[int, str, tuple[int, ...]]] = []
+    for idx, line in enumerate(lines):
+        m = _CHANGELOG_VERSION_HEADER_RE.match(line)
+        if not m:
+            continue
+        label = m.group(1) + (f"-{m.group(2)}" if m.group(2) else "")
+        parsed = _parse_changelog_version(label)
+        if parsed is not None:
+            starts.append((idx, label, parsed))
+    if not starts:
+        return text
+    kept: list[str] = []
+    kept_labels: list[str] = []
+    for n, (idx, label, parsed) in enumerate(starts):
+        if not (lo < parsed <= hi):
+            continue
+        end = starts[n + 1][0] if n + 1 < len(starts) else len(lines)
+        kept.append("\n".join(lines[idx:end]).rstrip())
+        kept_labels.append(label)
+    if not kept:
+        return text
+    if len(kept) == len(starts):
+        return text
+    header = (
+        f"[Changelog trimmed to versions after {installed} up to {target}: "
+        f"{', '.join(kept_labels)}.]"
+    )
+    return header + "\n\n" + "\n\n".join(kept)
+
+
+_GITHUB_REPO_URL_RE = re.compile(
+    r"^https?://github\.com/([^/\s]+)/([^/\s#?]+?)(?:\.git)?"
+    r"(?:/tree/([^/\s]+)(?:/([^\s#?]+?))?)?/?$"
+)
+
+
+def addon_changelog_url(url: Optional[str], slug: str, version: str) -> Optional[str]:
+    """Derive where an add-on's release notes live from Supervisor metadata.
+
+    *url* is the add-on's ``url`` from ``ha apps info <slug> --raw-json``; it
+    may hold several space-separated URLs (the first is used).  Rules:
+
+    - ``github.com/<o>/<r>/tree/<branch>/<path>`` → that folder's CHANGELOG.md
+    - ``github.com/<o>/app-<name>`` (per-app repos, e.g. home-assistant/app-ssh,
+      hassio-addons/app-tailscale) ship GitHub releases and no CHANGELOG.md →
+      the release tag for *version*
+    - ``github.com/<o>/<r>`` (multi-add-on repos) → ``<r>/HEAD/<folder>/CHANGELOG.md``
+      where folder is the slug minus its ``<repo-hash>_`` prefix
+
+    Returns None when the URL is missing or not a GitHub repository URL: the
+    caller must not guess one.
+    """
+    if not url:
+        return None
+    first = url.split()[0] if url.split() else ""
+    m = _GITHUB_REPO_URL_RE.match(first)
+    if not m:
+        return None
+    owner, repo, branch, path = m.group(1), m.group(2), m.group(3), m.group(4)
+    if branch:
+        folder = f"{path.rstrip('/')}/" if path else ""
+        return f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{folder}CHANGELOG.md"
+    if repo.startswith("app-"):
+        if not version:
+            return f"https://github.com/{owner}/{repo}/releases"
+        return f"https://github.com/{owner}/{repo}/releases/tag/{version}"
+    folder = slug.split("_", 1)[1] if "_" in slug else slug
+    if not folder:
+        return None
+    return (
+        f"https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{folder}/CHANGELOG.md"
+    )
+
+
+async def _addon_changelog_url_for_slug(
+    slug: str, ssh_client: Any, version: str
+) -> Optional[str]:
+    """Read the add-on ``url`` via ``ha apps info <slug> --raw-json`` and derive
+    its changelog URL with ``addon_changelog_url``.  None on any error."""
+    try:
+        _, stdout, _ = await ssh_client.run(
+            f"ha apps info {slug} --raw-json", check=False
+        )
+        data = json.loads(stdout)
+        info = data.get("data", {}) if isinstance(data, dict) else {}
+        url = info.get("url") if isinstance(info, dict) else None
+    except Exception as exc:
+        log.warning(
+            "addon_changelog_url_lookup_failed",
+            slug=slug,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        return None
+    return addon_changelog_url(url if isinstance(url, str) else None, slug, version)
+
+
+# A GitHub release link in a changelog: ".../releases" or ".../releases/tag/<t>".
+# Wrapper add-ons (alexbelgium etc.) point at the upstream project this way.
+_UPSTREAM_RELEASE_LINK_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?"
+    r"/releases(?:/tag/([^\s)\]>\"'#?]+))?"
+)
+_GITHUB_REPO_IN_URL_RE = re.compile(
+    r"https?://(?:raw\.githubusercontent\.com|github\.com|api\.github\.com/repos)"
+    r"/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?=[/?#\s]|$)"
+)
+_UPSTREAM_MAX_REPOS = 3
+_UPSTREAM_MAX_TAGS = 5
+_UPSTREAM_PER_PAGE = 20
+_UPSTREAM_BODY_CAP = 6000
+_UPSTREAM_SUFFIX = ".upstream.json"
+
+
+def extract_upstream_release_links(text: str) -> list[str]:
+    """Return the GitHub release URLs in *text*, normalised and de-duplicated.
+
+    Each is ``https://github.com/<o>/<r>/releases`` or
+    ``https://github.com/<o>/<r>/releases/tag/<t>``, in order of first appearance.
+    """
+    seen: list[str] = []
+    for m in _UPSTREAM_RELEASE_LINK_RE.finditer(text or ""):
+        owner, repo, tag = m.group(1), m.group(2), m.group(3)
+        url = f"https://github.com/{owner}/{repo}/releases"
+        if tag:
+            url += f"/tag/{tag}"
+        if url not in seen:
+            seen.append(url)
+    return seen
+
+
+def github_repo_of(url: Optional[str]) -> Optional[str]:
+    """Return ``owner/repo`` for a github.com / raw / API URL, else None."""
+    if not url:
+        return None
+    m = _GITHUB_REPO_IN_URL_RE.match(url.strip())
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+@dataclass
+class UpstreamNotes:
+    """Upstream GitHub release notes for a wrapper add-on update (#1424).
+
+    *complete* is True only when every in-range upstream release was fetched.
+    *text* holds one ``# Upstream <repo> <tag>`` section per release (oldest
+    first); it may be non-empty when incomplete (partial fetch).
+    """
+
+    text: str
+    complete: bool
+    repos: list[str] = field(default_factory=list)
+    reason: str = ""
+
+
+def _cap_body(body: str) -> str:
+    body = (body or "").strip() or "(empty release body)"
+    if len(body) > _UPSTREAM_BODY_CAP:
+        body = body[:_UPSTREAM_BODY_CAP].rstrip() + "\n[…release body truncated]"
+    return body
+
+
+async def _fetch_github_api_json(url: str) -> Any:  # pragma: no cover
+    """GET a GitHub API URL and return the parsed JSON (follows repo renames)."""
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        resp = await client.get(
+            url, headers={"Accept": "application/vnd.github.v3+json"}
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def _fetch_upstream_repo(
+    repo: str,
+    tags: list[str],
+    lo: Optional[tuple[int, ...]],
+    hi: Optional[tuple[int, ...]],
+    fetcher: Any,
+) -> tuple[list[tuple[tuple[int, ...], str, str]], bool, str]:
+    """Fetch one upstream repo's releases.
+
+    Explicit *tags* are fetched one by one (a bare-version tag that 404s is
+    retried with a ``v`` prefix, since app-* repos tag ``v0.31.0``).  Without
+    tags, the release list is range-filtered to (lo, hi].  Returns
+    ``(sections, complete, reason)`` where sections are ``(sort_key, tag, body)``.
+    """
+    api = f"https://api.github.com/repos/{repo}/releases"
+    out: list[tuple[tuple[int, ...], str, str]] = []
+    if tags:
+        for tag in tags[:_UPSTREAM_MAX_TAGS]:
+            candidates = [tag] if tag.startswith("v") else [tag, f"v{tag}"]
+            data: Any = None
+            last_exc: Optional[Exception] = None
+            for cand in candidates:
+                try:
+                    data = await fetcher(f"{api}/tags/{cand}")
+                    break
+                except Exception as exc:  # nosec B112
+                    last_exc = exc
+                    continue
+            if not isinstance(data, dict):
+                return out, False, f"fetch failed for {repo} {tag}: {last_exc}"
+            name = str(data.get("tag_name") or tag)
+            key = _parse_changelog_version(name) or ()
+            out.append((key, name, _cap_body(str(data.get("body") or ""))))
+        return out, len(tags) <= _UPSTREAM_MAX_TAGS, ""
+    if lo is None or hi is None:
+        return out, False, "installed/target version does not parse"
+    try:
+        data = await fetcher(f"{api}?per_page={_UPSTREAM_PER_PAGE}")
+    except Exception as exc:
+        return out, False, f"fetch failed for {repo}: {type(exc).__name__}: {exc}"
+    if not isinstance(data, list):
+        return out, False, f"unexpected release list shape for {repo}"
+    oldest: Optional[tuple[int, ...]] = None
+    for rel in data:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        tag = str(rel.get("tag_name") or "")
+        parsed = _parse_changelog_version(tag)
+        if parsed is None:
+            continue
+        oldest = parsed if oldest is None or parsed < oldest else oldest
+        if rel.get("prerelease"):
+            continue
+        if lo < parsed <= hi:
+            out.append((parsed, tag, _cap_body(str(rel.get("body") or ""))))
+    if not out:
+        return out, False, f"no {repo} release found in the update range"
+    # A full page whose oldest release is still newer than the installed version
+    # may hide in-range releases on page 2.
+    if len(data) >= _UPSTREAM_PER_PAGE and (oldest is None or oldest > lo):
+        return out, False, f"{repo} release list does not reach back to installed"
+    return out, True, ""
+
+
+async def fetch_upstream_release_notes(
+    notes: str,
+    installed: str,
+    target: str,
+    cache_dir: str,
+    entity_id: str,
+    *,
+    own_repo: Optional[str] = None,
+    _fetcher: Any = None,
+) -> Optional[UpstreamNotes]:
+    """Follow GitHub release links in add-on *notes* to the upstream notes (#1424).
+
+    Wrapper add-ons say only "Update to latest version from <o>/<r> (changelog:
+    https://github.com/<o>/<r>/releases)".  For each linked repo other than
+    *own_repo* (at most three), fetch the releases whose tag is in
+    (installed, target] — or exactly the linked tags — via the GitHub API.
+
+    Returns None when *notes* links no upstream releases.  Only complete results
+    are cached (``<entity>_<target>.upstream.json`` beside the notes cache), so
+    a failed fetch is retried on the next run.  Respects ``ALLOW_DIAGNOSTIC_WAN``.
+    """
+    own = (own_repo or "").lower()
+    by_repo: dict[str, list[str]] = {}
+    for url in extract_upstream_release_links(notes):
+        m = _UPSTREAM_RELEASE_LINK_RE.match(url)
+        if not m:  # pragma: no cover — normalised URLs always match
+            continue
+        repo = f"{m.group(1)}/{m.group(2)}"
+        if repo.lower() == own:
+            continue
+        tags = by_repo.setdefault(repo, [])
+        if m.group(3) and m.group(3) not in tags:
+            tags.append(m.group(3))
+    if not by_repo:
+        return None
+    repos = list(by_repo)[:_UPSTREAM_MAX_REPOS]
+
+    _safe_eid = entity_id.replace(".", "_").replace("/", "_")
+    cache_path = Path(cache_dir) / f"{_safe_eid}_{target}{_UPSTREAM_SUFFIX}"
+    if cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text())
+            return UpstreamNotes(
+                text=str(cached["text"]), complete=True, repos=list(cached["repos"])
+            )
+        except Exception as exc:
+            log.warning(
+                "upstream_notes_cache_unreadable", path=str(cache_path), error=str(exc)
+            )
+
+    if not getattr(_config, "ALLOW_DIAGNOSTIC_WAN", True):
+        return UpstreamNotes(
+            text="", complete=False, repos=repos, reason="diagnostic WAN disabled"
+        )
+
+    fetcher = _fetcher or _fetch_github_api_json
+    lo = _parse_changelog_version(installed) if installed else None
+    hi = _parse_changelog_version(target) if target else None
+    parts: list[str] = []
+    complete = len(by_repo) <= _UPSTREAM_MAX_REPOS
+    reasons: list[str] = []
+    for repo in repos:
+        sections, ok, reason = await _fetch_upstream_repo(
+            repo, by_repo[repo], lo, hi, fetcher
+        )
+        if not ok:
+            complete = False
+            reasons.append(reason)
+            log.warning(
+                "upstream_release_notes_incomplete",
+                entity_id=entity_id,
+                repo=repo,
+                reason=reason,
+            )
+        for _key, tag, body in sorted(sections, key=lambda s: s[0]):
+            parts.append(f"# Upstream {repo} {tag}\n\n{body}")
+    text = "\n\n---\n\n".join(parts)
+    result = UpstreamNotes(
+        text=text, complete=complete, repos=repos, reason="; ".join(reasons)
+    )
+    if complete and text:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps({"text": text, "repos": repos}))
+    return result
+
+
 async def _fetch_github_release_notes(version: str) -> str:  # pragma: no cover
     """Fetch release notes body from the GitHub API for a given HA Core version."""
     url = _GITHUB_API_URL.format(version=version)
@@ -685,6 +1049,7 @@ async def fetch_release_notes_cached(
     *,
     entity_id: Optional[str] = None,
     release_url: Optional[str] = None,
+    changelog_url: Optional[str] = None,
     ws_fetcher=None,  # injectable: async callable(entity_id) -> str | None
     _fetcher=None,  # injectable for tests (HA Core GitHub fetch)
     _blog_post_fetcher=None,  # injectable for tests: callable(url) -> bytes|str
@@ -698,8 +1063,10 @@ async def fetch_release_notes_cached(
     1. WS ``update/release_notes`` (when ``ws_fetcher`` and ``entity_id`` are
        provided) — most reliable for supervisor add-ons.
     2. ``release_url`` (HTTP fetch) — used when WS notes are absent.
-    3. A concrete CHANGELOG URL derived from the entity's component name in the
-       HA add-ons repo, suitable for the agent to fetch directly.
+    3. A concrete URL for the agent to fetch directly: the release_url repo's
+       CHANGELOG.md, else *changelog_url* (derived from the add-on's Supervisor
+       metadata by ``addon_changelog_url``).  No URL is guessed when neither is
+       known (#1422).
 
     Cache key for non-core: ``{entity_id}_{version}.txt`` to avoid collisions
     between different add-ons that share a version string (e.g. ``0.7.1``).
@@ -756,8 +1123,12 @@ async def fetch_release_notes_cached(
                     cache_path.parent.mkdir(parents=True, exist_ok=True)
                     cache_path.write_text(ws_notes)
                     return ws_notes
-            except Exception:  # nosec B110
-                pass
+            except Exception as exc:  # nosec B110
+                log.warning(
+                    "release_notes_ws_failed",
+                    entity_id=entity_id,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
 
         # 2. Try release_url HTTP fetch.  Rewrite HTML github.com release URLs to
         # the API form so the JSON body field is directly accessible.
@@ -768,13 +1139,17 @@ async def fetch_release_notes_cached(
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 cache_path.write_text(notes)
                 return notes
-            except Exception:  # nosec B110
-                pass
+            except Exception as exc:  # nosec B110
+                log.warning(
+                    "release_notes_url_failed",
+                    entity_id=entity_id,
+                    url=_api_url,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
 
-        # 3. Build a concrete CHANGELOG URL.  Use the owner/repo from release_url
-        # when available; fall back to home-assistant/addons only when the release_url
-        # itself comes from that repository (i.e. the entity is a real Supervisor
-        # add-on from the official store, not a HACS integration).
+        # 3. Build a concrete URL for the agent: the release_url repo's
+        # CHANGELOG.md (HACS integrations), else the Supervisor-derived add-on
+        # changelog URL.  Never guess one from the entity id (#1422).
         _changelog_url: Optional[str] = None
         if release_url:
             _m = _GITHUB_RELEASE_HTML_RE.match(release_url)
@@ -783,18 +1158,8 @@ async def fetch_release_notes_cached(
                 _changelog_url = (
                     f"https://raw.githubusercontent.com/{_repo}/main/CHANGELOG.md"
                 )
-        if _changelog_url is None and entity_id:
-            # No release_url or non-GitHub URL: suggest the HA add-ons CHANGELOG
-            # only for entities that appear to be official Supervisor add-ons.
-            _eid_body = entity_id.removeprefix("update.")
-            if _eid_body.endswith("_update"):
-                _component = _eid_body[: -len("_update")]
-            else:
-                _component = _eid_body
-            _changelog_url = (
-                f"https://raw.githubusercontent.com/home-assistant/addons/master/"
-                f"{_component}/CHANGELOG.md"
-            )
+        if _changelog_url is None and changelog_url:
+            _changelog_url = changelog_url
         if _changelog_url is None:
             return "Release notes unavailable via WebSocket or release URL."
         return (
@@ -1437,6 +1802,211 @@ def _bc_session_outcome(
     return loop_outcome
 
 
+async def _run_pueo_impact_sessions(
+    executor: Any,
+    dep_hits: dict[str, list],
+    manifest: dict[str, list[dict]],
+    signature_type: str,
+    subject_key: str,
+    knowledge_store: Optional[Any] = None,
+) -> None:
+    """Run one one-shot ``finish_pueo_impact`` session per dependency term (#1235).
+
+    Shared by the Core release report and add-ons Pueo depends on (#1426).
+    *dep_hits* maps each term to its ``PueoDependencyHit`` list; *manifest* is the
+    section-shaped dependency manifest the hits came from.  Terms already in
+    ``executor._pueo_verdicts`` (carried over) are skipped; a term whose session
+    does not finish gets a ``dev_check`` "assessment did not complete" verdict.
+    """
+    from utils.agent.agent_loop import AgentLoop
+    from utils.agent.tool_registry import build_pueo_impact_registry
+    from utils.agent.work_queue import get_work_queue_or_none
+    from utils.core.prompts import load_agent_prompt
+    from utils.knowledge.runbook_signature import sig_update as _sig_update_pueo
+    from utils.llm.llm_factory import make_llm_client
+
+    # Build a {term: [(section, entry), ...]} index for context rendering.
+    from utils.ha.pueo_dependencies import (
+        dependency_term_index as _dep_term_idx,
+    )
+
+    _term_index = _dep_term_idx(manifest)
+
+    for _dep_term, _dep_hit_list in dep_hits.items():
+        if _dep_term in executor._pueo_verdicts:  # type: ignore[attr-defined]
+            continue
+        _pueo_wq = get_work_queue_or_none()
+        if _pueo_wq is not None:
+            _pueo_wq.set_running_detail(f"assessing pueo impact: {_dep_term}")
+
+        executor._current_pueo_dependency = _dep_term  # type: ignore[attr-defined]
+        executor._current_pueo_snippets = [h.snippet for h in _dep_hit_list]  # type: ignore[attr-defined]
+        executor._pueo_rejection_note = ""  # type: ignore[attr-defined]
+
+        # Render manifest entries for this term.
+        _manifest_lines: list[str] = []
+        for _section, _entry in _term_index.get(_dep_term, []):
+            _key = str(
+                _entry.get("cmd")
+                or _entry.get("path")
+                or _entry.get("domain")
+                or _entry.get("pattern", "")
+            )
+            _note = f" — {_entry['note']}" if _entry.get("note") else ""
+            _manifest_lines.append(f"  - [{_section}] {_key}{_note}")
+        _manifest_block = (
+            "\n".join(_manifest_lines)
+            if _manifest_lines
+            else "  (no manifest entries found)"
+        )
+
+        # Render snippets.
+        _snippet_block = "\n\n".join(f"[{h.source}] {h.snippet}" for h in _dep_hit_list)
+
+        _pueo_context = (
+            f"Pueo-dependency impact assessment for: **{_dep_term}**\n\n"
+            f"## Manifest entries Pueo uses for this term\n\n"
+            f"{_manifest_block}\n\n"
+            f"## Release-note snippets mentioning '{_dep_term}'\n\n"
+            f"{_snippet_block}"
+        )
+
+        _pueo_outcome = "failed"
+        _pueo_num_predict = 500
+        for _attempt in range(2):
+            _pueo_t0 = time.monotonic()
+            try:
+                _pueo_prompt = load_agent_prompt("pueo_impact", "finish_pueo_impact")
+                _pueo_llm = make_llm_client()  # pragma: no cover
+                _pueo_loop = AgentLoop(
+                    llm_client=_pueo_llm,
+                    tool_executor=executor,
+                    tool_registry=build_pueo_impact_registry(),
+                    system_prompt=_pueo_prompt,
+                    terminal_tool_name="finish_pueo_impact",
+                    trigger="update_poll",
+                    activity_type="pueo_impact",
+                    db_path=DB_PATH,
+                    knowledge_store=knowledge_store,
+                    capture_llm=True,
+                    max_tool_calls=1,
+                    distill=False,
+                    think=False,
+                    limit_review=False,
+                    num_predict=_pueo_num_predict,
+                    knowledge_scope="runbook_only",
+                )
+                _retry_note = executor._pueo_rejection_note  # type: ignore[attr-defined]
+                _pueo_result = await _pueo_loop.run(
+                    _pueo_context + (f"\n\nNote: {_retry_note}" if _retry_note else ""),
+                    signature=_sig_update_pueo(
+                        signature_type,
+                        _dep_term,
+                    ),
+                    subject_key=subject_key,
+                )
+                _pueo_elapsed = round(time.monotonic() - _pueo_t0, 1)
+                _pueo_outcome = (
+                    "success"
+                    if _dep_term in executor._pueo_verdicts  # type: ignore[attr-defined]
+                    else _pueo_result.outcome
+                )
+                log.info(
+                    "pueo_impact_done",
+                    dependency=_dep_term,
+                    elapsed=_pueo_elapsed,
+                    outcome=_pueo_outcome,
+                    attempt=_attempt + 1,
+                )
+                if _pueo_outcome == "success":
+                    break
+                if _attempt == 0:
+                    log.warning(
+                        "pueo_impact_incomplete_retrying",
+                        dependency=_dep_term,
+                        outcome=_pueo_outcome,
+                    )
+                    # Truncation: double num_predict for the retry.
+                    if _pueo_result.stuck_reason == "output_truncated":
+                        _pueo_num_predict = _pueo_num_predict * 2
+            except Exception as _pe:
+                _pueo_elapsed = round(time.monotonic() - _pueo_t0, 1)
+                log.warning(
+                    "pueo_impact_failed",
+                    dependency=_dep_term,
+                    attempt=_attempt + 1,
+                    error=str(_pe),
+                )
+        if _pueo_outcome != "success":
+            # Fall back to dev_check so the dependency appears in verdicts.
+            executor._pueo_verdicts[_dep_term] = {  # type: ignore[attr-defined]
+                "dependency": _dep_term,
+                "verdict": "dev_check",
+                "quote": "",
+                "reason": "assessment did not complete",
+            }
+            log.warning(
+                "pueo_impact_incomplete",
+                dependency=_dep_term,
+                outcome=_pueo_outcome,
+            )
+
+
+async def _run_addon_pueo_impact(
+    executor: Any,
+    update: UpdateStatus,
+    slug: str,
+    knowledge_store: Optional[Any] = None,
+) -> None:
+    """Pueo-impact pass for an add-on Pueo itself depends on (#1426).
+
+    No-op unless *slug* matches ``PUEO_ADDON_DEPENDENCIES``.  Fetches the add-on's
+    release notes the same way the analysis tool does (range-sliced changelog plus
+    upstream releases), scans them for the add-on manifest's terms and runs one
+    ``finish_pueo_impact`` session per term with hits.  The verdicts stay on the
+    executor, so ``finish_update_analysis`` applies them as for Core.
+    """
+    from utils.ha.pueo_dependencies import addon_dependency_for
+    from utils.knowledge.ha_release_report import find_pueo_dependency_hits
+
+    dep = addon_dependency_for(slug)
+    if dep is None:
+        return
+    name, entry = dep
+    executor.clear_pueo_impact_state()
+    try:
+        notes = await executor._get_update_release_notes(update.latest_version)
+    except Exception as exc:
+        log.warning("addon_pueo_impact_notes_failed", addon=name, error=str(exc))
+        return
+    if not notes.success or not notes.output:
+        log.info("addon_pueo_impact_no_notes", addon=name, error=notes.error)
+        return
+    hits = find_pueo_dependency_hits(
+        [("release_notes", notes.output)], entry["manifest"]
+    )
+    log.info(
+        "addon_pueo_impact_scan",
+        addon=name,
+        version=update.latest_version,
+        hits=len(hits),
+        dependencies=sorted({h.dependency for h in hits}),
+    )
+    if not hits:
+        return
+    dep_hits: dict[str, list] = {}
+    for hit in hits:
+        dep_hits.setdefault(hit.dependency, []).append(hit)
+    await _run_pueo_impact_sessions(
+        executor,
+        dep_hits,
+        entry["manifest"],
+        "addon_pueo",
+        update.entity_id,
+        knowledge_store,
+    )
+
+
 async def _run_update_analysis(
     update: UpdateStatus,
     ssh_client: Optional[SSHClientProtocol] = None,
@@ -1542,6 +2112,7 @@ async def _run_update_analysis(
         # use it in `ha apps info <slug>` without guessing.  update.component is the
         # HA entity component name (e.g. "matter_server"), which may differ from the
         # actual slug (e.g. "core_matter_server"); resolve via `ha apps list --raw-json`.
+        _resolved_slug: Optional[str] = None
         if _update_type_early == "addon":
             _resolved_slug = await _resolve_addon_slug(
                 update.component,
@@ -1550,6 +2121,10 @@ async def _run_update_analysis(
             )
             if _resolved_slug:
                 initial_context += f"\nSupervisor slug: {_resolved_slug}"
+                if getattr(update, "changelog_url", None) is None:
+                    update.changelog_url = await _addon_changelog_url_for_slug(
+                        _resolved_slug, _ssh, update.latest_version
+                    )
                 if _resolved_slug in _SSH_TRANSPORT_SLUGS:
                     initial_context += (
                         "\nNote: This add-on provides Pueo's SSH transport to HA. "
@@ -1668,6 +2243,15 @@ async def _run_update_analysis(
                     )
             except Exception:  # nosec B110
                 pass
+
+        # ── Add-ons Pueo depends on: Pueo-impact sessions (#1426) ────────────
+        if _update_type_early == "addon":
+            await _run_addon_pueo_impact(
+                executor,
+                update,
+                _resolved_slug or update.component,
+                knowledge_store,
+            )
 
         # ── Core: build report + run screening batches (S3) ──────────────
         # For Core updates only: build the structured release report (step 1),
@@ -2290,12 +2874,8 @@ async def _run_update_analysis(
         # Runs after BC assessment so both passes share the same WorkItem and the
         # no-concurrent-LLM rule is satisfied.
         if _rpt is not None and _rpt.pueo_dependency_hits:
-            from utils.agent.tool_registry import build_pueo_impact_registry
             from utils.knowledge.ha_release_report import (
                 carry_over_pueo_verdicts,
-            )
-            from utils.knowledge.runbook_signature import (
-                sig_update as _sig_update_pueo,
             )
             from utils.ha.pueo_dependencies import PUEO_HA_DEPENDENCIES
 
@@ -2317,136 +2897,14 @@ async def _run_update_analysis(
                     total=len(_dep_hits),
                 )
 
-            # Build a {term: [(section, entry), ...]} index for context rendering.
-            from utils.ha.pueo_dependencies import (
-                dependency_term_index as _dep_term_idx,
+            await _run_pueo_impact_sessions(
+                executor,
+                _dep_hits,
+                PUEO_HA_DEPENDENCIES,
+                "core_pueo",
+                update.entity_id,
+                knowledge_store,
             )
-
-            _term_index = _dep_term_idx(PUEO_HA_DEPENDENCIES)
-
-            for _dep_term, _dep_hit_list in _dep_hits.items():
-                if _dep_term in executor._pueo_verdicts:  # type: ignore[attr-defined]
-                    continue
-                _pueo_wq = get_work_queue_or_none()
-                if _pueo_wq is not None:
-                    _pueo_wq.set_running_detail(f"assessing pueo impact: {_dep_term}")
-
-                executor._current_pueo_dependency = _dep_term  # type: ignore[attr-defined]
-                executor._current_pueo_snippets = [h.snippet for h in _dep_hit_list]  # type: ignore[attr-defined]
-                executor._pueo_rejection_note = ""  # type: ignore[attr-defined]
-
-                # Render manifest entries for this term.
-                _manifest_lines: list[str] = []
-                for _section, _entry in _term_index.get(_dep_term, []):
-                    _key = str(
-                        _entry.get("cmd")
-                        or _entry.get("path")
-                        or _entry.get("domain")
-                        or _entry.get("pattern", "")
-                    )
-                    _note = f" — {_entry['note']}" if _entry.get("note") else ""
-                    _manifest_lines.append(f"  - [{_section}] {_key}{_note}")
-                _manifest_block = (
-                    "\n".join(_manifest_lines)
-                    if _manifest_lines
-                    else "  (no manifest entries found)"
-                )
-
-                # Render snippets.
-                _snippet_block = "\n\n".join(
-                    f"[{h.source}] {h.snippet}" for h in _dep_hit_list
-                )
-
-                _pueo_context = (
-                    f"Pueo-dependency impact assessment for: **{_dep_term}**\n\n"
-                    f"## Manifest entries Pueo uses for this term\n\n"
-                    f"{_manifest_block}\n\n"
-                    f"## Release-note snippets mentioning '{_dep_term}'\n\n"
-                    f"{_snippet_block}"
-                )
-
-                _pueo_outcome = "failed"
-                _pueo_num_predict = 500
-                for _attempt in range(2):
-                    _pueo_t0 = time.monotonic()
-                    try:
-                        _pueo_prompt = load_agent_prompt(
-                            "pueo_impact", "finish_pueo_impact"
-                        )
-                        _pueo_llm = make_llm_client()  # pragma: no cover
-                        _pueo_loop = AgentLoop(
-                            llm_client=_pueo_llm,
-                            tool_executor=executor,
-                            tool_registry=build_pueo_impact_registry(),
-                            system_prompt=_pueo_prompt,
-                            terminal_tool_name="finish_pueo_impact",
-                            trigger="update_poll",
-                            activity_type="pueo_impact",
-                            db_path=DB_PATH,
-                            knowledge_store=knowledge_store,
-                            capture_llm=True,
-                            max_tool_calls=1,
-                            distill=False,
-                            think=False,
-                            limit_review=False,
-                            num_predict=_pueo_num_predict,
-                            knowledge_scope="runbook_only",
-                        )
-                        _retry_note = executor._pueo_rejection_note  # type: ignore[attr-defined]
-                        _pueo_result = await _pueo_loop.run(
-                            _pueo_context
-                            + (f"\n\nNote: {_retry_note}" if _retry_note else ""),
-                            signature=_sig_update_pueo(
-                                "core_pueo",
-                                _dep_term,
-                            ),
-                            subject_key=update.entity_id,
-                        )
-                        _pueo_elapsed = round(time.monotonic() - _pueo_t0, 1)
-                        _pueo_outcome = (
-                            "success"
-                            if _dep_term in executor._pueo_verdicts  # type: ignore[attr-defined]
-                            else _pueo_result.outcome
-                        )
-                        log.info(
-                            "pueo_impact_done",
-                            dependency=_dep_term,
-                            elapsed=_pueo_elapsed,
-                            outcome=_pueo_outcome,
-                            attempt=_attempt + 1,
-                        )
-                        if _pueo_outcome == "success":
-                            break
-                        if _attempt == 0:
-                            log.warning(
-                                "pueo_impact_incomplete_retrying",
-                                dependency=_dep_term,
-                                outcome=_pueo_outcome,
-                            )
-                            # Truncation: double num_predict for the retry.
-                            if _pueo_result.stuck_reason == "output_truncated":
-                                _pueo_num_predict = _pueo_num_predict * 2
-                    except Exception as _pe:
-                        _pueo_elapsed = round(time.monotonic() - _pueo_t0, 1)
-                        log.warning(
-                            "pueo_impact_failed",
-                            dependency=_dep_term,
-                            attempt=_attempt + 1,
-                            error=str(_pe),
-                        )
-                if _pueo_outcome != "success":
-                    # Fall back to dev_check so the dependency appears in verdicts.
-                    executor._pueo_verdicts[_dep_term] = {  # type: ignore[attr-defined]
-                        "dependency": _dep_term,
-                        "verdict": "dev_check",
-                        "quote": "",
-                        "reason": "assessment did not complete",
-                    }
-                    log.warning(
-                        "pueo_impact_incomplete",
-                        dependency=_dep_term,
-                        outcome=_pueo_outcome,
-                    )
 
             # Persist pueo_verdicts to report JSON.
             if executor._pueo_verdicts:  # type: ignore[attr-defined]
@@ -2808,7 +3266,7 @@ async def run_pueo_self_check(
 
 _CORE_UPDATE_TIMEOUT = 480  # seconds
 _OS_UPDATE_TIMEOUT = 480
-_ADDON_UPDATE_TIMEOUT = 180
+_ADDON_UPDATE_TIMEOUT = 480  # matches Core/OS; Docker image pulls take 3-4 min
 _POLL_INTERVAL_CORE = 15
 _POLL_INTERVAL_OS = 15
 _POLL_INTERVAL_ADDON = 10
@@ -3045,8 +3503,13 @@ async def _send_post_update_card(
     stage: str = "",
     error: str = "",
     disk_dip_gb: Optional[float] = None,
+    link_check: Optional[Any] = None,
 ) -> None:
-    """Send an informational result card after an update attempt."""
+    """Send an informational result card after an update attempt.
+
+    *link_check* is a ``NetAlertXLinkCheck`` from the post-update check of an
+    add-on Pueo depends on (#1426).
+    """
     nid = notification_id or str(uuid.uuid4())
     if update.component == "restart":
         subject = "HA Core restarted" if success else "Restart failed — check HA UI"
@@ -3066,6 +3529,8 @@ async def _send_post_update_card(
         else:
             outcome = "timed out — check HA UI"
         subject = f"Update {outcome}: {update.component} → {update.latest_version}"
+        if link_check is not None and not link_check.ok:
+            subject += " — Pueo's NetAlertX link broken"
     body_lines = [
         f"Component: {update.component}",
         f"Version: {update.installed_version} → {update.latest_version}",
@@ -3089,6 +3554,8 @@ async def _send_post_update_card(
             f"Upgrade advisor regressions ({len(advisor_regressions)}): "
             + "; ".join(advisor_regressions[:3])
         )
+    if link_check is not None:
+        body_lines.append(link_check.summary())
     if disk_dip_gb is not None:
         body_lines.append(
             f"Disk dipped to {disk_dip_gb:.1f} GB during the update"
@@ -3122,6 +3589,8 @@ async def _send_post_update_card(
         payload["advisor_regressions"] = advisor_regressions
     if disk_dip_gb is not None:
         payload["disk_dip_gb"] = round(disk_dip_gb, 2)
+    if link_check is not None:
+        payload["pueo_link_check"] = link_check.as_payload()
     log.info(
         "post_update_card_sent",
         component=update.component,
@@ -3439,6 +3908,55 @@ async def execute_os_update(
     return success
 
 
+async def _post_update_link_check(
+    update: UpdateStatus,
+    ssh_client: SSHClientProtocol,
+    slug: str,
+    _check: Optional[Callable[..., Any]] = None,
+) -> Optional[Any]:
+    """Check Pueo's link to an add-on it depends on after that add-on updated (#1426).
+
+    Returns a ``NetAlertXLinkCheck``, or None when the add-on is not a Pueo
+    dependency with a link check.  Never raises.
+    """
+    from utils.ha.pueo_dependencies import addon_dependency_for
+
+    dep = addon_dependency_for(slug or update.component)
+    if dep is None or dep[0] != "netalertx":
+        return None
+    from netalertx.link_check import NetAlertXLinkCheck, check_netalertx_link
+
+    try:
+        import config as _cfg
+
+        check = _check or check_netalertx_link
+        if _check is None:  # pragma: no cover — real API client
+            from netalertx.api_client import NetAlertXAPIClient
+
+            api: Any = NetAlertXAPIClient(
+                f"http://{_cfg.NETALERTX_HOST}:{_cfg.NETALERTX_API_PORT}",
+                _cfg.NETALERTX_API_TOKEN,
+            )
+        else:
+            api = None
+        result = await check(
+            ssh_client,
+            slug or _cfg.NETALERTX_ADDON_SLUG or update.component,
+            api,
+            configured_token=_cfg.NETALERTX_API_TOKEN,
+        )
+        log.info(
+            "addon_post_update_link_check",
+            component=update.component,
+            ok=result.ok,
+            failed_step=result.failed_step,
+        )
+        return result
+    except Exception as exc:
+        log.warning("addon_post_update_link_check_failed", error=str(exc)[:200])
+        return NetAlertXLinkCheck(ok=False, failed_step="check", detail=str(exc)[:200])
+
+
 async def execute_addon_update(
     update: UpdateStatus,
     ssh_client: SSHClientProtocol,
@@ -3447,8 +3965,14 @@ async def execute_addon_update(
     _poll: Optional[Callable] = None,
     ha_rest_client: Optional[HARestClientProtocol] = None,
     ws_client: Optional[HAWebSocketClientProtocol] = None,
+    _link_check: Optional[Callable[..., Any]] = None,
 ) -> UpdateExecResult:
-    """Execute add-on update: backup → update.install REST service → poll → result card."""
+    """Execute add-on update: backup → update.install REST service → poll → result card.
+
+    After a successful update of an add-on Pueo depends on (NetAlertX), the
+    post-update card carries a link check (#1426).  *_link_check* replaces
+    ``netalertx.link_check.check_netalertx_link`` in tests.
+    """
     global _ssh_transport_update_in_progress
     from .ha_agent_advanced import (
         execute_remote_backup,
@@ -3711,8 +4235,33 @@ async def execute_addon_update(
                     "success": True,
                 },
             )
+            _link = await _post_update_link_check(
+                update,
+                ssh_client,
+                _ep_match.group(1) if _ep_match else "",
+                _link_check,
+            )
+            if _link is not None:
+                await asyncio.to_thread(
+                    _tl,
+                    "INFO" if _link.ok else "WARNING",
+                    f"{update.component}: {_link.summary()}",
+                    {
+                        "component": update.component,
+                        "version": update.latest_version,
+                        "step": "pueo_link_check",
+                        "success": _link.ok,
+                        "failed_step": _link.failed_step,
+                    },
+                )
             await _send_post_update_card(
-                update, notifier, True, "", _restart_note, stage="installed"
+                update,
+                notifier,
+                True,
+                "",
+                _restart_note,
+                stage="installed",
+                link_check=_link,
             )
             return UpdateExecResult(success=True, stage="installed")
         else:

@@ -895,6 +895,35 @@ def mark_repair_concluded(issue_key: str, fp: str) -> None:
         conn.commit()
 
 
+SENSOR_STATS_GROUP_FP_PREFIX = "sensor_stats:group_fp:"
+
+
+def mark_sensor_stats_group_fp(group_key: str, fp: str) -> None:
+    """Record the fingerprint a sensor statistics group was last investigated at.
+
+    Kept in ``user_prefs`` rather than ``ha_repair_history.concluded_fp`` because
+    ``mark_repair_resolved`` clears ``concluded_fp``. HA deletes and recreates
+    statistics issues while a device is unavailable, and the same fingerprint
+    coming back must stay quiet (#1435).
+    """
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO user_prefs (key, value) VALUES (?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (f"{SENSOR_STATS_GROUP_FP_PREFIX}{group_key}", fp),
+        )
+        conn.commit()
+
+
+def get_sensor_stats_group_fp(conn: sqlite3.Connection, group_key: str) -> str | None:
+    """Return the stored group fingerprint, or None when none was recorded."""
+    row = conn.execute(
+        "SELECT value FROM user_prefs WHERE key = ?",
+        (f"{SENSOR_STATS_GROUP_FP_PREFIX}{group_key}",),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def write_session_outcome(
     episode_id: str,
     signature: str,

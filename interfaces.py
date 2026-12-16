@@ -144,6 +144,10 @@ class HAWebSocketClientProtocol(Protocol):
     async def get_statistics_metadata(
         self, statistic_ids: list[str]
     ) -> dict[str, dict]: ...
+    async def validate_statistics(self) -> dict[str, list[dict]]: ...
+    async def update_statistics_metadata(
+        self, statistic_id: str, unit_of_measurement: str, unit_class: str | None
+    ) -> None: ...
 
 
 class HAEventSubscriberProtocol(Protocol):

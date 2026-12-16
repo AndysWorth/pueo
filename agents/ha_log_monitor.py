@@ -1225,16 +1225,22 @@ async def _run_sensor_stats_investigation(
     system_prompt = load_agent_prompt("repair_issue", "finish_sensor_stats")
 
     # Pre-build the evidence block so the model starts with the key facts.
+    hints: dict[str, dict] = {}
     try:
         evidence = (
             await build_sensor_stats_evidence(
-                group_key, issues, ha_ws_client, ha_rest_client  # type: ignore[arg-type]
+                group_key,
+                issues,
+                ha_ws_client,  # type: ignore[arg-type]
+                ha_rest_client,
+                hints_out=hints,
             )
             if ha_ws_client
             else ""
         )
     except Exception:  # nosec B110
         evidence = ""
+    executor.set_sensor_stats_hints(hints)
 
     initial_context = truncate_to_budget(
         evidence
@@ -2868,12 +2874,20 @@ async def poll_for_repairs(
             from utils.ha.ha_rest_client import repair_issue_fingerprint as _rif
 
             _issue_fp = _rif(issue)
-            already_sent = await asyncio.to_thread(
-                _check_repair_already_sent,
-                issue.issue_key,
-                issue.translation_key or "",
-                _issue_fp,
-            )
+            if (
+                issue.domain == "sensor"
+                and (issue.translation_key or "") in _STATISTICS_TRANSLATION_KEYS
+            ):
+                # The group's fingerprint decides (#1435): a per-issue
+                # hitl_sent_at from an old card must not hide a changed issue.
+                already_sent = False
+            else:
+                already_sent = await asyncio.to_thread(
+                    _check_repair_already_sent,
+                    issue.issue_key,
+                    issue.translation_key or "",
+                    _issue_fp,
+                )
 
             if not already_sent:
                 # ── Sensor statistics digest routing (ADR 058) ───────────────
@@ -3289,19 +3303,26 @@ async def poll_for_repairs(
             _group_fp = sensor_stats_group_fp(_member_fps)
 
             def _check_group_sent(_gk: str = _gk_s, _gfp: str = _group_fp) -> bool:
+                """True when this group was already investigated at this fingerprint.
+
+                The fp stored by finish_sensor_stats survives resolution, so a
+                group HA deletes and recreates unchanged stays quiet, while a
+                changed issue (or a rejected card whose issue changed) is
+                re-investigated (#1435). A legacy group with a sent card but no
+                stored fp dispatches once, which records one.
+                """
+                from agents.ha_agent_advanced import get_sensor_stats_group_fp
+
                 with sqlite3.connect(db_path) as _conn:
+                    _stored = get_sensor_stats_group_fp(_conn, _gk)
+                    if _stored is not None:
+                        return _stored == _gfp
                     _row = _conn.execute(
-                        "SELECT hitl_sent_at, concluded_fp FROM ha_repair_history"
+                        "SELECT concluded_fp FROM ha_repair_history"
                         " WHERE issue_key = ?",
                         (_gk,),
                     ).fetchone()
-                    if _row is None:
-                        return False
-                    if _row[0] is not None:
-                        return True
-                    if _row[1] is not None and _row[1] == _gfp:
-                        return True
-                    return False
+                    return _row is not None and _row[0] == _gfp
 
             if await asyncio.to_thread(_check_group_sent):
                 continue
@@ -3597,6 +3618,44 @@ async def poll_for_repairs(
                     pass
                 return _installed_core_v_cache[1]
 
+            # Sensor statistics flap guard (#1439): fetched lazily, once per cycle.
+            # A failed fetch stays None so the guard holds (fail closed).
+            _stats_cache: dict[str, Any] = {}
+
+            async def _stats_hold_reason(
+                _key: str, _tkey: Optional[str]
+            ) -> Optional[str]:
+                from utils.ha.sensor_stats_evidence import (
+                    stats_members_for_key,
+                    stats_reconcile_hold_reason,
+                )
+
+                if stats_members_for_key(_key, _tkey, []) is None:
+                    return None
+                if not _stats_cache:
+                    try:
+                        _stats_cache["validation"] = await _client.validate_statistics()
+                    except Exception:
+                        _stats_cache["validation"] = None
+                    try:
+                        _stats_cache["states"] = {
+                            st.get("entity_id", ""): st
+                            for st in await _rest.get_states()
+                        }
+                    except Exception:
+                        _stats_cache["states"] = None
+                    try:
+                        _stats_cache["registry"] = await _client.get_entity_registry()
+                    except Exception:
+                        _stats_cache["registry"] = None
+                return stats_reconcile_hold_reason(
+                    _key,
+                    _tkey,
+                    _stats_cache["validation"],
+                    _stats_cache["states"],
+                    _stats_cache["registry"],
+                )
+
             open_rows = await asyncio.to_thread(_fetch_open_repair_rows)
             for issue_key, translation_key in open_rows:
                 if issue_key in active_keys:
@@ -3649,6 +3708,17 @@ async def poll_for_repairs(
                                     continue
                     except Exception:  # nosec B110
                         pass
+
+                # Sensor statistics: HA drops these while the entity is
+                # unavailable; absence is not a fix (#1439).
+                _hold = await _stats_hold_reason(issue_key, translation_key)
+                if _hold is not None:
+                    log.info(
+                        "repair_reconcile_held_stats",
+                        issue_key=issue_key,
+                        reason=_hold,
+                    )
+                    continue
 
                 # All guards passed — clear two-poll state and mark resolved.
                 await asyncio.to_thread(_clear_repair_gone, issue_key)

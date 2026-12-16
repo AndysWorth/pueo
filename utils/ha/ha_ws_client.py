@@ -9,6 +9,19 @@ from typing import Any
 _log = logging.getLogger("ha_ws_client")
 
 
+def extract_release_notes(result: Any) -> str | None:
+    """Return the notes text from a WS ``update/release_notes`` result.
+
+    HA before 2026.12 returns a bare string; HA 2026.12+ returns
+    ``{"release_notes": str}``. Anything else, or empty text, gives ``None``.
+    """
+    if isinstance(result, dict):
+        result = result.get("release_notes")
+    if isinstance(result, str) and result:
+        return result
+    return None
+
+
 class LovelaceConfigNotFound(Exception):
     """Raised when a named Lovelace dashboard has no stored config (file-mode or empty)."""
 
@@ -259,7 +272,8 @@ class HAWebSocketClient:  # pragma: no cover
         """Fetch release notes for an update entity via WS ``update/release_notes``.
 
         Returns the notes string, or ``None`` when the command fails or returns
-        nothing (e.g. no notes available for this update).
+        nothing (e.g. no notes available for this update). Since HA 2026.12 the
+        result is ``{"release_notes": str}``; older versions return a bare string.
         """
         ws = await self._connect_and_auth()
         try:
@@ -271,7 +285,7 @@ class HAWebSocketClient:  # pragma: no cover
             msg = json.loads(await ws.recv())
             if not msg.get("success"):
                 return None
-            return msg.get("result") or None
+            return extract_release_notes(msg.get("result"))
         finally:
             await ws.close()
 
@@ -550,6 +564,31 @@ class HAWebSocketClient:  # pragma: no cover
                     out[sid] = entry
         return out
 
+    async def validate_statistics(self) -> dict[str, list[dict]]:
+        """Read-only WS ``recorder/validate_statistics``.
+
+        Returns statistic_id → list of ``{"type": ..., "data": {...}}`` problems.
+        A statistic with no current problem is absent from the result.
+        """
+        result = await self._call("recorder/validate_statistics")
+        return result if isinstance(result, dict) else {}
+
+    async def update_statistics_metadata(
+        self, statistic_id: str, unit_of_measurement: str, unit_class: str | None
+    ) -> None:
+        """WS ``recorder/update_statistics_metadata``: replace the stored unit.
+
+        Writes the recorder DB.  Historic values are not converted.  HA requires
+        ``unit_class`` since 2026.11 (``None`` is valid for units with no converter).
+        Callers must run the backup chain first (ADR 002).
+        """
+        await self._call(
+            "recorder/update_statistics_metadata",
+            statistic_id=statistic_id,
+            unit_class=unit_class,
+            unit_of_measurement=unit_of_measurement,
+        )
+
     async def get_lovelace_dashboards(self) -> list[dict]:
         """List all named dashboards via lovelace/dashboards/list."""
         ws = await self._connect_and_auth()
@@ -629,7 +668,7 @@ class FakeHAWebSocketClient:
         label_registry: list[dict] | None = None,
         traces: list[dict] | None = None,
         trace_detail: dict | None = None,
-        update_release_notes: dict[str, str | None] | None = None,
+        update_release_notes: dict[str, str | dict | None] | None = None,
         conversation_agents: list[dict] | None = None,
         hacs_repositories: list[dict] | None = None,
         flows_in_progress: list[dict] | None = None,
@@ -657,12 +696,21 @@ class FakeHAWebSocketClient:
         self._traces: list[dict] = traces or []
         # trace_detail: full trace dict returned by get_trace (same for all run_ids)
         self._trace_detail: dict = trace_detail or {}
-        # update_release_notes: entity_id → release notes string (or None)
-        self._update_release_notes: dict[str, str | None] = update_release_notes or {}
+        # update_release_notes: entity_id → raw WS result: a notes string (pre-2026.12),
+        # {"release_notes": str} (HA 2026.12+), or None
+        self._update_release_notes: dict[str, str | dict | None] = (
+            update_release_notes or {}
+        )
         # statistics: statistic_id → list of buckets (keyed by the joined statistic_ids)
         self._statistics: dict = {}
         # statistics_metadata: statistic_id → metadata dict (has_mean, has_sum, unit…)
         self._statistics_metadata: dict[str, dict] = {}
+        # validate_statistics: statistic_id → list of problems
+        self._statistics_validation: dict[str, list[dict]] = {}
+        self.statistics_metadata_updates: list[tuple[str, str, str | None]] = []
+        self._update_statistics_metadata_error: Exception | None = None
+        # True: a successful update clears the statistic's validation problems.
+        self._update_statistics_metadata_clears: bool = True
         self.calls: list[str] = []
         # validate_automation_config: pre-loaded validation result per call index
         self._validate_automation_result: dict = {}
@@ -782,7 +830,7 @@ class FakeHAWebSocketClient:
 
     async def get_update_release_notes(self, entity_id: str) -> str | None:
         self.calls.append(f"get_update_release_notes:{entity_id}")
-        return self._update_release_notes.get(entity_id)
+        return extract_release_notes(self._update_release_notes.get(entity_id))
 
     async def validate_automation_config(
         self,
@@ -867,3 +915,25 @@ class FakeHAWebSocketClient:
     def set_statistics_metadata(self, data: dict[str, dict]) -> None:
         """Pre-load statistics metadata for tests."""
         self._statistics_metadata = data
+
+    async def validate_statistics(self) -> dict[str, list[dict]]:
+        self.calls.append("validate_statistics")
+        return dict(self._statistics_validation)
+
+    def set_statistics_validation(self, data: dict[str, list[dict]]) -> None:
+        """Pre-load recorder/validate_statistics output for tests."""
+        self._statistics_validation = data
+
+    async def update_statistics_metadata(
+        self, statistic_id: str, unit_of_measurement: str, unit_class: str | None
+    ) -> None:
+        self.calls.append(
+            f"update_statistics_metadata:{statistic_id}:{unit_of_measurement}:{unit_class}"
+        )
+        if self._update_statistics_metadata_error is not None:
+            raise self._update_statistics_metadata_error
+        self.statistics_metadata_updates.append(
+            (statistic_id, unit_of_measurement, unit_class)
+        )
+        if self._update_statistics_metadata_clears:
+            self._statistics_validation.pop(statistic_id, None)

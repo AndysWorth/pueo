@@ -219,6 +219,49 @@ def _filter_log_by_domain(text: str, domain: str, limit: int) -> str:
     return "\n".join(kept[-limit:])
 
 
+_APP_INFO_CMD_RE = re.compile(r"^ha (?:apps|addons) info\b")
+_LONG_DESC_OMITTED = "[omitted by Pueo: add-on README text]"
+
+
+def _strip_long_description(output: str) -> str:
+    """Drop the ``long_description`` README block from ``ha apps info`` output.
+
+    It runs to several KB of add-on README prose with no diagnostic signal
+    (#1422).  Handles both ``--raw-json`` (JSON ``data.long_description``) and
+    the default YAML text form (``long_description: |`` + indented lines).
+    """
+    stripped = output.lstrip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            return output
+        inner = data.get("data") if isinstance(data, dict) else None
+        if isinstance(inner, dict) and inner.get("long_description"):
+            inner["long_description"] = _LONG_DESC_OMITTED
+            return json.dumps(data)
+        return output
+    lines = output.splitlines()
+    out: list[str] = []
+    skipping = False
+    for line in lines:
+        if skipping:
+            if not line.strip() or line[0] in " \t":
+                continue
+            skipping = False
+        if line.startswith("long_description:") and line.rstrip().endswith(
+            ("|", "|-", "|+", ">", ">-")
+        ):
+            out.append(f"long_description: {_LONG_DESC_OMITTED}")
+            skipping = True
+            continue
+        out.append(line)
+    result = "\n".join(out)
+    if output.endswith("\n"):
+        result += "\n"
+    return result
+
+
 def _is_ha_command_allowed(normalized: str) -> bool:
     """Return True if a normalized command is in the static allowlist or matches a
     validated parameterized pattern.
@@ -786,6 +829,8 @@ class ToolExecutor:
         # Sensor statistics repair group; read by _finish_sensor_stats.
         self._pending_sensor_stats_issues: list[Any] = []
         self._pending_sensor_stats_group_key: str = ""
+        # statistic_id → evidence hint + stored unit (#1437).
+        self._pending_sensor_stats_hints: dict[str, dict] = {}
         # Recurring log error under investigation (#1132); read by finish_log_investigation.
         self._pending_log_error: Optional[dict] = None
         self._pending_update_status: Optional[Any] = None
@@ -1018,6 +1063,10 @@ class ToolExecutor:
         """Store the sensor stats group so _finish_sensor_stats can build the card."""
         self._pending_sensor_stats_group_key = group_key
         self._pending_sensor_stats_issues = list(issues)
+
+    def set_sensor_stats_hints(self, hints: dict[str, dict]) -> None:
+        """Store per-statistic evidence hints so metadata_fixes can be checked."""
+        self._pending_sensor_stats_hints = dict(hints)
 
     def set_pending_log_error(self, error: dict) -> None:
         """Store the recurring log error so finish_log_investigation can build the card.
@@ -1361,6 +1410,7 @@ class ToolExecutor:
                     root_cause=args.get("root_cause", ""),
                     options=args.get("options") or [],
                     requires_hitl=bool(args.get("requires_hitl", True)),
+                    metadata_fixes=args.get("metadata_fixes") or [],
                 )
             if name == "finish_notification_investigation":
                 self._capture_declared_runbook(args)
@@ -1744,6 +1794,8 @@ class ToolExecutor:
                         f"{(stderr.strip() or stdout.strip() or '(no output)')[:500]}"
                     ),
                 )
+            if stdout and _APP_INFO_CMD_RE.match(normalized):
+                stdout = _strip_long_description(stdout)
             return ToolResult(
                 tool_name="run_ha_command",
                 success=True,
@@ -7327,6 +7379,7 @@ class ToolExecutor:
         root_cause: str,
         options: list,
         requires_hitl: bool,
+        metadata_fixes: Optional[list] = None,
     ) -> ToolResult:
         """Create a CARD_TYPE_SENSOR_STATS card for the sensor statistics repair group."""
         from utils.hitl.card_types import CARD_TYPE_SENSOR_STATS
@@ -7334,18 +7387,39 @@ class ToolExecutor:
         from agents.ha_agent_advanced import (
             mark_repair_hitl_sent,
             mark_repair_concluded,
+            mark_sensor_stats_group_fp,
         )
-        from utils.ha.sensor_stats_evidence import sensor_stats_group_fp
+        from utils.ha.sensor_stats_evidence import (
+            sensor_stats_group_fp,
+            validate_metadata_fixes,
+        )
         from utils.ha.ha_rest_client import repair_issue_fingerprint
 
         group_key = self._pending_sensor_stats_group_key
         issues = self._pending_sensor_stats_issues
+        # Validate before any state is written, so a rejected call can be retried.
+        fixes: list[dict] = []
+        if metadata_fixes:
+            fixes, fix_error = validate_metadata_fixes(
+                metadata_fixes, issues, self._pending_sensor_stats_hints
+            )
+            if fix_error:
+                return ToolResult(
+                    tool_name="finish_sensor_stats",
+                    success=False,
+                    output="",
+                    error=f"metadata_fixes rejected: {fix_error}",
+                )
+        group_fp = sensor_stats_group_fp(
+            [repair_issue_fingerprint(iss) for iss in issues]
+        )
+        if group_key:
+            # The poller re-dispatches the group only when this changes (#1435).
+            await asyncio.to_thread(mark_sensor_stats_group_fp, group_key, group_fp)
 
         if not requires_hitl:
             if group_key:
-                member_fps = [repair_issue_fingerprint(iss) for iss in issues]
-                fp = sensor_stats_group_fp(member_fps)
-                await asyncio.to_thread(mark_repair_concluded, group_key, fp)
+                await asyncio.to_thread(mark_repair_concluded, group_key, group_fp)
             return ToolResult(
                 tool_name="finish_sensor_stats",
                 success=True,
@@ -7396,6 +7470,7 @@ class ToolExecutor:
             "root_cause": root_cause,
             "options": options,
             "entities": entity_list,
+            "metadata_fixes": fixes,
             "severity": max((iss.severity for iss in issues), default="warning"),
             "title": f"Sensor statistics issues — {len(issues)} affected sensor(s)",
             "body": body,
@@ -8083,6 +8158,7 @@ class ToolExecutor:
             # get_update_release_notes("openthread_border_router 3.2.1") where the
             # argument is "component version" rather than a bare version string.
             _release_url: Optional[str] = None
+            _changelog_url: Optional[str] = None
             _entity_id: Optional[str] = None
             _bare_version = target_version  # may be overridden below
             if self._pending_update_status is not None:
@@ -8095,6 +8171,9 @@ class ToolExecutor:
                     _pv in target_version or (_pv_norm and _pv_norm in _tv_norm)
                 ):
                     _release_url = self._pending_update_status.release_url
+                    _changelog_url = getattr(
+                        self._pending_update_status, "changelog_url", None
+                    )
                     _entity_id = self._pending_update_status.entity_id
                     _bare_version = _pv
                 elif _pv:
@@ -8212,6 +8291,7 @@ class ToolExecutor:
                 _cfg.HA_UPDATE_RELEASE_NOTES_CACHE_DIR,
                 entity_id=_entity_id,
                 release_url=_release_url,
+                changelog_url=_changelog_url,
                 ws_fetcher=_ws_fetcher,
             )
             # Cached blog-URL stubs carry an internal "STUB:" marker for the
@@ -8263,6 +8343,28 @@ class ToolExecutor:
                 notes = format_core_notes_for_analysis(notes, _installed_integrations)
                 self._installed_bc_found = "**Affects this instance:**" in notes
 
+            # Add-on / HACS changelogs carry the whole history: keep only the
+            # sections between the installed and target versions so skipped
+            # intermediate releases are visible and the cap isn't spent on
+            # history (#1422).
+            if not _is_ha_core_ver and _installed and _entity_id is not None:
+                from agents.ha_update_manager import slice_changelog_to_range
+
+                notes = slice_changelog_to_range(notes, _installed, _bare_version)
+
+            # Wrapper add-ons point at upstream GitHub releases: fetch the
+            # in-range upstream notes so a skipped upstream Breaking section is
+            # visible (#1424).
+            if not _is_ha_core_ver and _entity_id is not None:
+                notes = await self._append_upstream_release_notes(
+                    notes,
+                    _installed,
+                    _bare_version,
+                    _entity_id,
+                    _release_url or _changelog_url,
+                    _cfg.HA_UPDATE_RELEASE_NOTES_CACHE_DIR,
+                )
+
             if _inter_parts:
                 notes = (
                     "\n\n---\n\n".join(_inter_parts)
@@ -8281,6 +8383,63 @@ class ToolExecutor:
                 output="",
                 error=str(exc),
             )
+
+    async def _append_upstream_release_notes(
+        self,
+        notes: str,
+        installed: str,
+        target: str,
+        entity_id: str,
+        own_url: Optional[str],
+        cache_dir: str,
+    ) -> str:
+        """Append upstream GitHub release notes linked from add-on *notes* (#1424).
+
+        Notes count as complete only when every in-range upstream release was
+        fetched; otherwise completeness drops to ``incomplete`` and a warning is
+        prepended.  When the add-on's own notes were unavailable, its own
+        release link (the derived ``changelog_url``) is followed too, and a
+        complete result replaces the "unavailable" sentinel.
+        """
+        from agents.ha_update_manager import (
+            fetch_upstream_release_notes,
+            github_repo_of,
+        )
+
+        unavailable = notes.startswith("Release notes unavailable")
+        up = await fetch_upstream_release_notes(
+            notes,
+            installed,
+            target,
+            cache_dir,
+            entity_id,
+            own_repo=None if unavailable else github_repo_of(own_url),
+        )
+        if up is None:
+            return notes
+        repos = ", ".join(up.repos)
+        if unavailable:
+            if up.complete and up.text:
+                self._release_notes_completeness = "complete"
+                return (
+                    f"[Release notes from GitHub releases of {repos}, versions "
+                    f"after {installed} up to {target}.]\n\n{up.text}"
+                )
+            return notes
+        if up.text:
+            notes += (
+                f"\n\n---\n\n[This changelog defers to upstream {repos}. Upstream "
+                f"release notes for versions after {installed} up to {target} "
+                f"follow.]\n\n{up.text}"
+            )
+        if not up.complete:
+            self._release_notes_completeness = "incomplete"
+            notes = (
+                f"[WARNING: Upstream release notes from {repos} could not be fully"
+                f" retrieved ({up.reason or 'unknown reason'}). Any 'no breaking"
+                " changes' finding is UNVERIFIED.]\n\n" + notes
+            )
+        return notes
 
     async def _get_pueo_command_catalog(self) -> ToolResult:
         """Return the full Pueo HA dependency manifest grouped by API type."""
