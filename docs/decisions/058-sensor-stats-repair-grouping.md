@@ -84,7 +84,8 @@ issue while the phone was `unavailable`, and the reconcile counted that as a fix
    `record_backup_slug` (ADR 002, no exception) → WS
    `recorder/update_statistics_metadata` → re-validate. The re-validation is the
    system verifier (ADR 046). The old unit and unit_class stay on the card for a
-   manual revert.
+   manual revert. The generic Approve button on the card runs all pending
+   stored-unit fixes in order; it is hidden when there are none (#1443).
 4. **Flap guard (#1439).** Before the reconcile resolves a statistics key
    (`sensor/<tkey>_<statistic_id>` or `sensor/stats:<…>`),
    `stats_reconcile_hold_reason` holds it (`repair_reconcile_held_stats`, no

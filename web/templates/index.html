@@ -881,8 +881,9 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
           {% set hint_approve = "Reload the integration config entry via HA REST API to recover the offline device" %}
           {% set hint_reject = "Discard; integration stays in its current state" %}
         {% elif ct == "sensor_stats" %}
-          {% if r.payload.get("metadata_fixes") %}
-          {% set hint_approve = "Use 'Update stored unit' to fix the stored statistics unit (backup first), or ignore all statistics issues in HA" %}
+          {% set _ss_pending = r.payload.get("metadata_fixes", []) | selectattr("statistic_id", "defined") | rejectattr("statistic_id", "in", r.payload.get("_fixed", [])) | list %}
+          {% if _ss_pending %}
+          {% set hint_approve = "Create HA backup, then update the stored unit to " + (_ss_pending | map(attribute="unit") | join(", ")) + " and re-check" %}
           {% else %}
           {% set hint_approve = "Ignore all statistics issues in HA for this device (no config change)" %}
           {% endif %}
@@ -934,6 +935,28 @@ trigger: {{ r.payload.get("trigger", []) | tojson(indent=2) }}
       </form>
       <form method="POST" action="/known-issues/mute/{{ _ki_key_enc }}">
         <button class="btn" style="background:#6c757d;color:#fff;border:none;padding:0.35rem 0.9rem;border-radius:4px;cursor:pointer;font-size:0.875rem;" type="submit">Stop reminding</button>
+      </form>
+      {% elif ct == "sensor_stats" %}
+      {% if _ss_pending %}
+      <p style="font-size:0.78rem;color:#666;margin-top:0.6rem;">
+        <strong style="color:#222;">Approve</strong> — {{ hint_approve }} &nbsp;·&nbsp;
+        <strong style="color:#222;">Reject</strong> — {{ hint_reject }} &nbsp;·&nbsp;
+        <strong style="color:#222;">Defer</strong> — Ask again in 24 hours
+      </p>
+      <form method="POST" action="/approve/{{ r.notification_id }}">
+        <button class="btn btn-approve" type="submit">Approve</button>
+      </form>
+      {% else %}
+      <p style="font-size:0.78rem;color:#666;margin-top:0.6rem;">
+        <strong style="color:#222;">Reject</strong> — {{ hint_reject }} &nbsp;·&nbsp;
+        <strong style="color:#222;">Defer</strong> — Ask again in 24 hours
+      </p>
+      {% endif %}
+      <form method="POST" action="/reject/{{ r.notification_id }}">
+        <button class="btn btn-reject" type="submit">Reject</button>
+      </form>
+      <form method="POST" action="/defer/{{ r.notification_id }}">
+        <button class="btn btn-defer" type="submit">Defer (24h)</button>
       </form>
       {% else %}
       <p style="font-size:0.78rem;color:#666;margin-top:0.6rem;">
