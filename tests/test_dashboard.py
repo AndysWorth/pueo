@@ -13681,6 +13681,221 @@ class TestSensorStatsFixUnit:
         assert "/sensor-stats/fx1/fix-unit" not in html
         assert "/sensor-stats/fx2/fix-unit" not in html
 
+    # ── _pending_sensor_stats_fixes helper ──────────────────────────────────
+
+    def test_pending_fixes_all_unfixed(self, watch_dir):
+        import web.dashboard as dashboard
+
+        payload = {
+            "metadata_fixes": [
+                {"statistic_id": "sensor.a", "unit": "m/s"},
+                {"statistic_id": "sensor.b", "unit": "m/s"},
+            ]
+        }
+        assert dashboard._pending_sensor_stats_fixes(payload) == [
+            "sensor.a",
+            "sensor.b",
+        ]
+
+    def test_pending_fixes_skips_already_fixed(self, watch_dir):
+        import web.dashboard as dashboard
+
+        payload = {
+            "metadata_fixes": [
+                {"statistic_id": "sensor.a", "unit": "m/s"},
+                {"statistic_id": "sensor.b", "unit": "m/s"},
+            ],
+            "_fixed": ["sensor.a"],
+        }
+        assert dashboard._pending_sensor_stats_fixes(payload) == ["sensor.b"]
+
+    def test_pending_fixes_empty_when_all_done(self, watch_dir):
+        import web.dashboard as dashboard
+
+        payload = {
+            "metadata_fixes": [{"statistic_id": "sensor.a", "unit": "m/s"}],
+            "_fixed": ["sensor.a"],
+        }
+        assert dashboard._pending_sensor_stats_fixes(payload) == []
+
+    def test_pending_fixes_empty_when_no_fixes(self, watch_dir):
+        import web.dashboard as dashboard
+
+        assert dashboard._pending_sensor_stats_fixes({}) == []
+
+    # ── _execute_sensor_stats_fix_all ───────────────────────────────────────
+
+    def test_fix_all_runs_in_order(self, watch_dir, env):
+        other = dict(self._FIX, statistic_id="sensor.other")
+        env["ws"].set_statistics_validation(
+            {
+                "sensor.pace": [dict(self._PROBLEM)],
+                "sensor.other": [
+                    dict(
+                        self._PROBLEM,
+                        **{
+                            "data": {
+                                "statistic_id": "sensor.other",
+                                "state_unit": "m/s",
+                                "state_unit_class": "speed",
+                            }
+                        },
+                    )
+                ],
+            }
+        )
+        data, path = self._card(watch_dir, fixes=[dict(self._FIX), other], entities=2)
+        import web.dashboard as dashboard
+
+        asyncio.run(
+            dashboard._execute_sensor_stats_fix_all(
+                "fx1",
+                ["sensor.pace", "sensor.other"],
+                data,
+                path,
+                watch_dir,
+                ws=env["ws"],
+            )
+        )
+        stored = json.loads(path.read_text())["payload"]
+        assert "sensor.pace" in stored["_fixed"]
+        assert "sensor.other" in stored["_fixed"]
+
+    def test_fix_all_stops_at_first_failure(self, watch_dir, env):
+        other = dict(self._FIX, statistic_id="sensor.other")
+        # Only sensor.pace preflight fails (issue gone)
+        env["ws"].set_statistics_validation({})
+        data, path = self._card(watch_dir, fixes=[dict(self._FIX), other], entities=2)
+        import web.dashboard as dashboard
+
+        asyncio.run(
+            dashboard._execute_sensor_stats_fix_all(
+                "fx1",
+                ["sensor.pace", "sensor.other"],
+                data,
+                path,
+                watch_dir,
+                ws=env["ws"],
+            )
+        )
+        stored = json.loads(path.read_text())["payload"]
+        # sensor.pace skipped (preflight); sensor.other never attempted
+        assert "sensor.pace" not in stored.get("_fixed", [])
+        assert "sensor.other" not in stored.get("_fixed", [])
+
+    # ── approve() with sensor_stats card ────────────────────────────────────
+
+    def test_approve_with_pending_fixes_queues_work_item(self, monkeypatch, watch_dir):
+        from fastapi.testclient import TestClient
+        import utils.agent.work_queue as wq_mod
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        self._card(watch_dir)
+        queued: list = []
+
+        class FakeQueue:
+            async def submit(self, item):
+                queued.append(item)
+                return True
+
+        monkeypatch.setattr(wq_mod, "_work_queue", FakeQueue())
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post("/approve/fx1", follow_redirects=False)
+        assert resp.status_code == 303
+        assert len(queued) == 1
+        item = queued[0]
+        assert item.dedup_key == "card_fx1"
+        assert item.activity_type == "card_execution"
+        # No mark_card_approved call — executor closes the card
+        assert not (watch_dir / "fx1.approved").exists()
+
+    def test_approve_with_no_pending_fixes_is_noop_redirect(
+        self, monkeypatch, watch_dir
+    ):
+        from fastapi.testclient import TestClient
+        import utils.agent.work_queue as wq_mod
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        # Card where every fix is already in _fixed
+        data, path = self._card(watch_dir)
+        data["payload"]["_fixed"] = ["sensor.pace"]
+        path.write_text(json.dumps(data))
+        queued: list = []
+
+        class FakeQueue:
+            async def submit(self, item):
+                queued.append(item)
+                return True
+
+        monkeypatch.setattr(wq_mod, "_work_queue", FakeQueue())
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post("/approve/fx1", follow_redirects=False)
+        assert resp.status_code == 303
+        assert queued == []
+        assert not (watch_dir / "fx1.approved").exists()
+        # DB not touched (no mark_card_approved call) — card stays PENDING
+        from web.dashboard import _status as _ds
+
+        assert _ds("fx1", watch_dir) == "PENDING"
+
+    def test_approve_with_no_fixes_at_all_is_noop(self, monkeypatch, watch_dir):
+        from fastapi.testclient import TestClient
+        import utils.agent.work_queue as wq_mod
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        data, path = self._card(watch_dir, fixes=[])
+        queued: list = []
+
+        class FakeQueue:
+            async def submit(self, item):
+                queued.append(item)
+                return True
+
+        monkeypatch.setattr(wq_mod, "_work_queue", FakeQueue())
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post("/approve/fx1", follow_redirects=False)
+        assert resp.status_code == 303
+        assert queued == []
+        assert not (watch_dir / "fx1.approved").exists()
+
+    # ── template: Approve shown only when fixes exist ────────────────────────
+
+    def test_approve_button_shown_when_fixes_pending(self, monkeypatch, watch_dir):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        self._card(watch_dir)
+        html = TestClient(dashboard.app).get("/queue").text
+        assert 'action="/approve/fx1"' in html
+        assert "Create HA backup" in html
+        assert "update the stored unit to m/s" in html
+        # Old misdirection text must be gone
+        assert "Use 'Update stored unit'" not in html
+
+    def test_approve_button_hidden_when_all_fixes_applied(self, monkeypatch, watch_dir):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        data, path = self._card(watch_dir)
+        data["payload"]["_fixed"] = ["sensor.pace"]
+        path.write_text(json.dumps(data))
+        html = TestClient(dashboard.app).get("/queue").text
+        assert 'action="/approve/fx1"' not in html
+
+    def test_approve_button_hidden_when_no_metadata_fixes(self, monkeypatch, watch_dir):
+        from fastapi.testclient import TestClient
+        import web.dashboard as dashboard
+
+        monkeypatch.setattr(dashboard, "NOTIFY_WATCH_DIR", str(watch_dir))
+        self._card(watch_dir, fixes=[])
+        html = TestClient(dashboard.app).get("/queue").text
+        assert 'action="/approve/fx1"' not in html
+
 
 # ── Card history ───────────────────────────────────────────────────────────────
 

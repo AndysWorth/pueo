@@ -2862,6 +2862,15 @@ async def approve(nid: str, request: Request = None) -> RedirectResponse:  # typ
             (watch_dir / f"{nid}.approved").touch()
             return RedirectResponse(url="/queue", status_code=303)
 
+        if card_type == CARD_TYPE_SENSOR_STATS:
+            # Approve runs all pending stored-unit fixes (#1443).
+            # With no pending fixes the card is stale — redirect without touching DB.
+            sids = _pending_sensor_stats_fixes(payload)
+            if sids:
+                (watch_dir / f"{nid}.in_progress").touch()
+                await _submit_sensor_stats_fixes(nid, sids, data, json_path, watch_dir)
+            return RedirectResponse(url="/queue", status_code=303)
+
         handler = _CARD_DISPATCH.get(card_type)
         if handler:
             (watch_dir / f"{nid}.in_progress").touch()
@@ -3597,11 +3606,74 @@ async def _execute_sensor_stats_fix_unit(
         (watch_dir / f"{nid}.in_progress").unlink(missing_ok=True)
 
 
+def _pending_sensor_stats_fixes(payload: dict) -> list:
+    """Return statistic_ids in metadata_fixes that have not been applied yet."""
+    done = set(payload.get("_fixed") or [])
+    return [
+        f["statistic_id"]
+        for f in payload.get("metadata_fixes", [])
+        if isinstance(f, dict) and f.get("statistic_id") not in done
+    ]
+
+
+async def _execute_sensor_stats_fix_all(
+    nid: str,
+    sids: list,
+    data: dict,
+    json_path: "Path",
+    watch_dir: "Path",
+    ws: Any = None,
+) -> None:
+    """Run _execute_sensor_stats_fix_unit for each sid in order (#1443).
+
+    Stops at the first sid that is not added to payload["_fixed"] (preflight skip,
+    failed re-validation, or exception), leaving subsequent fixes pending.
+    """
+    for sid in sids:
+        payload_before = set(data.get("payload", {}).get("_fixed") or [])
+        await _execute_sensor_stats_fix_unit(
+            nid, sid, data, json_path, watch_dir, ws=ws
+        )
+        # Re-read payload from disk — the executor writes it
+        data = json.loads(json_path.read_text())
+        payload_after = set(data.get("payload", {}).get("_fixed") or [])
+        if sid not in payload_after - payload_before:
+            break  # this fix did not apply; stop
+
+
+async def _submit_sensor_stats_fixes(
+    nid: str,
+    sids: list,
+    data: dict,
+    json_path: "Path",
+    watch_dir: "Path",
+) -> None:
+    """Queue all pending sensor_stats metadata fixes as one WorkItem (#1443)."""
+    from utils.agent.work_queue import PRIORITY_HIGH, WorkItem, get_work_queue_or_none
+
+    _wq = get_work_queue_or_none()
+    if _wq is not None:
+        await _wq.submit(
+            WorkItem(
+                priority=PRIORITY_HIGH,
+                activity_type="card_execution",
+                description=f"Card {nid}: update stored unit(s) for {', '.join(sids)}",
+                dedup_key=f"card_{nid}",
+                suppress_while_running=frozenset(),
+                coro_factory=lambda: _execute_sensor_stats_fix_all(
+                    nid, sids, data, json_path, watch_dir
+                ),
+            )
+        )
+    else:
+        asyncio.create_task(
+            _execute_sensor_stats_fix_all(nid, sids, data, json_path, watch_dir)
+        )
+
+
 @app.post("/sensor-stats/{nid}/fix-unit")
 async def sensor_stats_fix_unit(nid: str, request: Request) -> RedirectResponse:
     """Apply one metadata fix from a CARD_TYPE_SENSOR_STATS card (#1437)."""
-    from utils.agent.work_queue import PRIORITY_HIGH, WorkItem, get_work_queue_or_none
-
     watch_dir = Path(NOTIFY_WATCH_DIR)
     json_path = watch_dir / f"{nid}.json"
     if not (json_path.exists() and _status(nid, watch_dir) == "PENDING"):
@@ -3625,26 +3697,7 @@ async def sensor_stats_fix_unit(nid: str, request: Request) -> RedirectResponse:
     if (watch_dir / f"{nid}.in_progress").exists():
         return RedirectResponse(url="/queue?busy=1", status_code=303)
 
-    _wq = get_work_queue_or_none()
-    if _wq is not None:
-        await _wq.submit(
-            WorkItem(
-                priority=PRIORITY_HIGH,
-                activity_type="card_execution",
-                description=f"Card {nid}: update stored unit for {statistic_id}",
-                dedup_key=f"card_{nid}",
-                suppress_while_running=frozenset(),
-                coro_factory=lambda: _execute_sensor_stats_fix_unit(
-                    nid, statistic_id, data, json_path, watch_dir
-                ),
-            )
-        )
-    else:
-        asyncio.create_task(
-            _execute_sensor_stats_fix_unit(
-                nid, statistic_id, data, json_path, watch_dir
-            )
-        )
+    await _submit_sensor_stats_fixes(nid, [statistic_id], data, json_path, watch_dir)
     return RedirectResponse(url="/queue", status_code=303)
 
 
