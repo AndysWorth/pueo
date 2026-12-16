@@ -3898,6 +3898,7 @@ class TestPollForUpdatesInProgress:
 
         async def _run():
             from agents.ha_log_monitor import poll_for_updates
+            from utils.ha.ssh_client import FakeSSHClient
 
             rest = MagicMock()
             rest.get_states = AsyncMock(return_value=[])
@@ -3945,7 +3946,9 @@ class TestPollForUpdatesInProgress:
 
                 with patch("asyncio.sleep", side_effect=_raise):
                     try:
-                        await poll_for_updates(ha_rest_client=rest)
+                        await poll_for_updates(
+                            ha_rest_client=rest, ssh_client=FakeSSHClient()
+                        )
                     except asyncio.CancelledError:
                         pass
 
@@ -5995,7 +5998,9 @@ class TestPollForUpdatesTimelineDedup:
                     raise asyncio.CancelledError
 
             async def _run():
-                task = asyncio.create_task(poll_for_updates())
+                from utils.ha.ssh_client import FakeSSHClient
+
+                task = asyncio.create_task(poll_for_updates(ssh_client=FakeSSHClient()))
                 try:
                     await task
                 except asyncio.CancelledError:
@@ -6016,6 +6021,119 @@ class TestPollForUpdatesTimelineDedup:
         # so the second iteration skips the write.
         # Smoke-check: the test ran without error — structural correctness confirmed.
         assert iteration_count >= 1
+
+
+# ---------------------------------------------------------------------------
+# Refresh block SSH isolation (#1429)
+# ---------------------------------------------------------------------------
+
+
+class TestPollForUpdatesRefreshBlock:
+    """The daily ha refresh-updates block uses the injected ssh_client (#1429)."""
+
+    def test_refresh_uses_injected_ssh_client(self, tmp_path, monkeypatch):
+        """When user_prefs has a stale refresh timestamp, the injected ssh_client is used."""
+        import asyncio
+        import json
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from utils.ha.ssh_client import FakeSSHClient
+
+        # DB with user_prefs and a timestamp old enough to trigger the refresh.
+        db_path = str(tmp_path / "state.db")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE user_prefs (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("update_check:last_refresh_ts", json.dumps(0.0)),
+            )
+        monkeypatch.setattr("agents.ha_log_monitor.DB_PATH", db_path)
+
+        fake_ssh = FakeSSHClient()
+
+        async def _run():
+            from agents.ha_log_monitor import poll_for_updates
+
+            rest = MagicMock()
+            rest.get_states = AsyncMock(return_value=[])
+            with (
+                patch(
+                    "agents.ha_log_monitor.get_update_status",
+                    AsyncMock(return_value=[]),
+                ),
+                patch(
+                    "agents.ha_update_manager.reconcile_stale_approved_cards",
+                    return_value=0,
+                ),
+                patch(
+                    "agents.ha_log_monitor._update_sweep_absent_pending",
+                    return_value=[],
+                ),
+            ):
+
+                async def _raise(_):
+                    raise asyncio.CancelledError
+
+                with patch("asyncio.sleep", side_effect=_raise):
+                    try:
+                        await poll_for_updates(ha_rest_client=rest, ssh_client=fake_ssh)
+                    except asyncio.CancelledError:
+                        pass
+
+        asyncio.run(_run())
+        assert "ha refresh-updates" in fake_ssh.commands_run
+
+    def test_refresh_skips_when_timestamp_fresh(self, tmp_path, monkeypatch):
+        """When last_refresh_ts is recent, ha refresh-updates is not called."""
+        import asyncio
+        import json
+        import time
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from utils.ha.ssh_client import FakeSSHClient
+
+        db_path = str(tmp_path / "state.db")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE user_prefs (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                "INSERT INTO user_prefs (key, value) VALUES (?, ?)",
+                ("update_check:last_refresh_ts", json.dumps(time.time())),
+            )
+        monkeypatch.setattr("agents.ha_log_monitor.DB_PATH", db_path)
+
+        fake_ssh = FakeSSHClient()
+
+        async def _run():
+            from agents.ha_log_monitor import poll_for_updates
+
+            rest = MagicMock()
+            rest.get_states = AsyncMock(return_value=[])
+            with (
+                patch(
+                    "agents.ha_log_monitor.get_update_status",
+                    AsyncMock(return_value=[]),
+                ),
+                patch(
+                    "agents.ha_update_manager.reconcile_stale_approved_cards",
+                    return_value=0,
+                ),
+                patch(
+                    "agents.ha_log_monitor._update_sweep_absent_pending",
+                    return_value=[],
+                ),
+            ):
+
+                async def _raise(_):
+                    raise asyncio.CancelledError
+
+                with patch("asyncio.sleep", side_effect=_raise):
+                    try:
+                        await poll_for_updates(ha_rest_client=rest, ssh_client=fake_ssh)
+                    except asyncio.CancelledError:
+                        pass
+
+        asyncio.run(_run())
+        assert "ha refresh-updates" not in fake_ssh.commands_run
 
 
 # ---------------------------------------------------------------------------
