@@ -14299,3 +14299,70 @@ class TestRestoreLovelaceRoute:
         resp = client.post("/restore/no-such-nid", follow_redirects=False)
         assert resp.status_code == 303
         assert "not_found" in resp.headers.get("location", "")
+
+
+# ── Approve no-op guard ────────────────────────────────────────────────────────────
+
+
+class TestApproveNoopGuard:
+    """Guard: every card type in the is_actionable tuple has a real Approve handler.
+
+    The three sets (_CARD_DISPATCH, _APPROVE_SPECIAL_CASED, _APPROVE_ACK_ONLY) must
+    cover every type extracted from the ``ct in (...)`` tuple in index.html, and they
+    must not overlap with each other — so a future addition cannot silently land in the
+    do-nothing else branch.
+    """
+
+    @staticmethod
+    def _actionable_tuple_types() -> set[str]:
+        """Extract type strings from the ``is_actionable = ct in (...)`` tuple."""
+        import re
+        from pathlib import Path
+
+        template = (
+            Path(__file__).parent.parent / "web" / "templates" / "index.html"
+        ).read_text()
+        m = re.search(r"is_actionable\s*=\s*ct\s+in\s+\(([^)]+)\)", template)
+        assert m, "is_actionable tuple not found in template — update this test"
+        return {t.strip().strip('"').strip("'") for t in m.group(1).split(",")}
+
+    def test_all_actionable_types_covered(self):
+        """Every type in the is_actionable tuple has a real handler in one of the three sets."""
+        from web.dashboard import (
+            _APPROVE_ACK_ONLY,
+            _APPROVE_SPECIAL_CASED,
+            _CARD_DISPATCH,
+        )
+
+        types = self._actionable_tuple_types()
+        covered = (
+            set(_CARD_DISPATCH.keys())
+            | set(_APPROVE_SPECIAL_CASED)
+            | set(_APPROVE_ACK_ONLY.keys())
+        )
+        uncovered = types - covered
+        assert not uncovered, (
+            f"is_actionable types with no Approve handler: {sorted(uncovered)}\n"
+            "Add to _CARD_DISPATCH, _APPROVE_SPECIAL_CASED, or _APPROVE_ACK_ONLY."
+        )
+
+    def test_three_sets_no_overlap(self):
+        """The three handler sets must be disjoint so each type has exactly one classification."""
+        from web.dashboard import (
+            _APPROVE_ACK_ONLY,
+            _APPROVE_SPECIAL_CASED,
+            _CARD_DISPATCH,
+        )
+
+        dispatch = set(_CARD_DISPATCH.keys())
+        special = set(_APPROVE_SPECIAL_CASED)
+        ack = set(_APPROVE_ACK_ONLY.keys())
+
+        overlap_sa = special & ack
+        overlap_da = dispatch & ack
+        overlap_sd = special & dispatch
+        assert (
+            not overlap_sa
+        ), f"_APPROVE_SPECIAL_CASED ∩ _APPROVE_ACK_ONLY: {overlap_sa}"
+        assert not overlap_da, f"_CARD_DISPATCH ∩ _APPROVE_ACK_ONLY: {overlap_da}"
+        assert not overlap_sd, f"_APPROVE_SPECIAL_CASED ∩ _CARD_DISPATCH: {overlap_sd}"

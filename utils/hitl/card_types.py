@@ -33,6 +33,7 @@ CARD_TYPE_INTEGRATION_BUG = "integration_bug"
 CARD_TYPE_LOG_RECURRENCE = "log_recurrence"
 CARD_TYPE_NETALERTX_INSTALL_BLOCKED = "netalertx_install_blocked"
 CARD_TYPE_SENSOR_STATS = "sensor_stats"
+CARD_TYPE_KNOWN_ISSUE_REMINDER = "known_issue_reminder"
 
 
 def hacs_unloaded_card_key(domain: str) -> str:

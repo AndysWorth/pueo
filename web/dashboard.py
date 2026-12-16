@@ -59,6 +59,9 @@ from utils.hitl.card_types import (
     CARD_TYPE_AUTOMATION_CREATE,
     CARD_TYPE_UPDATE,
     CARD_TYPE_DEVICE_RECURRING,
+    CARD_TYPE_KNOWN_ISSUE_REMINDER,
+    CARD_TYPE_NETALERTX_SETUP,
+    CARD_TYPE_NETALERTX_UNINSTALL,
     hacs_unloaded_card_key,
 )
 
@@ -2741,6 +2744,32 @@ _CARD_DISPATCH: dict[
     # args (action, issue_id included) but the generic dispatch lambda passes 4.
     # Per-item Fix/Ignore use dedicated routes; top-level Acknowledge just
     # touches .approved via the else branch below.
+}
+
+# Card types that approve() handles entirely in its own branches before reaching
+# _CARD_DISPATCH.  These must NOT appear in _CARD_DISPATCH (enforced by the guard
+# test).  Note: update, unregistered_entity, and companion_setup have pre-processing
+# branches in approve() but still delegate to _CARD_DISPATCH; they live there only.
+_APPROVE_SPECIAL_CASED: frozenset[str] = frozenset(
+    {
+        CARD_TYPE_REPAIR,  # first if-branch; returns before dispatch
+        CARD_TYPE_DEVICE_RECURRING,  # mark_routine + ack; returns before dispatch
+        CARD_TYPE_SENSOR_STATS,  # _submit_sensor_stats_fixes; returns before dispatch
+    }
+)
+
+# Card types where touching .approved IS the meaningful action.  An installer or
+# background loop polls the file via FileNotifier, or the card has dedicated routes
+# that handle the action.  None of these belongs in _CARD_DISPATCH or
+# _APPROVE_SPECIAL_CASED (enforced by the guard test).
+_APPROVE_ACK_ONLY: dict[str, str] = {
+    # In the is_actionable tuple – covered by the guard test.
+    CARD_TYPE_NETALERTX_SETUP: "Installer loop polls .approved via FileNotifier to continue",
+    CARD_TYPE_NETALERTX_UNINSTALL: "Uninstaller loop polls .approved via FileNotifier to continue",
+    CARD_TYPE_KNOWN_ISSUE_REMINDER: "Own /remind,/remind-off,/resolve routes handle actions; Approve is a fallback ack",
+    # Conditional in is_actionable – not in the tuple, not covered by guard test.
+    CARD_TYPE_HOST_HEALTH: "Acknowledge-only; informational cards excluded from is_actionable",
+    CARD_TYPE_SPOOK_DIGEST: "Per-item Fix/Ignore routes handle actions; top-level Approve is an ack",
 }
 
 
