@@ -2340,9 +2340,7 @@ async def poll_for_updates(
             _last_refresh = _now_uc
         if _now_uc - _last_refresh >= _REFRESH_INTERVAL_S:
             try:
-                from utils.ha.ssh_client import AsyncSSHClient as _ASC_uc
-
-                _ssh_uc: SSHClientProtocol = ssh_client or _ASC_uc(
+                _ssh_uc: SSHClientProtocol = ssh_client or AsyncSSHClient(
                     HA_HOST, HA_USER, SSH_KEY_PATH
                 )
                 await _ssh_uc.run("ha refresh-updates", check=False)
