@@ -8725,6 +8725,7 @@ class TestSeedRegistry:
             sig_update("addon_pueo", "api endpoints"),
             sig_update("os", "home_assistant_operating_system"),
             sig_update("supervisor", "home_assistant_supervisor"),
+            sig_update("device", "aqara_smart_lock_u300_firmware"),
             sig_host_health("resolution_issue", "rpi_firmware_update_blocked"),
             sig_host_health("resolution_issue", "no_current_backup"),
             sig_host_health("memory_pressure", ""),
@@ -8777,6 +8778,11 @@ class TestSeedRegistry:
         assert not _sig_specificity(
             "setup:integration:noaa_it_all", sig_setup("spook")
         )[0]
+
+    def test_device_firmware_seed_registered(self):
+        from utils.knowledge.strategy_seeder import _SEED_PROMPTS
+
+        assert "seed_update_device_firmware.md" in {f for f, _, _ in _SEED_PROMPTS}
 
     def test_security_notification_seed_retired(self):
         from utils.knowledge.strategy_seeder import _RETIRED_SEED_PROMPTS
