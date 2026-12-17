@@ -1,0 +1,52 @@
+# Settings for orcher, the autonomous plan-implementation runner
+# (https://github.com/AndysWorth/pueo/issues/1450). orcher re-runs verify_commands itself
+# after every session; a session claiming success is never trusted on its own.
+# orcher halts the run if a session edits this file.
+
+[orcher]
+model = "claude-sonnet-4-6"
+# Mirrors the local CI gate in CLAUDE.md (integration/eval tiers need live services).
+# build/ is excluded because a stale local setuptools build dir duplicates modules for mypy.
+verify_commands = [
+  ".venv/bin/black --check .",
+  ".venv/bin/flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics",
+  ".venv/bin/mypy --ignore-missing-imports --exclude '^build/' .",
+  ".venv/bin/bandit -q -r . -x ./tests,./.venv,./build",
+  # The deselected test passes alone and on GitHub CI, but fails locally in full-suite order
+  # (order-dependent; trips the 5 s per-test guard). GitHub CI still runs it.
+  ".venv/bin/pytest --cov --cov-fail-under=90 --ignore=tests/integration -q -p no:cacheprovider --deselect tests/test_read_only_ssh.py::TestExecutorUnderGuard::test_trigger_backup_fails_cleanly",
+]
+verify_timeout_min = 40
+# Some unit tests have a 5 s wall-clock guard that can trip under load; rerun once.
+verify_flaky_retries = 1
+session_timeout_min = 90
+ci_required_checks = ["Test & Lint*"]
+ci_ignore_checks = ["codecov*"]
+ci_timeout_min = 60
+
+# Sessions must never touch live Home Assistant, the live state DB, or secrets.
+# These add to orcher's built-in deny overlay (ssh/scp/docker/gh/git push/ha/rm -rf/...).
+deny_extra = [
+  "Bash(sqlite3*)",
+  "Bash(./bin/pueo*)",
+  "Bash(bin/pueo*)",
+  "Bash(pueo)",
+  "Bash(pueo *)",
+  "Bash(pueo-py*)",
+  "Bash(python main.py*)",
+  "Bash(python3 main.py*)",
+  "Bash(.venv/bin/python main.py*)",
+  "Bash(python agents/*)",
+  "Bash(python3 agents/*)",
+  "Bash(.venv/bin/python agents/*)",
+  "Bash(uvx*)",
+  "Bash(ollama*)",
+  "Bash(curl*)",
+  "Bash(wget*)",
+  "Bash(nc *)",
+  "Read(./config.yaml)",
+  "Edit(./config.yaml)",
+  "Read(./config/config.yaml)",
+  "Edit(./config/config.yaml)",
+  "Edit(./ha_agent_state.db)",
+]

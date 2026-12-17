@@ -4,7 +4,8 @@ on:
   push:
     branches: [ main ]
   pull_request:
-    branches: [ main ]
+    # plan/** = orcher integration branches; session PRs into them must be CI-gated
+    branches: [ main, 'plan/**' ]
 
 jobs:
   test:
