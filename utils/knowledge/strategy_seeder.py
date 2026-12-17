@@ -195,6 +195,11 @@ _SEED_PROMPTS: list[tuple[str, str, str]] = [
         "Supervisor update, Home Assistant Supervisor update, Supervisor restart, Supervisor API change, supervisor release notes",
     ),
     (
+        "seed_update_device_firmware.md",
+        "Device firmware update analysis — Matter/Thread/Zigbee OTA",
+        "device firmware update, Zigbee OTA, Z-Wave firmware, Matter firmware, Thread OTA, Preparing stuck, OTA provider timeout, battery device update, sleepy device firmware",
+    ),
+    (
         "seed_supervisor_cli.md",
         "HA Supervisor CLI reference",
         "run_ha_command, ha apps, ha core, ha os, ha backups, ha supervisor, ha network, restart HA, list backups, check config, CLI command",
