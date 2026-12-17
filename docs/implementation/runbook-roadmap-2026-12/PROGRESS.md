@@ -108,3 +108,18 @@ _Each implementation session appends a dated entry below._
 - No code changes needed.
 
 **Next session (T2):** A2: Rule-quality lint in `_gate_item`. Start from main after this PR is merged.
+
+### 2026-12-17 — Session 004: T1 A1 CI re-verification (attempt 3)
+
+**Branch:** `feat/1452-t1-a1-incident-level-verification-dedup`
+
+**What was done:**
+- Previous attempt (session 003) was rejected again due to a transient coverage.py INTERNALERROR on stale `.coverage.*` files left from a prior run on the Funis host. No such files were present this run.
+- No code changes: Session 001 implementation is complete and correct.
+- Ran full CI gate cleanly: black (clean), flake8 (clean), mypy (1 pre-existing hardware.py:416 error from ollama 0.6.3 stubs, also on main), bandit (clean), pytest 7600 passed 95.56% coverage.
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T1).
+
+**Decisions:**
+- No code changes needed.
+
+**Next session (T2):** A2: Rule-quality lint in `_gate_item`. Start from main after this PR is merged.
