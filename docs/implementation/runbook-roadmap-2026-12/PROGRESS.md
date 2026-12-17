@@ -45,3 +45,31 @@ _Maintained by orcher — do not edit this block by hand._
 ## Session handoffs
 
 _Each implementation session appends a dated entry below._
+
+### 2026-12-17 — Session 001: T1 A1 Incident-level verification dedup
+
+**Branch:** `feat/1452-t1-a1-incident-level-verification-dedup`
+
+**What was done:**
+- Added `incident_key VARCHAR` column to `runbook_usage` via SQLite migration V48 in both `agents/ha_agent_advanced.py` and `agents/ha_agent_sandbox_engine.py`.
+- `incident_key` = `signature || '|' || COALESCE(subject_key, '') || '|' || DATE(created_at)`, computed by joining with `session_outcomes WHERE session_type != 'chat'`. Chat sessions and pre-V48 unlinked rows get `NULL` (excluded from counts).
+- Migration V48 also backfills existing rows via `UPDATE … WHERE EXISTS (SELECT 1 FROM session_outcomes …)` and demotes over-validated runbooks back to `candidate` using the new deduped incident count vs `RUNBOOK_VALIDATE_MIN_SUCCESSES`.
+- Updated `_auto_validate_if_eligible` in `tool_executor.py` and `_auto_validate_if_eligible_standalone` in `ha_agent_advanced.py` to count `DISTINCT incident_key WHERE incident_key IS NOT NULL` instead of `DISTINCT episode_id WHERE episode_id != ''`.
+- Updated `record_runbook_usage` in `tool_executor.py` to look up and store `incident_key` after each INSERT by querying `session_outcomes` for the episode.
+- Updated `build_evidence` in `kb_contributor.py` to fetch `incident_key`, skip NULL rows, and use sets for dedup counting instead of raw increments.
+- Updated 5 schema-version assertions across `test_core_agent.py` (3 × AdvancedDB + 3 × SandboxDB = 6 total, but sandbox had 3 assertions too) and `test_netalertx.py` from 47 → 48.
+- Updated 6 existing auto-validate tests in `test_tool_executor.py` to supply `incident_key` values so they still pass with the new dedup logic.
+- Added 3 new dedup unit tests: `test_incident_dedup_same_day_counts_once` (1 distinct incident → stays candidate), `test_incident_dedup_different_days_counts_separately` (3 distinct days → validated), `test_incident_dedup_null_incident_key_excluded` (all NULL → 0 counted → candidate).
+- Updated `test_kb_contributor.py` `_conn()` to include `incident_key VARCHAR`, updated all existing test inserts, added `test_null_incident_key_excluded_from_counts`.
+
+**Decisions:**
+- Stored `incident_key` as a column rather than computing it on-the-fly in queries: simpler queries, allows migration backfill to fix historical inflation, and makes the dedup semantics explicit.
+- Chat sessions get `NULL` (not filtered by content, filtered by absence from `session_outcomes WHERE session_type != 'chat'`), which is correct — chat sessions never represent a real incident being healed.
+- `record_runbook_usage` uses `DATE(today)` (Python `date.today().isoformat()`) since the session just finished; the migration backfill uses SQLite `DATE(created_at)` to match historical timestamps.
+
+**Test results:**
+- black/flake8/mypy/bandit: all clean
+- pytest: 7600 passed, 95.56% coverage (above 90% gate)
+- 1 pre-existing flaky timing failure (`test_trigger_backup_fails_cleanly`) — passes in isolation (0.46s), fails only under full parallel suite load (5.5s vs 5.0s limit); unrelated to this change
+
+**Next session (T2):** A2: Rule-quality lint in `_gate_item` — adds a linting pass to `runbook_distiller._gate_item` to reject low-quality extracted rules (too short, overly generic, missing specificity). Start from main after this PR is merged.

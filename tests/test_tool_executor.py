@@ -5655,6 +5655,13 @@ class TestRunbookUsageTracking:
                 "strategy_id TEXT NOT NULL, episode_id TEXT, "
                 "signature TEXT, outcome TEXT NOT NULL, "
                 "verified_at TEXT, verification TEXT, "
+                "incident_key VARCHAR, "
+                "created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')))"
+            )
+            conn.execute(
+                "CREATE TABLE session_outcomes ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "episode_id TEXT, session_type TEXT, subject_key TEXT, "
                 "created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')))"
             )
             conn.commit()
@@ -5857,14 +5864,14 @@ class TestRunbookUsageTracking:
 
         executor, _, db_path = self._make_executor(tmp_path)
         self._insert_strategy(db_path, "s1")
-        # Auto-validate now counts verification='success', not outcome.
-        # Insert verified success rows directly.
+        # Auto-validate counts distinct incident_key (deduped by sig+subject+day).
         with sqlite3.connect(db_path) as conn:
             for ep in ("ep1", "ep2", "ep3"):
                 conn.execute(
-                    "INSERT INTO runbook_usage (strategy_id, episode_id, outcome, verification)"
-                    " VALUES ('s1', ?, 'pending', 'success')",
-                    (ep,),
+                    "INSERT INTO runbook_usage"
+                    " (strategy_id, episode_id, outcome, verification, incident_key)"
+                    " VALUES ('s1', ?, 'pending', 'success', ?)",
+                    (ep, f"repair:x:y|sensor1|2024-01-0{ep[-1]}"),
                 )
             conn.commit()
         # Trigger auto-validate by calling _auto_validate_if_eligible directly.
@@ -5885,14 +5892,16 @@ class TestRunbookUsageTracking:
         self._insert_strategy(db_path, "s1")
         with sqlite3.connect(db_path) as conn:
             conn.execute(
-                "INSERT INTO runbook_usage (strategy_id, episode_id, outcome, verification)"
-                " VALUES ('s1', 'ep0', 'pending', 'failure')"
+                "INSERT INTO runbook_usage"
+                " (strategy_id, episode_id, outcome, verification, incident_key)"
+                " VALUES ('s1', 'ep0', 'pending', 'failure', 'repair:x:y|s|2024-01-01')"
             )
             for ep in ("ep1", "ep2", "ep3"):
                 conn.execute(
-                    "INSERT INTO runbook_usage (strategy_id, episode_id, outcome, verification)"
-                    " VALUES ('s1', ?, 'pending', 'success')",
-                    (ep,),
+                    "INSERT INTO runbook_usage"
+                    " (strategy_id, episode_id, outcome, verification, incident_key)"
+                    " VALUES ('s1', ?, 'pending', 'success', ?)",
+                    (ep, f"repair:x:y|sensor1|2024-01-0{ep[-1]}"),
                 )
             conn.commit()
         with sqlite3.connect(db_path) as conn:
@@ -5911,9 +5920,10 @@ class TestRunbookUsageTracking:
         with sqlite3.connect(db_path) as conn:
             for ep in ("ep1", "ep2", "ep3"):
                 conn.execute(
-                    "INSERT INTO runbook_usage (strategy_id, episode_id, outcome, verification)"
-                    " VALUES ('s1', ?, 'pending', 'success')",
-                    (ep,),
+                    "INSERT INTO runbook_usage"
+                    " (strategy_id, episode_id, outcome, verification, incident_key)"
+                    " VALUES ('s1', ?, 'pending', 'success', ?)",
+                    (ep, f"repair:x:y|sensor1|2024-01-0{ep[-1]}"),
                 )
             conn.commit()
         with sqlite3.connect(db_path) as conn:
@@ -5945,8 +5955,9 @@ class TestRunbookUsageTracking:
             ):
                 conn.execute(
                     "INSERT INTO runbook_usage (strategy_id, episode_id, outcome,"
-                    " verification, signature) VALUES ('sfam', ?, 'pending', 'success', ?)",
-                    (ep, sig),
+                    " verification, signature, incident_key)"
+                    " VALUES ('sfam', ?, 'pending', 'success', ?, ?)",
+                    (ep, sig, f"{sig}|addon1|2024-01-0{ep[-1]}"),
                 )
             conn.commit()
 
@@ -5984,9 +5995,10 @@ class TestRunbookUsageTracking:
             )
             for ep in ("e1", "e2", "e3"):
                 conn.execute(
-                    "INSERT INTO runbook_usage (strategy_id, episode_id, outcome, verification)"
-                    " VALUES ('s-chroma', ?, 'success', 'success')",
-                    (ep,),
+                    "INSERT INTO runbook_usage"
+                    " (strategy_id, episode_id, outcome, verification, incident_key)"
+                    " VALUES ('s-chroma', ?, 'success', 'success', ?)",
+                    (ep, f"repair:x:y|sensor1|2024-01-0{ep[-1]}"),
                 )
             conn.commit()
 
@@ -6025,9 +6037,10 @@ class TestRunbookUsageTracking:
             )
             for ep in ("e1", "e2", "e3"):
                 conn.execute(
-                    "INSERT INTO runbook_usage (strategy_id, episode_id, outcome, verification)"
-                    " VALUES ('s-ns', ?, 'success', 'success')",
-                    (ep,),
+                    "INSERT INTO runbook_usage"
+                    " (strategy_id, episode_id, outcome, verification, incident_key)"
+                    " VALUES ('s-ns', ?, 'success', 'success', ?)",
+                    (ep, f"repair:x:y|sensor1|2024-01-0{ep[-1]}"),
                 )
             conn.commit()
 
@@ -6037,6 +6050,75 @@ class TestRunbookUsageTracking:
                 "SELECT runbook_state FROM agent_strategies WHERE id='s-ns'"
             ).fetchone()[0]
         assert state == "validated"
+
+    def test_incident_dedup_same_day_counts_once(self, tmp_path):
+        """Three rows with the same incident_key count as one incident — not three."""
+        import sqlite3
+
+        executor, _, db_path = self._make_executor(tmp_path)
+        self._insert_strategy(db_path, "s1")
+        with sqlite3.connect(db_path) as conn:
+            for ep in ("ep1", "ep2", "ep3"):
+                conn.execute(
+                    "INSERT INTO runbook_usage"
+                    " (strategy_id, episode_id, outcome, verification, incident_key)"
+                    " VALUES ('s1', ?, 'pending', 'success', 'repair:sensor:x|sensor1|2024-01-01')",
+                    (ep,),
+                )
+            conn.commit()
+        with sqlite3.connect(db_path) as conn:
+            executor._auto_validate_if_eligible(conn, "s1", min_successes=3)  # type: ignore[arg-type]
+            conn.commit()
+            state = conn.execute(
+                "SELECT runbook_state FROM agent_strategies WHERE id='s1'"
+            ).fetchone()[0]
+        assert state == "candidate"  # only 1 distinct incident — not enough
+
+    def test_incident_dedup_different_days_counts_separately(self, tmp_path):
+        """Rows with the same sig+subject but different days count as separate incidents."""
+        import sqlite3
+
+        executor, _, db_path = self._make_executor(tmp_path)
+        self._insert_strategy(db_path, "s1")
+        with sqlite3.connect(db_path) as conn:
+            for i, day in enumerate(("2024-01-01", "2024-01-02", "2024-01-03"), 1):
+                conn.execute(
+                    "INSERT INTO runbook_usage"
+                    " (strategy_id, episode_id, outcome, verification, incident_key)"
+                    " VALUES ('s1', ?, 'pending', 'success', ?)",
+                    (f"ep{i}", f"repair:sensor:x|sensor1|{day}"),
+                )
+            conn.commit()
+        with sqlite3.connect(db_path) as conn:
+            executor._auto_validate_if_eligible(conn, "s1", min_successes=3)  # type: ignore[arg-type]
+            conn.commit()
+            state = conn.execute(
+                "SELECT runbook_state FROM agent_strategies WHERE id='s1'"
+            ).fetchone()[0]
+        assert state == "validated"  # 3 distinct incidents on different days
+
+    def test_incident_dedup_null_incident_key_excluded(self, tmp_path):
+        """Rows with NULL incident_key (chat sessions) are excluded from counts."""
+        import sqlite3
+
+        executor, _, db_path = self._make_executor(tmp_path)
+        self._insert_strategy(db_path, "s1")
+        with sqlite3.connect(db_path) as conn:
+            for ep in ("ep1", "ep2", "ep3"):
+                conn.execute(
+                    "INSERT INTO runbook_usage"
+                    " (strategy_id, episode_id, outcome, verification, incident_key)"
+                    " VALUES ('s1', ?, 'pending', 'success', NULL)",
+                    (ep,),
+                )
+            conn.commit()
+        with sqlite3.connect(db_path) as conn:
+            executor._auto_validate_if_eligible(conn, "s1", min_successes=3)  # type: ignore[arg-type]
+            conn.commit()
+            state = conn.execute(
+                "SELECT runbook_state FROM agent_strategies WHERE id='s1'"
+            ).fetchone()[0]
+        assert state == "candidate"  # NULL incident_keys excluded → 0 counted
 
     def test_injected_strategy_ids_reset_on_reset(self, tmp_path):
         executor, _, _ = self._make_executor(tmp_path)

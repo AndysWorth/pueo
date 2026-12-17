@@ -230,7 +230,7 @@ def build_evidence(
         evidence stats (keyed by kb_id derived from the file's item_id).
     """
     rows = conn.execute(
-        "SELECT strategy_id, signature, outcome, episode_id "
+        "SELECT strategy_id, signature, outcome, episode_id, incident_key "
         "FROM runbook_usage "
         "WHERE signature IS NOT NULL"
     ).fetchall()
@@ -242,8 +242,14 @@ def build_evidence(
                 sha256_map[cf.item_id] = hashlib.sha256(cf.content.encode()).hexdigest()
 
     stats: dict[str, dict] = {}
-    for strategy_id, signature, outcome, episode_id in rows:
+    # Use incident_key sets for dedup: one count per unique (sig, subject_key, day).
+    # Rows with NULL incident_key are chat sessions or pre-V48 unlinked rows; excluded.
+    _success_incidents: dict[str, set] = {}
+    _failure_incidents: dict[str, set] = {}
+    for strategy_id, signature, outcome, episode_id, incident_key in rows:
         if not _is_federatable(signature):
+            continue
+        if incident_key is None:
             continue
         kb_id = compute_kb_id(signature)
         if kb_id not in stats:
@@ -254,12 +260,17 @@ def build_evidence(
                 "failures": 0,
                 "episodes": [],
             }
+            _success_incidents[kb_id] = set()
+            _failure_incidents[kb_id] = set()
         if outcome == "success":
-            stats[kb_id]["successes"] += 1
+            _success_incidents[kb_id].add(incident_key)
         else:
-            stats[kb_id]["failures"] += 1
+            _failure_incidents[kb_id].add(incident_key)
         if episode_id and episode_id not in stats[kb_id]["episodes"]:
             stats[kb_id]["episodes"].append(episode_id)
+    for kb_id in stats:
+        stats[kb_id]["successes"] = len(_success_incidents.get(kb_id, set()))
+        stats[kb_id]["failures"] = len(_failure_incidents.get(kb_id, set()))
 
     if not stats:
         return None

@@ -314,6 +314,7 @@ class TestBuildEvidence:
             "episode_id TEXT, "
             "signature TEXT, "
             "outcome TEXT NOT NULL, "
+            "incident_key VARCHAR, "
             "created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))"
             ")"
         )
@@ -337,14 +338,14 @@ class TestBuildEvidence:
         conn = self._conn()
         sig = "repair:zha:device_offline"
         conn.execute(
-            "INSERT INTO runbook_usage (strategy_id, signature, outcome, episode_id) "
-            "VALUES ('rb1', ?, 'success', 'ep-1')",
-            (sig,),
+            "INSERT INTO runbook_usage (strategy_id, signature, outcome, episode_id, incident_key) "
+            "VALUES ('rb1', ?, 'success', 'ep-1', ?)",
+            (sig, f"{sig}|device1|2024-01-01"),
         )
         conn.execute(
-            "INSERT INTO runbook_usage (strategy_id, signature, outcome, episode_id) "
-            "VALUES ('rb1', ?, 'failure', 'ep-2')",
-            (sig,),
+            "INSERT INTO runbook_usage (strategy_id, signature, outcome, episode_id, incident_key) "
+            "VALUES ('rb1', ?, 'failure', 'ep-2', ?)",
+            (sig, f"{sig}|device1|2024-01-02"),
         )
         result = build_evidence(conn, "inst-abc", "0.1.0")
         assert result is not None
@@ -367,22 +368,24 @@ class TestBuildEvidence:
         sig = "repair:zha:device_offline"
         for _ in range(3):
             conn.execute(
-                "INSERT INTO runbook_usage (strategy_id, signature, outcome, episode_id) "
-                "VALUES ('rb1', ?, 'success', 'ep-same')",
-                (sig,),
+                "INSERT INTO runbook_usage"
+                " (strategy_id, signature, outcome, episode_id, incident_key) "
+                "VALUES ('rb1', ?, 'success', 'ep-same', ?)",
+                (sig, f"{sig}|device1|2024-01-01"),
             )
         result = build_evidence(conn, "inst-1", "0.1.0")
         payload = json.loads(result.content)
         kb_id = compute_kb_id(sig)
         assert payload["runbooks"][kb_id]["episodes"] == ["ep-same"]
+        assert payload["runbooks"][kb_id]["successes"] == 1  # deduped to 1 incident
 
     def test_sha256_from_runbook_files(self):
         conn = self._conn()
         sig = "repair:config:yaml"
         conn.execute(
-            "INSERT INTO runbook_usage (strategy_id, signature, outcome) "
-            "VALUES ('rb1', ?, 'success')",
-            (sig,),
+            "INSERT INTO runbook_usage (strategy_id, signature, outcome, incident_key) "
+            "VALUES ('rb1', ?, 'success', ?)",
+            (sig, f"{sig}|device1|2024-01-01"),
         )
         kb_id = compute_kb_id(sig)
         fake_content = "---\nid: rb_x\n---\n\nApproach text\n"
@@ -404,19 +407,33 @@ class TestBuildEvidence:
         sig1 = "repair:zha:x"
         sig2 = "repair:config:y"
         conn.execute(
-            "INSERT INTO runbook_usage (strategy_id, signature, outcome) "
-            "VALUES ('rb1', ?, 'success')",
-            (sig1,),
+            "INSERT INTO runbook_usage (strategy_id, signature, outcome, incident_key) "
+            "VALUES ('rb1', ?, 'success', ?)",
+            (sig1, f"{sig1}|device1|2024-01-01"),
         )
         conn.execute(
-            "INSERT INTO runbook_usage (strategy_id, signature, outcome) "
-            "VALUES ('rb2', ?, 'failure')",
-            (sig2,),
+            "INSERT INTO runbook_usage (strategy_id, signature, outcome, incident_key) "
+            "VALUES ('rb2', ?, 'failure', ?)",
+            (sig2, f"{sig2}|device2|2024-01-01"),
         )
         result = build_evidence(conn, "inst-1", "0.1.0")
         payload = json.loads(result.content)
         assert compute_kb_id(sig1) in payload["runbooks"]
         assert compute_kb_id(sig2) in payload["runbooks"]
+
+    def test_null_incident_key_excluded_from_counts(self):
+        """Rows with NULL incident_key (chat/unlinked) are excluded from federation."""
+        conn = self._conn()
+        sig = "repair:zha:device_offline"
+        # Three rows with NULL incident_key — should not appear in evidence at all.
+        for ep in ("ep1", "ep2", "ep3"):
+            conn.execute(
+                "INSERT INTO runbook_usage (strategy_id, signature, outcome, episode_id) "
+                "VALUES ('rb1', ?, 'success', ?)",
+                (sig, ep),
+            )
+        result = build_evidence(conn, "inst-1", "0.1.0")
+        assert result is None  # no eligible rows after NULL filtering
 
 
 # ── submit_batch ──────────────────────────────────────────────────────────────
