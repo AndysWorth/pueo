@@ -93,3 +93,18 @@ _Each implementation session appends a dated entry below._
 - No code changes needed; Session 001 implementation was complete and correct.
 
 **Next session (T2):** A2: Rule-quality lint in `_gate_item`. Start from main after this PR is merged.
+
+### 2026-12-17 — Session 003: T1 A1 CI re-verification (attempt 2)
+
+**Branch:** `feat/1452-t1-a1-incident-level-verification-dedup`
+
+**What was done:**
+- Previous attempt was rejected due to a transient coverage.py INTERNALERROR: `sqlite3.OperationalError: unable to open database file` on a stale `.coverage.Funis_local.pid99755.*` file. That file was absent this run.
+- No code changes: Session 001 implementation was already complete and correct.
+- Ran full CI gate cleanly: black (clean), flake8 (clean), mypy (1 pre-existing hardware.py:416 error from ollama 0.6.3 stubs, also on main), bandit (clean), pytest 7599 passed 95.56% coverage.
+- 2 pre-existing flaky failures (xdist-related, both pass in isolation): `test_trigger_backup_fails_cleanly` (timing) and `test_embeds_integration_docs` (singleton leak) — neither related to T1.
+
+**Decisions:**
+- No code changes needed.
+
+**Next session (T2):** A2: Rule-quality lint in `_gate_item`. Start from main after this PR is merged.
