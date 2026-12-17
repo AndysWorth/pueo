@@ -73,3 +73,23 @@ _Each implementation session appends a dated entry below._
 - 1 pre-existing flaky timing failure (`test_trigger_backup_fails_cleanly`) — passes in isolation (0.46s), fails only under full parallel suite load (5.5s vs 5.0s limit); unrelated to this change
 
 **Next session (T2):** A2: Rule-quality lint in `_gate_item` — adds a linting pass to `runbook_distiller._gate_item` to reject low-quality extracted rules (too short, overly generic, missing specificity). Start from main after this PR is merged.
+
+### 2026-12-17 — Session 002: T1 A1 CI verification
+
+**Branch:** `feat/1452-t1-a1-incident-level-verification-dedup`
+
+**What was done:**
+- Verified Session 001's commit `34531d9` satisfies all T1 acceptance criteria:
+  - `incident_key VARCHAR` column added to `runbook_usage` via migration V48 in both migration files.
+  - `_auto_validate_if_eligible` and `build_evidence` use `DISTINCT incident_key IS NOT NULL` for dedup.
+  - 3 new dedup unit tests pass: same-day dedup, next-day counts separately, NULL excluded.
+  - Schema version updated to 48 in `test_core_agent.py` (AdvancedDB + SandboxDB) and `test_netalertx.py`.
+  - Migration backfills existing rows and demotes over-validated `repair:sensor:*` to `candidate`.
+- Ran full CI gate: black (clean), flake8 (clean), bandit (clean), pytest 7600 passed 95.56% coverage.
+- Note: `mypy --ignore-missing-imports .` exits early locally due to `build/` dir duplicate-module conflict (pre-existing). `hardware.py:416` has a pre-existing `call-overload` error (ollama 0.6.3 type stubs) that predates T1 and exists on `main` — not introduced by this change.
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T1).
+
+**Decisions:**
+- No code changes needed; Session 001 implementation was complete and correct.
+
+**Next session (T2):** A2: Rule-quality lint in `_gate_item`. Start from main after this PR is merged.
