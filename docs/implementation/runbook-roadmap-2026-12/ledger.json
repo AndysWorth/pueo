@@ -1,0 +1,570 @@
+{
+  "plan_sha256": "6f5d83c756b6fc258af1c2a19bdf002dd984e58efb24abb6ed1cb6a5801591a2",
+  "acceptance_criteria": [
+    "Every PR passes the full CI gate: black --check, flake8 (errors only), mypy --ignore-missing-imports --exclude '^build/', bandit -r . -x ./tests,./.venv, pytest --cov --cov-fail-under=90 --ignore=tests/integration.",
+    "After T1: `SELECT COUNT(DISTINCT subject_key || '|' || DATE(created_at)) FROM runbook_usage WHERE sig LIKE 'repair:sensor:%'` is \u226410% of the raw session count for the same filter, confirming dedup is working.",
+    "After T1: `repair:sensor:*` strategy row has `runbook_state = 'candidate'` (not `validated`) after Pueo restarts.",
+    "After T2: the two known bad entries (circular and absence-of-evidence) are rejected/retired by the re-lint step; no other live entries are unintentionally retired.",
+    "After T4: `test_registry_schema_token_budget` passes with `entries_applied` added to `finish_repair`.",
+    "After T5: `PRAGMA table_info(runbook_entries)` returns `ha_version` column; both schema-version test classes in `test_core_agent.py` and `test_netalertx.py` are updated and green.",
+    "After T6: `.github/workflows/test.yml` exports `registered_tools.json` as an artifact containing all tool names from `build_ha_tool_registry()`.",
+    "After T7+T8: pueo-kb CI fails a PR that adds a seed with an invalid signature, an unknown tool name, a non-allowlisted ha_command, or missing front matter.",
+    "After T9: a debug episode's `[RUNBOOK FOR THIS EXACT SYMPTOM]` block shows the KB seed (not the bundled seed) when the KB has a newer version; falls back to bundled snapshot when KB sync has not run.",
+    "After T10: `build_manifest.py` promotes per entry via Wilson-LB (\u22652 instances, \u22653 incidents); a single failure on one entry does not flag unrelated entries.",
+    "After T12 (C2b security review gate): `/security-review` has been run and all findings resolved before the C2 PR is opened.",
+    "After T12: a test entry containing `sensor.living_room_temperature` in its text is anonymized to a generic placeholder in the exported payload.",
+    "After T15: replay of the verified `device:offline:lifx` episode produces the matching verdict; removing the reload rule from `seed_device_offline.md` causes the replay test to fail.",
+    "After T19: a LIFX offline episode logs `traits_read_from_runbook: integration:lifx`; existing device-availability unit tests pass unchanged.",
+    "After T20: removing a pattern from `seed_log_analysis.md` front matter does not suppress the matching built-in floor pattern.",
+    "After T22: `docs/key-patterns.md` is below the 38,000-char cap (`tests/test_docs.py` passes).",
+    "After T23: a `device:offline` session pre-injects the collectors from `seed_device_offline.md`'s `evidence:` block before the first LLM tool call; an unregistered collector name in `evidence:` raises a startup validation error.",
+    "E2E federation dry run (after T13): contribute with `KB_CONTRIBUTE=review` to a fork, run `run_kb_sync` against the fork, inspect a debug episode's injected knowledge block to confirm an exact-signature chunk from the community entry appears.",
+    "`docs/runbook-lifecycle.md` updated per slice as each phase lands."
+  ],
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "A1: Incident-level verification dedup",
+      "milestone": "Phase A \u2014 Fix the learning signal",
+      "description": "Add `incident_key VARCHAR` column to `runbook_usage` via migration in both `ha_agent_advanced.py` and `ha_agent_sandbox_engine.py`. Dedup by `(signature, subject_key, DATE(created_at))` \u2014 not raw session count \u2014 in `_auto_validate_if_eligible` and `build_evidence`. Filter chat sessions (`JOIN session_outcomes WHERE session_type != 'chat'`). Re-evaluate whether `repair:sensor:*` still meets the validated threshold after dedup. Update both schema-version tests.\n\nFiles: `utils/knowledge/runbook_distiller.py`, `kb_contributor.py`, `kb_meta_analyzer.py`, `ha_agent_advanced.py`, `ha_agent_sandbox_engine.py`, `tests/test_core_agent.py`, `tests/test_netalertx.py`\n(Plan section: \u00a77 Phase A (A1); \u00a78 Verification (A1); Adversarial review F01, F02, F13, F20)",
+      "acceptance": [
+        "`SELECT COUNT(*) FROM runbook_usage WHERE sig LIKE 'repair:sensor:%' AND verification='success'` is \u226510\u00d7 greater than `SELECT COUNT(DISTINCT subject_key || '|' || DATE(created_at)) ...` for the same filter.",
+        "After restart, `repair:sensor:*` strategy row has `runbook_state = 'candidate'` (not `validated`) in `agent_strategies`.",
+        "Unit tests cover the dedup helper: same sig+subject+day \u2192 1 incident; next day \u2192 2 incidents; chat session filtered out.",
+        "`PRAGMA table_info(runbook_usage)` shows `incident_key` column.",
+        "Schema version assertions in `test_core_agent.py` TestAdvancedDB + TestSandboxDB and `test_netalertx.py` updated and passing.",
+        "Full CI gate passes (black, flake8, mypy, bandit, pytest --cov \u226590)."
+      ],
+      "depends_on": [],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T2",
+      "title": "A2: Rule-quality lint in `_gate_item`",
+      "milestone": "Phase A \u2014 Fix the learning signal",
+      "description": "Add three explicit checks to `_gate_item` in `runbook_distiller.py`: (1) circular rules \u2014 reject items whose evidence step names `query_knowledge` or `remember`; (2) absence-of-evidence \u2014 reject 'when X returns nothing \u2192 conclude not Y' items lacking a positive observation (extend `_NEGATIVE_SEARCH_RE` to catch 'returns no records' / 'returns nothing'); (3) no observable \u2014 reject conclusions that never reference a tool output or observable state. Then run a one-shot re-lint of all existing `runbook_entries` rows, logging which are rejected.\n(Plan section: \u00a77 Phase A (A2); \u00a75 item 2; \u00a78 Verification (A2); Adversarial review F03)",
+      "acceptance": [
+        "`pytest tests/test_runbook_distiller.py::TestGateItem` passes with absence-of-evidence fixture ('when read_logs returns nothing, conclude not caused by\u2026') \u2192 rejected.",
+        "`pytest tests/test_runbook_distiller.py::TestGateItem` passes with circular fixture ('when query_knowledge returns past successes, conclude\u2026') \u2192 rejected.",
+        "Re-lint at startup or via one-shot CLI mode logs the two known bad entries (circular `a85faa6e`-family and absence-of-evidence) as rejected/retired; no other live entries retire unexpectedly.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T1"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T3",
+      "title": "A3a: Entry IDs in injected learned chunk",
+      "milestone": "Phase A \u2014 Fix the learning signal",
+      "description": "Prepend `entry_id: <id>` lines to each item in the `[LEARNED RUNBOOK]` / `[PROCEDURE NOTES]` chunks injected by `_pre_inject_knowledge` in `agent_loop.py`. No schema change required. Prerequisite for T4's blame logic.\n\nFiles: `utils/knowledge/runbook_distiller.py`, `utils/agent/agent_loop.py`\n(Plan section: \u00a77 Phase A (A3, split A3a); \u00a78 Verification (A3a); Adversarial review F04)",
+      "acceptance": [
+        "A debug episode's injected `[LEARNED RUNBOOK]` chunk contains `entry_id:` lines for each rule/pitfall/procedure item.",
+        "No change to the entry storage schema.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T2"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T4",
+      "title": "A3b: `entries_applied` on `finish_*` tools; precise failure blame",
+      "milestone": "Phase A \u2014 Fix the learning signal",
+      "description": "Add optional `entries_applied: list[str]` parameter to `finish_repair` and other `finish_*` tools. When present, failure blame (`failure_count` increments) goes only to the applied entries, falling back to all shown entries when absent. `entries_applied` is in-flight only (not persisted to `session_outcomes`; no migration needed). Check `test_registry_schema_token_budget` after each registry change.\n\nFiles: `utils/agent/tool_registry.py`, `utils/agent/tool_executor.py`, `utils/knowledge/runbook_distiller.py`\n(Plan section: \u00a77 Phase A (A3, split A3b); \u00a75 item 3; \u00a78 Verification (A3b); Adversarial review F04, F05)",
+      "acceptance": [
+        "`test_registry_schema_token_budget` passes after adding `entries_applied` to `finish_repair` (and any other finish tools touched).",
+        "Failure blame test: mock `entries_applied=[id1]`; verify only `id1` has `failure_count` incremented; `id2` (shown but not applied) is unchanged.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T3"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T5",
+      "title": "A4: Entry `ha_version` + 90-day decay",
+      "milestone": "Phase A \u2014 Fix the learning signal",
+      "description": "Add `ha_version VARCHAR` column to `runbook_entries` via migration V-next in both `ha_agent_advanced.py` and `ha_agent_sandbox_engine.py`. Record current HA version at distillation time. Add a 90-day decay step at `run_rag_refresh` step 9 (synchronous DB update): entries not reinforced in 90 days receive lower authority score in the retrieval ranking. Document the decay trigger and 90-day window in `docs/runbook-lifecycle.md`. Update both schema-version tests.\n\nFiles: `utils/knowledge/runbook_distiller.py`, `ha_agent_advanced.py`, `ha_agent_sandbox_engine.py`, `tests/test_core_agent.py`, `tests/test_netalertx.py`, `docs/runbook-lifecycle.md`\n(Plan section: \u00a77 Phase A (A4); \u00a75 item 5; \u00a78 Verification (A4); Adversarial review F15, F16)",
+      "acceptance": [
+        "`PRAGMA table_info(runbook_entries)` returns `ha_version` column.",
+        "Schema version assertions in `test_core_agent.py` TestAdvancedDB + TestSandboxDB and `test_netalertx.py` updated and passing.",
+        "Unit test: entry with `updated_at` > 90 days ago receives lower rank than a recently reinforced entry with identical text.",
+        "`docs/runbook-lifecycle.md` notes the decay trigger and 90-day window.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T4"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T6",
+      "title": "A5: Export `registered_tools.json` from Pueo CI",
+      "milestone": "Phase A \u2014 Fix the learning signal (blocker for B2)",
+      "description": "Add a step to `.github/workflows/test.yml` that calls `build_ha_tool_registry()` (and other registries) and writes `registered_tools.json` as a workflow artifact. This file is required by B2's tool-name lint in pueo-kb CI.\n\nFiles: `.github/workflows/test.yml`, `utils/agent/tool_registry.py` (or a new export script)\n(Plan section: \u00a7Decisions (A5 added); Adversarial review F06)",
+      "acceptance": [
+        "`.github/workflows/test.yml` exports `registered_tools.json` as a named artifact.",
+        "The artifact contains all tool names from `build_ha_tool_registry()` (and optionally other registries).",
+        "A unit test verifies the exporter produces valid JSON with at least all tools registered in `build_ha_tool_registry()`.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T5"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T7",
+      "title": "B1: Import 34 signatured local seeds into pueo-kb",
+      "milestone": "Phase B \u2014 Make pueo-kb the source of truth",
+      "description": "Copy all 34 signatured `prompts/seed_*.md` files from pueo into pueo-kb `runbooks/` with front matter added (`signature`, `version`, `tags`, `integrations`). Fix `seed_ai_agent_ha.md` front matter. Decide and document the disposition of `seed_security_notification.md` (KB-only file). Update `MANIFEST.json` so every entry carries `signature` and `version` (none null).\n\nRepo: pueo-kb (`/Users/andy/dl/2026-07-09_Pueo/pueo-kb`). Tests: `pytest scripts/`\n(Plan section: \u00a77 Phase B (B1); Adversarial review F19)",
+      "acceptance": [
+        "All 34 seeds present in pueo-kb `runbooks/` with valid front matter.",
+        "`MANIFEST.json` has `signature` and `version` for every entry; none are `null`.",
+        "`seed_ai_agent_ha.md` appears in the manifest.",
+        "`seed_security_notification.md` disposition documented (merged or retired with a note).",
+        "`pytest scripts/` in pueo-kb passes."
+      ],
+      "depends_on": [
+        "T5"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T8",
+      "title": "B2: pueo-kb CI structural lint",
+      "milestone": "Phase B \u2014 Make pueo-kb the source of truth",
+      "description": "Add CI structural lint checks to pueo-kb: (1) signature grammar validation; (2) tool names checked against `registered_tools.json` downloaded from Pueo CI artifact; (3) `run_ha_command` calls checked against HA command allowlist (port `TestPromptCommandAllowlist` logic); (4) front matter schema validation.\n\nRepo: pueo-kb. Files: `.github/workflows/`, `scripts/lint_seeds.py` (new or existing)\n(Plan section: \u00a77 Phase B (B2); Adversarial review F06)",
+      "acceptance": [
+        "CI fails a PR that adds a seed with an invalid signature.",
+        "CI fails a PR with an unknown tool name (checked against `registered_tools.json` from T6).",
+        "CI fails a PR with a non-allowlisted `run_ha_command`.",
+        "CI fails a PR with missing required front matter fields.",
+        "CI passes for all seeds added in T7.",
+        "`pytest scripts/` passes."
+      ],
+      "depends_on": [
+        "T6",
+        "T7"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T9",
+      "title": "B3: Ingester signature metadata + bundled snapshot fallback",
+      "milestone": "Phase B \u2014 Make pueo-kb the source of truth",
+      "description": "Three changes in pueo: (1) ingester writes `signature` metadata when embedding KB entries so `_fetch_signature_chunks` can exact-match them; (2) `_fetch_signature_chunks` checks ingested KB seeds \u2014 newer KB `version` beats the bundled seed; (3) Pueo ships a bundled snapshot at `prompts/kb_snapshot/` as the offline fallback, with `kb_snapshot_dir` added to `paths.py` and a staleness log warning. Fixes G5\u2013G7.\n\nFiles: `utils/knowledge/kb_ingester.py`, `utils/knowledge/strategy_seeder.py`, `utils/agent/agent_loop.py`, `paths.py`, `prompts/kb_snapshot/`\n(Plan section: \u00a77 Phase B (B3); Adversarial review F07; \u00a73 gaps G5\u2013G7)",
+      "acceptance": [
+        "After `run_kb_sync` against a fork containing a seed with `version: 2` (while local seed has `version: 1`), a debug episode shows the KB seed injected as `[RUNBOOK FOR THIS EXACT SYMPTOM]` for that signature.",
+        "When KB sync has not run, `_fetch_signature_chunks` falls back to `prompts/kb_snapshot/` and injects the bundled seed.",
+        "`paths.py` has `kb_snapshot_dir`.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T7",
+        "T8"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T10",
+      "title": "C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion",
+      "milestone": "Phase C \u2014 Federate atomic entries",
+      "description": "Three changes in pueo-kb: (1) define `entries/<family>/<signature>.yaml` schema (stable entry id = sha256 of normalized text + signature, `kind`, `text`, `tool`, `ha_version`); (2) define evidence v2 `evidence/<instance>.json` with per-entry distinct-incident successes/failures; (3) update `build_manifest.py` to aggregate per entry via Wilson lower bound with \u22652 distinct instances and \u22653 distinct incidents for promotion \u2014 replacing 'any failure \u2192 flagged'. Add `manifest_version` field + ingester version check for backward compatibility.\n\nRepo: pueo-kb\n(Plan section: \u00a77 Phase C (C1); \u00a76 (unit of knowledge = atomic entry); Adversarial review F08, F09)",
+      "acceptance": [
+        "Entry ID normalization is deterministic and tested: same text + signature always produces same id; any whitespace normalization change breaks existing test.",
+        "`build_manifest.py` promotes an entry with \u22652 instances and \u22653 incidents via Wilson-LB.",
+        "A single failure on one entry does not flag unrelated entries.",
+        "`manifest_version` field present in manifest; ingester version check test exists.",
+        "`pytest scripts/` passes."
+      ],
+      "depends_on": [
+        "T8",
+        "T9"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T11",
+      "title": "C2a: Contributor rewrite \u2014 new atomic format + `KB_CONTRIBUTE` config",
+      "milestone": "Phase C \u2014 Federate atomic entries",
+      "description": "Rewrite contributor to export atomic entries + evidence v2 (never instance facts, never chat sessions). Add `KB_CONTRIBUTE: off|review` config key with default `off` to `config.py`, `config.yaml.default`, and `setup.sh` (interactive prompt). Drop the `DEVELOPMENT_MODE` gate. In `review` mode, generate the payload locally but do not open a PR \u2014 C2b adds the preview screen and PR step.\n\nFiles: `utils/knowledge/kb_contributor.py`, `config.py`, `config.yaml.default`, `setup.sh`\n(Plan section: \u00a77 Phase C (C2, split C2a); \u00a7Decisions (C2 contribution default); Adversarial review F14, F18)",
+      "acceptance": [
+        "`config.py` has `KB_CONTRIBUTE` defaulting to `off`.",
+        "`config.yaml.default` and `setup.sh` updated per config triple rule.",
+        "With `KB_CONTRIBUTE=off`, contribution endpoint returns a clear 'disabled' response.",
+        "With `KB_CONTRIBUTE=review`, the contributor generates an anonymized payload (entries + evidence v2) without opening a PR.",
+        "No instance facts or chat sessions appear in the generated payload.",
+        "Unit tests for payload generation (mock entries, verify output shape).",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T10"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T12",
+      "title": "C2b: Security review gate + entity-ID anonymization verification + preview screen",
+      "milestone": "Phase C \u2014 Federate atomic entries",
+      "description": "Complete C2: run `/security-review` on C2a changes before opening the PR. Verify entity IDs (e.g. `sensor.living_room_temperature`) are anonymized in `runbook_entries.text` before export \u2014 extend `utils/anonymizer.py` coverage if needed. Add the preview screen: in `review` mode, show the exact anonymized payload to the user and require explicit confirmation before `gh pr create` runs.\n\nFiles: `utils/knowledge/kb_contributor.py`, `utils/anonymizer.py`, `web/dashboard.py` or CLI\n(Plan section: \u00a77 Phase C (C2, split C2b; security review required); Adversarial review F14, F18)",
+      "acceptance": [
+        "`/security-review` has been run; all findings resolved or explicitly accepted.",
+        "A test entry containing `sensor.living_room_temperature` in its text is anonymized to a generic placeholder in the exported payload.",
+        "In `review` mode, the user sees the full anonymized payload before the PR is created.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T11"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T13",
+      "title": "C3: Ingest community entries into `runbook_entries`",
+      "milestone": "Phase C \u2014 Federate atomic entries",
+      "description": "At `run_kb_sync`, ingest community `entries/<family>/<signature>.yaml` from pueo-kb into local `runbook_entries` with `source='community'`. Community entries have authority below local validated (per ADR 030 tier table). Local verification reinforces or fails community entries the same way as local learned entries.\n\nFiles: `utils/knowledge/kb_ingester.py`, `utils/knowledge/runbook_distiller.py`\n(Plan section: \u00a77 Phase C (C3))",
+      "acceptance": [
+        "After `run_kb_sync` against a fork with a community entry, the entry appears in `runbook_entries` with `source='community'`.",
+        "A subsequent local success for that entry increments `success_count`.",
+        "Authority score for community entries is below local validated in ranking query.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T12",
+        "T10"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T14",
+      "title": "C4: Gap federation \u2192 ranked pueo-kb issues",
+      "milestone": "Phase C \u2014 Federate atomic entries",
+      "description": "Anonymized gap summaries (from local `knowledge_gaps` table) are exported to `gaps/<instance>.yaml` in the contribution PR. pueo-kb CI aggregates gaps across instances, ranks by frequency \u00d7 severity, and opens or updates GitHub issues titled 'Write a seed for <signature>'.\n\nFiles (pueo): `utils/knowledge/kb_contributor.py` or new `kb_gap_contributor.py`; (pueo-kb): `gaps/` directory, `scripts/rank_gaps.py` or similar, `.github/workflows/`\n(Plan section: \u00a77 Phase C (C4); \u00a73 gap G11)",
+      "acceptance": [
+        "A contribution PR (dry run to a fork) includes `gaps/<instance>.yaml` with anonymized gap data.",
+        "pueo-kb CI script: given two `gaps/` files for the same signature, produces a ranked list and would open/update a GitHub issue.",
+        "Instance IDs in gap files do not contain hostnames or entity IDs.",
+        "`pytest scripts/` in pueo-kb passes.",
+        "Full CI gate passes on pueo side."
+      ],
+      "depends_on": [
+        "T12",
+        "T10"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T15",
+      "title": "D1: Replay regression evals from verified episodes",
+      "milestone": "Phase D \u2014 Error-detection loop",
+      "description": "Build a replay harness under `tests/integration/runbook_replay/`. Each fixture is derived from a verified debug episode: tool call inputs replayed with mocked outputs; final judgment compared against the verified verdict. Use existing `evals/run_evals.py` harness with threshold or `@pytest.mark.flaky` for Ollama non-determinism. Seed fixtures from the `device:offline:lifx` episode first.\n\nFiles: `tests/integration/runbook_replay/`, `evals/run_evals.py`\n(Plan section: \u00a77 Phase D (D1); \u00a75 item 6; \u00a78 Verification (D1); Adversarial review F12)",
+      "acceptance": [
+        "Replay of the verified `device:offline:lifx` episode produces the same verdict as the original.",
+        "Modifying `seed_device_offline.md` to remove the reload rule causes the replay test to fail.",
+        "Tests are in `tests/integration/runbook_replay/` (excluded from unit CI, run locally).",
+        "Docs note that replay tests must pass before merging seed changes.",
+        "Full CI gate passes (unit suite only)."
+      ],
+      "depends_on": [
+        "T9"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T16",
+      "title": "D2: Contradiction detector + `contested` state",
+      "milestone": "Phase D \u2014 Error-detection loop",
+      "description": "When a new entry in `_gate_item` or the verdict lane reaches the opposite conclusion from a live entry on the same evidence tokens, mark both as `contested` rather than retiring either automatically. Add `state` column (or extend the existing `retired` flag) to `runbook_entries` via migration in both migration files. Surface contested entries as review items.\n\nFiles: `utils/knowledge/runbook_distiller.py`, `ha_agent_advanced.py`, `ha_agent_sandbox_engine.py`\n(Plan section: \u00a77 Phase D (D2); \u00a75 item 4)",
+      "acceptance": [
+        "Two entries with opposite conclusions on the same evidence tokens \u2192 both have `state='contested'` after distillation.",
+        "Neither entry is auto-retired when contested.",
+        "Schema version tests updated and passing.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T4",
+        "T5"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T17",
+      "title": "D3: pueo-kb flag \u2192 issue automation with anonymized corrections",
+      "milestone": "Phase D \u2014 Error-detection loop",
+      "description": "When `build_manifest.py` flags an entry (failure ratio exceeds threshold per C1's Wilson-LB logic), a CI workflow step opens or updates a GitHub issue with the anonymized corrections from the evidence files. Add a maintainer resolve flow: closing the issue with a specific label resolves the flag.\n\nRepo: pueo-kb. Files: `.github/workflows/`, `scripts/`\n(Plan section: \u00a77 Phase D (D3); \u00a75 item 7)",
+      "acceptance": [
+        "Given an evidence file with a flagged entry and \u22651 anonymized correction, the CI script produces the correct issue body.",
+        "The workflow does not open duplicate issues for the same entry (uses `gh issue list` to check).",
+        "`pytest scripts/` passes."
+      ],
+      "depends_on": [
+        "T10",
+        "T16"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T18",
+      "title": "D4: `/runbooks` entry-level health UI",
+      "milestone": "Phase D \u2014 Error-detection loop",
+      "description": "Extend the `/runbooks` dashboard page to show per-entry health: attribution (session that created it, verification date), retirement reason (failure count, what retired it), contested entries, and a 'preview contribution' button linking to the C2 review screen (or disabled when `KB_CONTRIBUTE=off`).\n\nFiles: `web/dashboard.py`, `web/templates/` (runbooks page)\n(Plan section: \u00a77 Phase D (D4); \u00a75 item 8)",
+      "acceptance": [
+        "`/runbooks` page shows each entry with: source, success/failure counts, state (live/retired/contested), retirement reason if retired.",
+        "Contested entries are visually distinguished.",
+        "'Preview contribution' link present and links to C2 review screen (or is disabled when `KB_CONTRIBUTE=off`).",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T12",
+        "T16"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T19",
+      "title": "E1: Integration-profile runbooks (`integration:<domain>`, `traits:` front matter)",
+      "milestone": "Phase E \u2014 Convert hard-coded knowledge",
+      "description": "Define `integration:<domain>` signature family and `traits:` front matter block schema. Update `strategy_seeder.py` to load integration-profile seeds and make `traits:` data available to code. Update `device_availability.py` to read device behaviour traits from the matching integration-profile seed rather than from `_TWIN_POWER_OFF_STATES` and similar hard-coded dicts. Write seeds for LIFX, Cast, DLNA, androidtv, Sonos, WiZ using live recurrence data cited in \u00a74.\n\nFiles: `utils/ha/device_availability.py`, `utils/knowledge/strategy_seeder.py`, `prompts/seed_integration_*.md` (new)\n(Plan section: \u00a77 Phase E (E1); \u00a74 (device behaviour traits to convert))",
+      "acceptance": [
+        "A LIFX offline episode logs `traits_read_from_runbook: integration:lifx`.",
+        "Existing device-availability unit tests pass unchanged.",
+        "`_TWIN_POWER_OFF_STATES` and `_routine_escalation_threshold` in `device_availability.py` reference seed data or are removed if fully replaced.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T9"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T20",
+      "title": "E2: Transient log patterns \u2192 `seed_log_analysis.md` front matter",
+      "milestone": "Phase E \u2014 Convert hard-coded knowledge",
+      "description": "Move `_TRANSIENT_LOG_PATTERNS` from `ha_log_monitor.py` into a machine-readable `transient_patterns:` block in `seed_log_analysis.md` front matter. Code reads the seed's patterns and unions them with a hard-coded built-in floor (patterns that must be enumerated in the GitHub issue before implementation starts per F10 \u2014 safety invariant). The recurrence escalation threshold stays in code.\n\nFiles: `agents/ha_log_monitor.py`, `prompts/seed_log_analysis.md`, `utils/knowledge/strategy_seeder.py`\n(Plan section: \u00a77 Phase E (E2); \u00a74 (transient log patterns to convert); Adversarial review F10)",
+      "acceptance": [
+        "`_TRANSIENT_LOG_PATTERNS` in `ha_log_monitor.py` is replaced by a call that reads patterns from seed front matter unioned with the built-in floor.",
+        "The built-in floor patterns are enumerated as constants (not removed) so a bad community contribution cannot suppress them.",
+        "Unit test: removing a pattern from the seed front matter does not suppress the matching floor pattern.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T9"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T21",
+      "title": "E3: Notification classification \u2192 seed front matter",
+      "milestone": "Phase E \u2014 Convert hard-coded knowledge",
+      "description": "Move `_CLASSIFICATION_MAP` and `_is_ios_ha_companion` logic from `ha_notification_manager.py` into `classification:` front matter on the relevant notification seed(s). Code reads classification rules from the seed. The 'SECURITY' category and its trigger patterns remain hard-coded as a floor regardless of seed content (F11).\n\nFiles: `agents/ha_notification_manager.py`, `prompts/seed_notification_*.md`, `utils/knowledge/strategy_seeder.py`\n(Plan section: \u00a77 Phase E (E3); \u00a74 (notification classification to convert); Adversarial review F11)",
+      "acceptance": [
+        "`_CLASSIFICATION_MAP` in `ha_notification_manager.py` reads from seed front matter, not a static dict.",
+        "'SECURITY' category trigger patterns remain in code and cannot be overridden by the seed.",
+        "Unit test: removing a non-security classification from the seed removes it from classification; SECURITY classification is unaffected.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T9"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T22",
+      "title": "E4-ADR: Write 'Runbook front matter: traits, evidence plans, decisions' ADR",
+      "milestone": "Phase E \u2014 Convert hard-coded knowledge",
+      "description": "Write and merge the ADR documenting the `traits:`, `evidence:`, and `decisions:` front matter blocks: schema, loader contract, what code may read vs. LLM-only, the safety invariant (community content may tighten but not loosen), and how evidence collector dispatch works. Required before E4-impl. Also check `docs/key-patterns.md` against the 38,000-char cap (F17) and trim or raise the limit if E4's new patterns would breach it.\n\nFiles: `docs/decisions/0NN-runbook-front-matter.md` (new), `docs/decisions/000-index.md`, `docs/key-patterns.md` (if trim needed)\n(Plan section: \u00a77 Phase E (E4-ADR split); \u00a77 ADRs section; Adversarial review F17)",
+      "acceptance": [
+        "ADR file exists and is indexed in `000-index.md`.",
+        "ADR covers `traits:`, `evidence:`, and `decisions:` schemas; loader contract; safety invariant.",
+        "`key-patterns.md` is below the 38,000-char cap after any new patterns are added (`tests/test_docs.py` passes).",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T19",
+        "T20",
+        "T21"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T23",
+      "title": "E4-impl: Deterministic collector dispatch from `evidence:` front matter",
+      "milestone": "Phase E \u2014 Convert hard-coded knowledge",
+      "description": "Implement evidence-plan collector dispatch: before the first LLM call in a session, read the matching seed's `evidence:` front matter list (registered read-only collectors + argument templates) and run them deterministically. Start with `device:offline` and `sensor/stats` signatures. The Python collectors remain unchanged; the seed only picks and orders them.\n\nFiles: `utils/knowledge/strategy_seeder.py`, `utils/agent/tool_executor.py`, `utils/ha/device_availability_investigation.py`, `utils/ha/sensor_stats_evidence.py`\n(Plan section: \u00a77 Phase E (E4-impl split); \u00a74 (evidence plans to convert))",
+      "acceptance": [
+        "A `device:offline` session pre-injects the collectors named in `seed_device_offline.md`'s `evidence:` block before the first LLM tool call.",
+        "An `evidence:` block naming an unregistered collector raises a startup validation error.",
+        "Existing device-availability and sensor-stats integration tests pass.",
+        "Full CI gate passes."
+      ],
+      "depends_on": [
+        "T22",
+        "T3"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T24",
+      "title": "F1: Structured `decisions:` tables in top-10 seeds + eval matrix",
+      "milestone": "Phase F \u2014 Small-model enablement",
+      "description": "Add structured `decisions:` tables (observable \u2192 outcome mapping) to the top 10 seeds ranked by `session_outcomes` volume. Run the eval matrix via `run-evals` across model sizes (4B/8B/14B) for each updated seed to show which runbooks a small model can follow correctly.\n\nFiles: `prompts/seed_*.md` (top 10 by session volume), `tests/integration/` (eval matrix results)\n(Plan section: \u00a77 Phase F (F1); \u00a76 (small-model readiness))",
+      "acceptance": [
+        "10 seeds have `decisions:` front matter with at least one observable \u2192 outcome row.",
+        "`run-evals` produces a per-seed, per-model-size matrix showing pass/fail on each decision row.",
+        "Eval results committed alongside the seeds (in `tests/integration/` or a results file).",
+        "Full CI gate passes (unit suite; evals run locally)."
+      ],
+      "depends_on": [
+        "T23",
+        "T15"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    },
+    {
+      "id": "T25",
+      "title": "F2: Gap \u2192 seed authoring workflow in pueo-kb CONTRIBUTING",
+      "milestone": "Phase F \u2014 Small-model enablement",
+      "description": "Document the gap \u2192 seed authoring workflow in pueo-kb `CONTRIBUTING.md`: how aggregated gap issues (from C4/T14) are triaged; how a maintainer (or dev-mode Claude draft) produces a seed from verified traces; that the replay eval (D1/T15) must pass before merge; and the human-review requirement. Documentation only \u2014 no new code.\n\nRepo: pueo-kb. Files: `CONTRIBUTING.md`\n(Plan section: \u00a77 Phase F (F2); \u00a76 (gap-driven authoring))",
+      "acceptance": [
+        "`CONTRIBUTING.md` covers: gap issue triage, seed authoring steps, replay eval gate, human review requirement.",
+        "Cross-references the entry format (`entries/<family>/<sig>.yaml`) and evidence files.",
+        "`pytest scripts/` passes."
+      ],
+      "depends_on": [
+        "T14",
+        "T15"
+      ],
+      "kind": "plan",
+      "status": "todo",
+      "issue": null,
+      "pr_url": null,
+      "merge_sha": null,
+      "completed_at": null
+    }
+  ]
+}
