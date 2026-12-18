@@ -359,6 +359,14 @@ def run_rag_refresh(
     n_home_profile = seed_home_profile(store, _env_profile, db_path=config.DB_PATH)
     _log.info("rag_refresh_step_done", step="seed_home_profile", seeded=n_home_profile)
 
+    # ── 5.6. Re-lint runbook entries ─────────────────────────────────────────
+    from utils.knowledge.runbook_distiller import relint_runbook_entries
+
+    _cb("Re-linting runbook entries")
+    _log.info("rag_refresh_step", step="relint_entries")
+    n_relinted = relint_runbook_entries(config.DB_PATH)
+    _log.info("rag_refresh_step_done", step="relint_entries", retired=n_relinted)
+
     # ── 6. Re-embed orphaned SQLite runbooks ─────────────────────────────────
     _cb("Re-embedding orphaned runbooks")
     _log.info("rag_refresh_step", step="reembed_orphaned_runbooks")
@@ -2214,6 +2222,7 @@ def main() -> None:
             "replay-episode",
             "ha-sidebar",
             "companion-setup",
+            "relint-entries",
         ],
         default="supervisor",
         help="agent mode (default: supervisor)",
@@ -2401,6 +2410,14 @@ def main() -> None:
             hybrid_weight=config.RAG_HYBRID_WEIGHT,
         )
         run_rag_refresh(store)
+    elif args.mode == "relint-entries":  # pragma: no cover
+        import config
+        from agents import ha_agent_advanced
+        from utils.knowledge.runbook_distiller import relint_runbook_entries
+
+        ha_agent_advanced.init_local_database()
+        n = relint_runbook_entries(config.DB_PATH)
+        print(f"Relint complete: {n} entries retired.")
     elif args.mode == "dashboard":
         from web.dashboard import run_dashboard
 

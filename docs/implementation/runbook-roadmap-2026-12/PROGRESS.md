@@ -9,14 +9,14 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 0/25 tasks done; current: T1: A1: Incident-level verification dedup [in_progress, stage verified]
-- **Sessions:** 10; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-18T16:33:10+00:00
+- **Progress:** 1/25 tasks done; current: T2: A2: Rule-quality lint in `_gate_item` [in_progress, stage verified]
+- **Sessions:** 11; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-18T20:44:02+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
-| T1 | A1: Incident-level verification dedup | in_progress | #1452 |  |  |
-| T2 | A2: Rule-quality lint in `_gate_item` | todo |  |  |  |
+| T1 | A1: Incident-level verification dedup | done | #1452 | [#1453](https://github.com/AndysWorth/pueo/pull/1453) | `a064ac879` |
+| T2 | A2: Rule-quality lint in `_gate_item` | in_progress | #1454 |  |  |
 | T3 | A3a: Entry IDs in injected learned chunk | todo |  |  |  |
 | T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | todo |  |  |  |
 | T5 | A4: Entry `ha_version` + 90-day decay | todo |  |  |  |
@@ -249,3 +249,30 @@ _Each implementation session appends a dated entry below._
 
 **Decisions:**
 - No code changes needed. The implementation from session 001 (commit `34531d9`) is correct and complete. The orcher INTERNALERROR was an environment issue (ulimit 256 → FD exhaustion), fixed in orcher itself via 6148fa9.
+
+### 2026-12-18 — Session 013: T2 A2 Rule-quality lint in `_gate_item`
+
+**Branch:** `feat/1454-t2-a2-rule-quality-lint-in-gate-item`
+
+**What was done:**
+- Extended `_NEGATIVE_SEARCH_RE` in `runbook_distiller.py` to also catch `returns no records`, `returns no results/matches`, and `returns nothing` — covers the absence-of-evidence pattern "when read_logs returns nothing, conclude not caused by…".
+- Added `"remember return"` to `_SELF_REFERENTIAL_PHRASES` so `_is_self_referential_rule` catches circular rules citing `remember` as evidence alongside the existing `query_knowledge` check.
+- Added two new checks to `_gate_item` after the existing `unknown_tool` check:
+  - `circular` — calls `_is_self_referential_rule(text)`; rejects rules that cite `query_knowledge` or `remember` as evidence.
+  - `no_observable` — rejects conclusions with zero snake_case identifiers (`_TOOL_TOKEN_RE.search(text) is None`), indicating no tool output or specific observable state was referenced.
+- Added `relint_runbook_entries(db_path: str) -> int` to `runbook_distiller.py` — applies the circular and negative_search checks (evidence-free) to all live entries, retiring those that fail. Handles missing table (pre-migration startup) gracefully by catching `sqlite3.OperationalError`.
+- Wired re-lint into `run_rag_refresh` as step 5.6 (runs at every RAG refresh, including at startup).
+- Added `--mode relint-entries` to `main.py` for one-shot CLI use.
+- Added 10 new tests: `TestGateItem` (circular × 2, absence-of-evidence × 2, no_observable × 2) and `TestRelintEntries` (circular retired, absence retired, good not retired, already-retired skipped).
+
+**Decisions:**
+- `no_observable` check NOT applied in `relint_runbook_entries` (evidence-free re-lint) — only circular + negative_search. Reason: existing procedure entries (106 rows) might not have snake_case identifiers; applying no_observable would risk retiring valid entries. The check prevents new bad entries from being written but is not safe to apply retroactively without reviewing each entry.
+- Placed circular check AFTER unknown_tool and BEFORE no_observable in `_gate_item`. Circular entries always have snake_case tool names (like `query_knowledge`), so they would pass no_observable — ordering ensures circular fires first with the correct rejection reason.
+- Used `sqlite3.OperationalError` catch in `relint_runbook_entries` to handle the case where `runbook_entries` doesn't exist yet (test DBs, pre-migration startup). Returns 0 silently.
+
+**Test results:**
+- black/flake8/mypy/bandit: all clean
+- pytest: 7610 passed, 95.57% coverage (above 90% gate)
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T2)
+
+**Next session (T3):** A3a: Entry IDs in injected learned chunk — prepend `entry_id: <id>` lines to items in `[LEARNED RUNBOOK]` / `[PROCEDURE NOTES]` chunks in `agent_loop.py`.
