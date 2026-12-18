@@ -652,6 +652,64 @@ def _migrate_v47(cursor: sqlite3.Cursor) -> None:
         )
 
 
+def _migrate_v48(cursor: sqlite3.Cursor) -> None:
+    # Mirrors ha_agent_advanced._migrate_v48 — keep both in sync.
+    existing_ru = {
+        row[1] for row in cursor.execute("PRAGMA table_info(runbook_usage)").fetchall()
+    }
+    if "incident_key" not in existing_ru:
+        cursor.execute("ALTER TABLE runbook_usage ADD COLUMN incident_key VARCHAR")
+    cursor.execute(
+        "UPDATE runbook_usage"
+        " SET incident_key ="
+        "   runbook_usage.signature || '|'"
+        "   || COALESCE((SELECT so.subject_key FROM session_outcomes so"
+        "       WHERE so.episode_id = runbook_usage.episode_id"
+        "         AND so.session_type != 'chat' LIMIT 1), '')"
+        "   || '|' || DATE(runbook_usage.created_at)"
+        " WHERE runbook_usage.episode_id IS NOT NULL"
+        "   AND runbook_usage.episode_id != ''"
+        "   AND EXISTS ("
+        "       SELECT 1 FROM session_outcomes so"
+        "       WHERE so.episode_id = runbook_usage.episode_id"
+        "         AND so.session_type != 'chat'"
+        "   )"
+    )
+    import config as _cfg  # noqa: PLC0415
+
+    min_s = _cfg.RUNBOOK_VALIDATE_MIN_SUCCESSES
+    validated = cursor.execute(
+        "SELECT id FROM agent_strategies WHERE runbook_state = 'validated'"
+    ).fetchall()
+    for (sid,) in validated:
+        sig_row = cursor.execute(
+            "SELECT signature FROM agent_strategies WHERE id = ?", (sid,)
+        ).fetchone()
+        if not sig_row:
+            continue
+        sig = sig_row[0] or ""
+        if sig.endswith(":*"):
+            prefix = sig[:-1]
+            incident_successes = cursor.execute(
+                "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+                " WHERE signature LIKE ? AND verification = 'success'"
+                "   AND incident_key IS NOT NULL",
+                (prefix + "%",),
+            ).fetchone()[0]
+        else:
+            incident_successes = cursor.execute(
+                "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+                " WHERE strategy_id = ? AND verification = 'success'"
+                "   AND incident_key IS NOT NULL",
+                (sid,),
+            ).fetchone()[0]
+        if incident_successes < min_s:
+            cursor.execute(
+                "UPDATE agent_strategies SET runbook_state = 'candidate' WHERE id = ?",
+                (sid,),
+            )
+
+
 _MIGRATIONS: list[tuple[int, object]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -700,6 +758,7 @@ _MIGRATIONS: list[tuple[int, object]] = [
     (45, _migrate_v45),
     (46, _migrate_v46),
     (47, _migrate_v47),
+    (48, _migrate_v48),
 ]
 
 

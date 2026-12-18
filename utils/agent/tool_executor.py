@@ -5917,6 +5917,26 @@ class ToolExecutor:
                         " VALUES (?, ?, ?, ?)",
                         (sid, episode_id or "", signature, "pending"),
                     )
+                # Compute incident_key for non-chat sessions so dedup counting works.
+                # incident_key = signature|subject_key|DATE(created_at).  Chat sessions
+                # (not in session_outcomes with session_type!='chat') keep NULL.
+                if episode_id:
+                    so_row = conn.execute(
+                        "SELECT subject_key FROM session_outcomes"
+                        " WHERE episode_id = ? AND session_type != 'chat' LIMIT 1",
+                        (episode_id,),
+                    ).fetchone()
+                    if so_row is not None:
+                        from datetime import date as _date
+
+                        incident_key = (
+                            f"{signature}|{so_row[0] or ''}|{_date.today().isoformat()}"
+                        )
+                        conn.execute(
+                            "UPDATE runbook_usage SET incident_key = ?"
+                            " WHERE episode_id = ? AND incident_key IS NULL",
+                            (incident_key, episode_id),
+                        )
                 conn.commit()
                 for sid in ids_to_write:
                     self._auto_validate_if_eligible(conn, sid, min_successes)
@@ -5991,29 +6011,35 @@ class ToolExecutor:
             return
 
         sig = row[1] or ""
-        # Count verified successes and failures only; pending/unverified rows don't count.
+        # Count verified successes and failures by distinct incident_key (deduped by
+        # signature+subject_key+day) so the repair-loop bug cannot inflate the signal.
+        # Rows with NULL incident_key are chat sessions or pre-V48 unlinked rows; excluded.
         if sig.endswith(":*"):
             # Family-pattern runbook: count across sibling signatures.
             prefix = sig[:-1]  # "update:addon:"
             success_count = conn.execute(
-                "SELECT COUNT(DISTINCT episode_id) FROM runbook_usage"
-                " WHERE signature LIKE ? AND verification = 'success' AND episode_id != ''",
+                "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+                " WHERE signature LIKE ? AND verification = 'success'"
+                "   AND incident_key IS NOT NULL",
                 (prefix + "%",),
             ).fetchone()[0]
             failure_count = conn.execute(
-                "SELECT COUNT(DISTINCT episode_id) FROM runbook_usage"
-                " WHERE signature LIKE ? AND verification = 'failure' AND episode_id != ''",
+                "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+                " WHERE signature LIKE ? AND verification = 'failure'"
+                "   AND incident_key IS NOT NULL",
                 (prefix + "%",),
             ).fetchone()[0]
         else:
             success_count = conn.execute(
-                "SELECT COUNT(DISTINCT episode_id) FROM runbook_usage"
-                " WHERE strategy_id = ? AND verification = 'success' AND episode_id != ''",
+                "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+                " WHERE strategy_id = ? AND verification = 'success'"
+                "   AND incident_key IS NOT NULL",
                 (strategy_id,),
             ).fetchone()[0]
             failure_count = conn.execute(
-                "SELECT COUNT(DISTINCT episode_id) FROM runbook_usage"
-                " WHERE strategy_id = ? AND verification = 'failure' AND episode_id != ''",
+                "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+                " WHERE strategy_id = ? AND verification = 'failure'"
+                "   AND incident_key IS NOT NULL",
                 (strategy_id,),
             ).fetchone()[0]
 

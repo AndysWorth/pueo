@@ -643,6 +643,77 @@ def _migrate_v47(cursor: sqlite3.Cursor) -> None:
         )
 
 
+def _migrate_v48(cursor: sqlite3.Cursor) -> None:
+    # Add incident_key to runbook_usage for deduplication by (signature, subject_key,
+    # DATE(created_at)).  Without this, the repair-loop bug (ADR T1) inflated the
+    # verification signal: 872 rows from 5-7 sensors over 5 days each counted as a
+    # separate success, wrongly auto-validating the repair:sensor:* runbook.
+    # Backfill via JOIN with session_outcomes; non-chat sessions without a matching
+    # session_outcomes row keep incident_key=NULL (excluded from counts).
+    # Demote any validated runbook whose incident-deduplicated success count falls
+    # below RUNBOOK_VALIDATE_MIN_SUCCESSES (default 3) back to candidate.
+    # Rollback: columns are additive; revert the commit and schema_version stays at 48.
+    existing_ru = {
+        row[1] for row in cursor.execute("PRAGMA table_info(runbook_usage)").fetchall()
+    }
+    if "incident_key" not in existing_ru:
+        cursor.execute("ALTER TABLE runbook_usage ADD COLUMN incident_key VARCHAR")
+    # Backfill: set incident_key for rows that have a matching non-chat session_outcomes
+    # row.  Chat sessions get NULL (they don't appear in session_outcomes with a
+    # session_type that is not 'chat').
+    cursor.execute(
+        "UPDATE runbook_usage"
+        " SET incident_key ="
+        "   runbook_usage.signature || '|'"
+        "   || COALESCE((SELECT so.subject_key FROM session_outcomes so"
+        "       WHERE so.episode_id = runbook_usage.episode_id"
+        "         AND so.session_type != 'chat' LIMIT 1), '')"
+        "   || '|' || DATE(runbook_usage.created_at)"
+        " WHERE runbook_usage.episode_id IS NOT NULL"
+        "   AND runbook_usage.episode_id != ''"
+        "   AND EXISTS ("
+        "       SELECT 1 FROM session_outcomes so"
+        "       WHERE so.episode_id = runbook_usage.episode_id"
+        "         AND so.session_type != 'chat'"
+        "   )"
+    )
+    # Demote over-validated runbooks: re-count with incident dedup and revert any
+    # validated runbook that no longer meets the threshold.
+    import config as _cfg  # noqa: PLC0415
+
+    min_s = _cfg.RUNBOOK_VALIDATE_MIN_SUCCESSES
+    validated = cursor.execute(
+        "SELECT id FROM agent_strategies WHERE runbook_state = 'validated'"
+    ).fetchall()
+    for (sid,) in validated:
+        sig_row = cursor.execute(
+            "SELECT signature FROM agent_strategies WHERE id = ?", (sid,)
+        ).fetchone()
+        if not sig_row:
+            continue
+        sig = sig_row[0] or ""
+        if sig.endswith(":*"):
+            prefix = sig[:-1]
+            incident_successes = cursor.execute(
+                "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+                " WHERE signature LIKE ? AND verification = 'success'"
+                "   AND incident_key IS NOT NULL",
+                (prefix + "%",),
+            ).fetchone()[0]
+        else:
+            incident_successes = cursor.execute(
+                "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+                " WHERE strategy_id = ? AND verification = 'success'"
+                "   AND incident_key IS NOT NULL",
+                (sid,),
+            ).fetchone()[0]
+        if incident_successes < min_s:
+            cursor.execute(
+                "UPDATE agent_strategies SET runbook_state = 'candidate' WHERE id = ?",
+                (sid,),
+            )
+
+
 _MIGRATIONS: list[tuple[int, object]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -691,6 +762,7 @@ _MIGRATIONS: list[tuple[int, object]] = [
     (45, _migrate_v45),
     (46, _migrate_v46),
     (47, _migrate_v47),
+    (48, _migrate_v48),
 ]
 
 
@@ -1182,24 +1254,28 @@ def _auto_validate_if_eligible_standalone(
     if sig.endswith(":*"):
         prefix = sig[:-1]  # "update:addon:"
         success_count = conn.execute(
-            "SELECT COUNT(DISTINCT episode_id) FROM runbook_usage"
-            " WHERE signature LIKE ? AND verification = 'success' AND episode_id != ''",
+            "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+            " WHERE signature LIKE ? AND verification = 'success'"
+            "   AND incident_key IS NOT NULL",
             (prefix + "%",),
         ).fetchone()[0]
         failure_count = conn.execute(
-            "SELECT COUNT(DISTINCT episode_id) FROM runbook_usage"
-            " WHERE signature LIKE ? AND verification = 'failure' AND episode_id != ''",
+            "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+            " WHERE signature LIKE ? AND verification = 'failure'"
+            "   AND incident_key IS NOT NULL",
             (prefix + "%",),
         ).fetchone()[0]
     else:
         success_count = conn.execute(
-            "SELECT COUNT(DISTINCT episode_id) FROM runbook_usage"
-            " WHERE strategy_id = ? AND verification = 'success' AND episode_id != ''",
+            "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+            " WHERE strategy_id = ? AND verification = 'success'"
+            "   AND incident_key IS NOT NULL",
             (strategy_id,),
         ).fetchone()[0]
         failure_count = conn.execute(
-            "SELECT COUNT(DISTINCT episode_id) FROM runbook_usage"
-            " WHERE strategy_id = ? AND verification = 'failure' AND episode_id != ''",
+            "SELECT COUNT(DISTINCT incident_key) FROM runbook_usage"
+            " WHERE strategy_id = ? AND verification = 'failure'"
+            "   AND incident_key IS NOT NULL",
             (strategy_id,),
         ).fetchone()[0]
 

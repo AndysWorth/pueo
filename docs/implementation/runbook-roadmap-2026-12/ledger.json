@@ -37,8 +37,8 @@
       ],
       "depends_on": [],
       "kind": "plan",
-      "status": "todo",
-      "issue": null,
+      "status": "done",
+      "issue": 1452,
       "pr_url": null,
       "merge_sha": null,
       "completed_at": null
