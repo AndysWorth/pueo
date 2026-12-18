@@ -1864,6 +1864,40 @@ class TestRecordEntryFailures:
         assert _session_created_at(db, "missing").startswith("20")
         assert _session_created_at(str(tmp_path / "nope" / "x.db"), "ep")
 
+    def test_entries_applied_blames_only_applied(self, tmp_path):
+        """When entry_ids is provided, only those entries get failure_count incremented."""
+        from utils.knowledge.runbook_distiller import _record_entry_failures
+
+        db = _make_db(tmp_path)
+        # id1: applied entry, id2: shown but not applied
+        with sqlite3.connect(db) as conn:
+            for eid, kind in (("id1", "decision_rule"), ("id2", "decision_rule")):
+                conn.execute(
+                    "INSERT INTO runbook_entries (id, signature, kind, text, episode_refs,"
+                    " success_count, failure_count, created_at, updated_at)"
+                    " VALUES (?, ?, ?, 'r', '[]', 1, 0, '2026-10-01T00:00:00Z',"
+                    " '2026-10-01T00:00:00Z')",
+                    (eid, _UPDATE_SIG, kind),
+                )
+            conn.commit()
+
+        _record_entry_failures(
+            db, _UPDATE_SIG, "2026-10-02T00:00:00Z", entry_ids=["id1"]
+        )
+        rows = {r["id"]: r for r in _entries(db)}
+        assert rows["id1"]["failure_count"] == 1, "applied entry should be blamed"
+        assert rows["id2"]["failure_count"] == 0, "shown-only entry must not be blamed"
+
+    def test_entries_applied_empty_falls_back_to_shown(self, tmp_path):
+        """When entry_ids is an empty list (not provided), all shown entries are blamed."""
+        from utils.knowledge.runbook_distiller import _record_entry_failures
+
+        db = _make_db(tmp_path)
+        self._seed_entry(db, "2026-10-01T00:00:00Z")
+        # None (default) falls back to shown-entries path
+        _record_entry_failures(db, _UPDATE_SIG, "2026-10-02T00:00:00Z")
+        assert _entries(db)[0]["failure_count"] == 1
+
 
 class TestRenderApproach:
     def _e(self, kind, text, s=1, f=0, at="2026-10-01"):

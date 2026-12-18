@@ -383,6 +383,15 @@ FINISH_REPAIR = ToolDefinition(
                 },
                 "required": ["rule", "why"],
             },
+            "entries_applied": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "IDs of runbook entries you actually applied (from the entry_id: prefix "
+                    "in the injected runbook). When present, failure blame goes only to "
+                    "these entries instead of all shown entries."
+                ),
+            },
         },
         "required": ["summary", "action_taken"],
     },
@@ -2296,6 +2305,15 @@ FINISH_REPAIR_ISSUE = ToolDefinition(
                 },
                 "required": ["rule", "why"],
             },
+            "entries_applied": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "IDs of runbook entries you actually applied (from the entry_id: prefix "
+                    "in the injected runbook). When present, failure blame goes only to "
+                    "these entries instead of all shown entries."
+                ),
+            },
         },
         "required": [
             "human_explanation",
@@ -2439,6 +2457,15 @@ FINISH_LOG_INVESTIGATION = ToolDefinition(
                 },
                 "required": ["rule", "why"],
             },
+            "entries_applied": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "IDs of runbook entries you actually applied (from the entry_id: prefix "
+                    "in the injected runbook). When present, failure blame goes only to "
+                    "these entries instead of all shown entries."
+                ),
+            },
         },
         "required": ["human_explanation", "recommended_action", "requires_hitl"],
     },
@@ -2501,6 +2528,15 @@ FINISH_SENSOR_STATS = ToolDefinition(
             "runbook_followed": {
                 "type": "string",
                 "description": "strategy_id ([id=…]) of the runbook you followed, or 'none'.",
+            },
+            "entries_applied": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "IDs of runbook entries you actually applied (from the entry_id: prefix "
+                    "in the injected runbook). When present, failure blame goes only to "
+                    "these entries instead of all shown entries."
+                ),
             },
         },
         "required": ["explanation", "root_cause", "options", "requires_hitl"],
@@ -3149,6 +3185,15 @@ FINISH_HOST_HEALTH = ToolDefinition(
                 },
                 "required": ["rule", "why"],
             },
+            "entries_applied": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "IDs of runbook entries you actually applied (from the entry_id: prefix "
+                    "in the injected runbook). When present, failure blame goes only to "
+                    "these entries instead of all shown entries."
+                ),
+            },
         },
         "required": ["summary", "root_cause", "outcome", "recommended_actions"],
     },
@@ -3240,6 +3285,15 @@ FINISH_DEVICE_AVAILABILITY = ToolDefinition(
                     },
                 },
                 "required": ["rule", "why"],
+            },
+            "entries_applied": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "IDs of runbook entries you actually applied (from the entry_id: prefix "
+                    "in the injected runbook). When present, failure blame goes only to "
+                    "these entries instead of all shown entries."
+                ),
             },
         },
         "required": ["summary", "root_cause", "outcome", "recommended_actions"],

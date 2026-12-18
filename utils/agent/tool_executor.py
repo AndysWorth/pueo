@@ -900,6 +900,9 @@ class ToolExecutor:
         self._pre_injected_chunk_ids: set[str] = set()
         # Declared by the model in a finish_* terminal tool call (strategy_id or "none")
         self._declared_runbook_id: Optional[str] = None
+        # Entry IDs the model declared it applied, from entries_applied in a finish_* call.
+        # In-flight only: used for precise failure blame, not persisted to session_outcomes.
+        self._entries_applied: Optional[list[str]] = None
         # Episode ID for the current AgentLoop run (set via set_episode_id before each run)
         self._episode_id: str = ""
         # Session signature (set via set_signature before each run; stamped on memory rows)
@@ -946,6 +949,7 @@ class ToolExecutor:
         self._injected_strategy_ids = set()
         self._pre_injected_chunk_ids = set()
         self._declared_runbook_id = None
+        self._entries_applied = None
         self._episode_id = ""
         self._session_signature = ""
         self._subject_key = ""
@@ -5864,10 +5868,13 @@ class ToolExecutor:
         )
 
     def _capture_declared_runbook(self, args: dict) -> None:
-        """Store the runbook_followed value from a terminal tool call."""
+        """Store runbook_followed and entries_applied from a terminal tool call."""
         val = args.get("runbook_followed")
         if val and isinstance(val, str):
             self._declared_runbook_id = val.strip() or None
+        ea = args.get("entries_applied")
+        if isinstance(ea, list) and ea:
+            self._entries_applied = [str(x) for x in ea if x]
 
     def record_runbook_usage(
         self,

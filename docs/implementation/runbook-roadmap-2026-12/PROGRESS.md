@@ -298,3 +298,29 @@ _Each implementation session appends a dated entry below._
 - 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T3)
 
 **Next session (T4):** A3b: `entries_applied` on `finish_*` tools; precise failure blame to applied entries (check token ceiling before adding optional schema fields).
+
+### 2026-12-18 — Session 015: T4 A3b entries_applied on finish_* tools
+
+**Branch:** `feat/1458-t4-a3b-entries-applied-on-finish-tools-p`
+
+**What was done:**
+- Added optional `entries_applied: list[str]` parameter to 6 finish tools: `FINISH_REPAIR`, `FINISH_REPAIR_ISSUE`, `FINISH_LOG_INVESTIGATION`, `FINISH_SENSOR_STATS`, `FINISH_HOST_HEALTH`, `FINISH_DEVICE_AVAILABILITY` in `tool_registry.py`. Token count: HA registry 9459/10900 (1441 headroom), well within ceiling.
+- Added `entries_applied: Optional[list[str]] = None` parameter to `distill_and_persist` and `_distill_verified` in `runbook_distiller.py`. Threaded through from `distill_and_persist` → `_distill_verified` → `_record_entry_failures`.
+- Modified `_record_entry_failures` to accept `entry_ids: Optional[list[str]] = None`. When provided, uses `WHERE id IN (...)` instead of `WHERE signature = ? AND created_at <= ?` to target only the applied entries. The retirement sweep (failure_count >= success_count + 1) still checks all live entries for the signature.
+- Added `self._entries_applied: Optional[list[str]] = None` to `ToolExecutor.__init__` and `reset()`. Extended `_capture_declared_runbook` to also capture `entries_applied` from terminal tool args.
+- In `agent_loop.py`, snapshot `_entries_applied` from the executor before the `_run_gap` closure, then pass it to `distill_and_persist`. The snapshot pattern matches how other executor state is captured for the gap closure.
+- Added 2 new tests in `TestRecordEntryFailures`: `test_entries_applied_blames_only_applied` (id1 blamed, id2 untouched) and `test_entries_applied_empty_falls_back_to_shown` (None falls back to all shown entries).
+
+**Decisions:**
+- `entries_applied` is in-flight only (per task spec): captured from the finish tool call, passed through the gap closure, consumed in `_record_entry_failures`. Not persisted to `session_outcomes` — no migration needed.
+- Added to 6 finish tools rather than just `finish_repair`: `finish_host_health`, `finish_device_availability`, `finish_repair_issue`, `finish_sensor_stats`, `finish_log_investigation` are all repair/investigation terminals that go through `distill_and_persist` on failure, so they all benefit from precise blame.
+- Did not add `entries_applied` to `finish_chat`, `finish_investigation` (generic), `finish_update_analysis`, `finish_bc_assessment`, `finish_setup_plan` — those don't run through the entry-failure path in meaningful failure scenarios.
+- Kept `kind IN ('decision_rule', 'pitfall')` filter even when `entry_ids` is provided, maintaining consistency with the original behavior that only blames verdict entries.
+
+**Test results:**
+- black/flake8/mypy/bandit: all clean
+- pytest: 7617 passed, 95.57% coverage (above 90% gate)
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T4)
+- `test_registry_schema_token_budget` passes: HA 9459/10900, chat 10514/12300, update 3648/4700
+
+**Next session (T5):** A4: Entry `ha_version` + 90-day decay — adds `ha_version VARCHAR` column to `runbook_entries` via migration V-next in both migration files, records HA version at distillation time, adds 90-day decay step at rag-refresh step 9.

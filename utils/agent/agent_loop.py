@@ -1706,6 +1706,7 @@ class AgentLoop:
                 _steps_snap = list(steps)
                 _outcome = outcome
                 _stub = dict(episode_stub) if episode_stub else None
+                _entries_applied = getattr(self._executor, "_entries_applied", None)
 
                 async def _run_gap() -> None:
                     from utils.knowledge.runbook_distiller import distill_and_persist
@@ -1722,6 +1723,7 @@ class AgentLoop:
                         initial_context=_initial_ctx,
                         episode_stub=_stub,
                         llm_client=_llm,
+                        entries_applied=_entries_applied,
                     )
 
                 submitted = await queue.submit(
