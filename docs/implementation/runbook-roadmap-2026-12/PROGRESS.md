@@ -9,13 +9,13 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 0/25 tasks done; current: T1: A1: Incident-level verification dedup [todo, stage pending]
-- **Sessions:** 0; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-17T23:04:22+00:00
+- **Progress:** 0/25 tasks done; current: T1: A1: Incident-level verification dedup [in_progress, stage verified]
+- **Sessions:** 10; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-18T16:33:10+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
-| T1 | A1: Incident-level verification dedup | todo |  |  |  |
+| T1 | A1: Incident-level verification dedup | in_progress | #1452 |  |  |
 | T2 | A2: Rule-quality lint in `_gate_item` | todo |  |  |  |
 | T3 | A3a: Entry IDs in injected learned chunk | todo |  |  |  |
 | T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | todo |  |  |  |
@@ -40,6 +40,9 @@ _Maintained by orcher — do not edit this block by hand._
 | T23 | E4-impl: Deterministic collector dispatch from `evidence:` front matter | todo |  |  |  |
 | T24 | F1: Structured `decisions:` tables in top-10 seeds + eval matrix | todo |  |  |  |
 | T25 | F2: Gap → seed authoring workflow in pueo-kb CONTRIBUTING | todo |  |  |  |
+
+### Human decisions (binding)
+- [2026-12-18T16:12:49+00:00] Earlier verify failures were open-file exhaustion (soft ulimit 256) in orcher's own environment, not transient; fixed in orcher 6148fa9 by raising the limit at startup. T1 code at 34531d9 is unchanged.
 <!-- orcher:status:end -->
 
 ## Session handoffs
