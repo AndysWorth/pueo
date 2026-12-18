@@ -987,6 +987,7 @@ async def distill_and_persist(
     seed_text: str = "",
     subject_key: str = "",
     deviated_from_runbook: Optional[dict] = None,
+    entries_applied: Optional[list[str]] = None,
 ) -> None:
     """Orchestrate post-session distillation.
 
@@ -1064,6 +1065,7 @@ async def distill_and_persist(
             seed_text=seed_text,
             subject_key=subject_key,
             deviated_from_runbook=deviated_from_runbook,
+            entries_applied=entries_applied,
         )
     finally:
         # Every terminal path — entries written, nothing new, LLM or write
@@ -1089,6 +1091,7 @@ async def _distill_verified(
     seed_text: str,
     subject_key: str = "",
     deviated_from_runbook: Optional[dict] = None,
+    entries_applied: Optional[list[str]] = None,
 ) -> None:
     """LLM distillation of a verified session (ADR 051).
 
@@ -1110,7 +1113,11 @@ async def _distill_verified(
         shown_before = await asyncio.to_thread(_session_created_at, db_path, episode_id)
         try:
             retired = await asyncio.to_thread(
-                _record_entry_failures, db_path, signature, shown_before
+                _record_entry_failures,
+                db_path,
+                signature,
+                shown_before,
+                entries_applied,
             )
         except sqlite3.Error as exc:
             log.warning(
@@ -2058,21 +2065,37 @@ def _session_created_at(db_path: str, episode_id: str) -> str:
     return _now_iso()
 
 
-def _record_entry_failures(db_path: str, signature: str, shown_before: str) -> int:
+def _record_entry_failures(
+    db_path: str,
+    signature: str,
+    shown_before: str,
+    entry_ids: Optional[list[str]] = None,
+) -> int:
     """Count a failed verification against the verdict entries the session saw.
 
     Entries created at or before *shown_before* (the session's start) were in
-    its pre-injected runbook.  An entry is retired once its failures reach its
-    successes plus one.  Returns the number of entries retired.  Synchronous.
+    its pre-injected runbook.  When *entry_ids* is provided only those entries
+    have their failure_count incremented; all other shown entries are left
+    unchanged.  An entry is retired once its failures reach its successes plus
+    one.  Returns the number of entries retired.  Synchronous.
     """
     now = _now_iso()
     with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            "UPDATE runbook_entries SET failure_count = failure_count + 1,"
-            " updated_at = ? WHERE signature = ? AND kind IN (?, ?)"
-            " AND retired_at IS NULL AND created_at <= ?",
-            (now, signature, *_VERDICT_KINDS, shown_before),
-        )
+        if entry_ids:
+            placeholders = ",".join("?" * len(entry_ids))
+            conn.execute(
+                f"UPDATE runbook_entries SET failure_count = failure_count + 1,"  # nosec B608
+                f" updated_at = ? WHERE id IN ({placeholders})"
+                f" AND kind IN (?, ?) AND retired_at IS NULL",
+                (now, *entry_ids, *_VERDICT_KINDS),
+            )
+        else:
+            conn.execute(
+                "UPDATE runbook_entries SET failure_count = failure_count + 1,"
+                " updated_at = ? WHERE signature = ? AND kind IN (?, ?)"
+                " AND retired_at IS NULL AND created_at <= ?",
+                (now, signature, *_VERDICT_KINDS, shown_before),
+            )
         cur = conn.execute(
             "UPDATE runbook_entries SET retired_at = ?, updated_at = ?"
             " WHERE signature = ? AND retired_at IS NULL"
