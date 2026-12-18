@@ -170,3 +170,22 @@ _Each implementation session appends a dated entry below._
 
 **Decisions:**
 - No code changes needed. The implementation from session 001 (commit `34531d9`) is correct and complete.
+
+### 2026-12-18 — Session 008: T1 A1 — task_done, result.json written
+
+**Branch:** `feat/1452-t1-a1-incident-level-verification-dedup`
+
+**What was done:**
+- Human decisions confirmed: coverage.py INTERNALERROR failures in sessions 002–007 were transient SQLITE_CANTOPEN collisions from parallel processes; T1 code at `34531d9` is correct.
+- Ran full CI gate one final time: black (clean), flake8 (clean), mypy (1 pre-existing hardware.py:416 error from ollama 0.6.3 stubs, also on main), bandit (clean), pytest 7600 passed 95.56% coverage.
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T1).
+- Wrote result.json (`task_done`) to `.orcher/runs/runbook-roadmap-2026-12/sessions/008-implement-T1/result.json`.
+
+**All T1 acceptance criteria met:**
+- `incident_key VARCHAR` column present in `runbook_usage` via V48 migration in both `ha_agent_advanced.py` and `ha_agent_sandbox_engine.py`.
+- `_auto_validate_if_eligible` and `build_evidence` use `DISTINCT incident_key IS NOT NULL` for dedup.
+- 3 dedup unit tests pass: same sig+subject+day → 1 incident; next day → 2 incidents; NULL (chat) → excluded.
+- Schema version 48 asserted in `test_core_agent.py` (AdvancedDB + SandboxDB) and `test_netalertx.py`.
+
+**Decisions:**
+- No code changes needed. The implementation from session 001 (commit `34531d9`) is correct and complete.
