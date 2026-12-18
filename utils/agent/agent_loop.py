@@ -343,7 +343,7 @@ def _fetch_signature_chunks(db_path: str, signature: str) -> "list[Any]":
     if learned_entries:
         from utils.core.context import truncate_to_budget
 
-        approach = _render_approach(learned_entries)
+        approach = _render_approach(learned_entries, include_ids=True)
         main_approach, proc_notes = _split_procedure_notes(approach)
         if main_approach.strip():
             text = truncate_to_budget(

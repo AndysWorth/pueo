@@ -2083,11 +2083,12 @@ def _record_entry_failures(db_path: str, signature: str, shown_before: str) -> i
         return cur.rowcount
 
 
-def _render_approach(entries: list[dict]) -> str:
+def _render_approach(entries: list[dict], include_ids: bool = False) -> str:
     """Render live entries as runbook sections, best-supported first.  Pure.
 
     ``## Procedure notes`` comes last so ``_split_procedure_notes`` separates it.
-    Empty sections are omitted.
+    Empty sections are omitted.  When *include_ids* is True each bullet is prefixed
+    with ``entry_id: <id> `` so the caller can trace which entries were applied.
     """
     sections = []
     for kind, header, cap in (
@@ -2100,7 +2101,13 @@ def _render_approach(entries: list[dict]) -> str:
             key=lambda e: (e["failure_count"] - e["success_count"], e["created_at"]),
         )[:cap]
         if items:
-            sections.append(header + "\n" + "\n".join(f"- {e['text']}" for e in items))
+            if include_ids:
+                lines = "\n".join(
+                    f"- entry_id: {e.get('id', '')} {e['text']}" for e in items
+                )
+            else:
+                lines = "\n".join(f"- {e['text']}" for e in items)
+            sections.append(header + "\n" + lines)
     return "\n\n".join(sections)
 
 

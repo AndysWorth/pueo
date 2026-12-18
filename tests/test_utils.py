@@ -8444,6 +8444,54 @@ class TestFetchSignatureChunks:
         chunks = _fetch_signature_chunks(db, "repair:hacs:restart_required")
         assert chunks == []
 
+    def test_learned_chunk_contains_entry_ids(self, tmp_path, monkeypatch):
+        """Learned runbook chunks injected via _fetch_signature_chunks include entry_id: lines."""
+        import sqlite3
+
+        from utils.agent.agent_loop import _fetch_signature_chunks
+
+        db = self._init_db(tmp_path, monkeypatch)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text,"
+                " episode_refs, success_count, failure_count, created_at, updated_at)"
+                " VALUES ('entry-abc', 'repair:hacs:restart_required', 'decision_rule',"
+                " 'try reloading the integration', '[]', 2, 0,"
+                " datetime('now'), datetime('now'))"
+            )
+
+        chunks = _fetch_signature_chunks(db, "repair:hacs:restart_required")
+        learned = [
+            c
+            for c in chunks
+            if c.chunk_id == "live_entries:repair:hacs:restart_required"
+        ]
+        assert len(learned) == 1
+        assert "entry_id: entry-abc" in learned[0].text
+
+    def test_learned_proc_chunk_contains_entry_ids(self, tmp_path, monkeypatch):
+        """Procedure-notes chunk also carries entry_id: lines."""
+        import sqlite3
+
+        from utils.agent.agent_loop import _fetch_signature_chunks
+
+        db = self._init_db(tmp_path, monkeypatch)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text,"
+                " episode_refs, success_count, failure_count, created_at, updated_at)"
+                " VALUES ('proc-xyz', 'repair:hacs:restart_required', 'procedure',"
+                " 'check the config entry status', '[]', 1, 0,"
+                " datetime('now'), datetime('now'))"
+            )
+
+        chunks = _fetch_signature_chunks(db, "repair:hacs:restart_required")
+        proc = [
+            c for c in chunks if c.chunk_id == "live_proc:repair:hacs:restart_required"
+        ]
+        assert len(proc) == 1
+        assert "entry_id: proc-xyz" in proc[0].text
+
 
 class TestFetchMemoryChunks:
     """_fetch_memory_chunks returns matching [INSTANCE FACT] chunks from agent_memory."""

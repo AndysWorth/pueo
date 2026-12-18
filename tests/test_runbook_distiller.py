@@ -1897,6 +1897,28 @@ class TestRenderApproach:
         assert out == "## Procedure notes\n- note"
         assert _render_approach([]) == ""
 
+    def test_include_ids_prepends_entry_id(self):
+        from utils.knowledge.runbook_distiller import _render_approach
+
+        entry = {**self._e("decision_rule", "do the thing"), "id": "abc-123"}
+        out = _render_approach([entry], include_ids=True)
+        assert "entry_id: abc-123 do the thing" in out
+
+    def test_include_ids_procedure_notes(self):
+        from utils.knowledge.runbook_distiller import _render_approach
+
+        entry = {**self._e("procedure", "step one"), "id": "proc-99"}
+        out = _render_approach([entry], include_ids=True)
+        assert "entry_id: proc-99 step one" in out
+
+    def test_include_ids_false_no_entry_id(self):
+        from utils.knowledge.runbook_distiller import _render_approach
+
+        entry = {**self._e("decision_rule", "do the thing"), "id": "abc-123"}
+        out = _render_approach([entry], include_ids=False)
+        assert "entry_id:" not in out
+        assert "- do the thing" in out
+
 
 class TestRenderLearnedRunbook:
     def test_insert_update_keeps_state_and_signature(self, tmp_path):
