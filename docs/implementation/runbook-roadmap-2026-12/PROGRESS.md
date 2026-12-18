@@ -9,14 +9,14 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 0/25 tasks done; current: T1: A1: Incident-level verification dedup [in_progress, stage verified]
-- **Sessions:** 10; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-18T16:33:10+00:00
+- **Progress:** 1/25 tasks done; current: T2: A2: Rule-quality lint in `_gate_item` [in_progress, stage verified]
+- **Sessions:** 11; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-18T20:44:02+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
-| T1 | A1: Incident-level verification dedup | in_progress | #1452 |  |  |
-| T2 | A2: Rule-quality lint in `_gate_item` | todo |  |  |  |
+| T1 | A1: Incident-level verification dedup | done | #1452 | [#1453](https://github.com/AndysWorth/pueo/pull/1453) | `a064ac879` |
+| T2 | A2: Rule-quality lint in `_gate_item` | in_progress | #1454 |  |  |
 | T3 | A3a: Entry IDs in injected learned chunk | todo |  |  |  |
 | T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | todo |  |  |  |
 | T5 | A4: Entry `ha_version` + 90-day decay | todo |  |  |  |
