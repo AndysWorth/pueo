@@ -9,15 +9,15 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 1/25 tasks done; current: T2: A2: Rule-quality lint in `_gate_item` [in_progress, stage verified]
-- **Sessions:** 11; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-18T20:44:02+00:00
+- **Progress:** 2/25 tasks done; current: T3: A3a: Entry IDs in injected learned chunk [in_progress, stage verified]
+- **Sessions:** 12; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-18T20:56:55+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
 | T1 | A1: Incident-level verification dedup | done | #1452 | [#1453](https://github.com/AndysWorth/pueo/pull/1453) | `a064ac879` |
-| T2 | A2: Rule-quality lint in `_gate_item` | in_progress | #1454 |  |  |
-| T3 | A3a: Entry IDs in injected learned chunk | todo |  |  |  |
+| T2 | A2: Rule-quality lint in `_gate_item` | done | #1454 | [#1455](https://github.com/AndysWorth/pueo/pull/1455) | `d0b602ab5` |
+| T3 | A3a: Entry IDs in injected learned chunk | in_progress | #1456 |  |  |
 | T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | todo |  |  |  |
 | T5 | A4: Entry `ha_version` + 90-day decay | todo |  |  |  |
 | T6 | A5: Export `registered_tools.json` from Pueo CI | todo |  |  |  |
@@ -276,3 +276,25 @@ _Each implementation session appends a dated entry below._
 - 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T2)
 
 **Next session (T3):** A3a: Entry IDs in injected learned chunk — prepend `entry_id: <id>` lines to items in `[LEARNED RUNBOOK]` / `[PROCEDURE NOTES]` chunks in `agent_loop.py`.
+
+### 2026-12-18 — Session 014: T3 A3a Entry IDs in injected learned chunk
+
+**Branch:** `feat/1456-t3-a3a-entry-ids-in-injected-learned-chu`
+
+**What was done:**
+- Added `include_ids: bool = False` parameter to `_render_approach` in `utils/knowledge/runbook_distiller.py`. When `True`, each bullet is formatted as `- entry_id: <id> <text>` instead of `- <text>`.
+- In `_fetch_signature_chunks` in `utils/agent/agent_loop.py`, changed the call to `_render_approach(learned_entries, include_ids=True)` so both the main-body learned chunk and the procedure-notes learned chunk carry `entry_id:` prefixes on every item.
+- No schema change: `entry_id` is sourced from the existing `id` column of `runbook_entries` rows already loaded by `_load_entries_for_session`. The `render_learned_runbook` path (which writes to `agent_strategies.approach`) uses the default `include_ids=False`, keeping stored approaches clean.
+- Added 5 new tests: 3 in `TestRenderApproach` (`include_ids=True` with decision_rule, with procedure, and `False` baseline) and 2 in `TestFetchSignatureChunks` (learned main-body chunk and proc-notes chunk both contain `entry_id: <uuid>`).
+
+**Decisions:**
+- Used `include_ids=False` as the default so callers that don't need IDs (render_learned_runbook, any future callers) are unaffected.
+- Used `e.get('id', '')` to handle dicts without an `id` key gracefully — older callers of `_render_approach` in tests that don't supply `id` still work.
+- Kept IDs only in the injection path (`_fetch_signature_chunks`), not in the stored `agent_strategies.approach`. Stored approaches are human-readable; IDs in them would rot as entries are retired/added. The injection path re-reads live entries each time, so IDs are always current.
+
+**Test results:**
+- black/flake8/mypy/bandit: all clean
+- pytest: 7615 passed, 95.57% coverage (above 90% gate)
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T3)
+
+**Next session (T4):** A3b: `entries_applied` on `finish_*` tools; precise failure blame to applied entries (check token ceiling before adding optional schema fields).
