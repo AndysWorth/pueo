@@ -2084,7 +2084,7 @@ def _record_entry_failures(
         if entry_ids:
             placeholders = ",".join("?" * len(entry_ids))
             conn.execute(
-                f"UPDATE runbook_entries SET failure_count = failure_count + 1,"
+                f"UPDATE runbook_entries SET failure_count = failure_count + 1,"  # nosec B608
                 f" updated_at = ? WHERE id IN ({placeholders})"
                 f" AND kind IN (?, ?) AND retired_at IS NULL",
                 (now, *entry_ids, *_VERDICT_KINDS),
