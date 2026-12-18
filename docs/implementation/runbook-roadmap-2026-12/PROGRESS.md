@@ -227,3 +227,22 @@ _Each implementation session appends a dated entry below._
 
 **Decisions:**
 - No code changes needed. The implementation from session 001 (commit `34531d9`) is correct and complete.
+
+### 2026-12-18 — Session 011: T1 A1 — final CI confirmation after orcher ulimit fix
+
+**Branch:** `feat/1452-t1-a1-incident-level-verification-dedup`
+
+**What was done:**
+- Investigated the orcher INTERNALERROR (`sqlite3.OperationalError: unable to open database file` from coverage.py during `cov.save()`). Root cause confirmed: orcher's soft ulimit 256 caused file-descriptor exhaustion during the test suite — SQLite opens failed at ~80% through the run, causing all remaining tests to error; at the end, coverage.py also ran out of FDs when saving. The conftest.py `_guarded_sqlite_connect` appeared in the traceback but was not the cause — `_real_sqlite_connect` itself raised due to FD exhaustion.
+- Human decision (binding): fix was applied in orcher 6148fa9 (raises the FD limit at startup). T1 code at `34531d9` is unchanged. No FD leaks in T1: `record_runbook_usage` uses `with sqlite3.connect(...)` context manager.
+- Cleaned stale `.coverage` file from previous run. Ran full CI gate cleanly (orcher's exact command): black (clean), flake8 (clean), mypy (1 pre-existing hardware.py:416 error from ollama 0.6.3 stubs, also on main), bandit (clean), pytest 7600 passed 95.56% coverage. No INTERNALERROR.
+- Wrote result.json (`task_done`) to `.orcher/runs/runbook-roadmap-2026-12/sessions/011-implement-T1/result.json`.
+
+**All T1 acceptance criteria met:**
+- `incident_key VARCHAR` column present in `runbook_usage` via V48 migration in both `ha_agent_advanced.py` and `ha_agent_sandbox_engine.py`.
+- `_auto_validate_if_eligible` and `build_evidence` use `DISTINCT incident_key IS NOT NULL` for dedup.
+- 3 dedup unit tests pass: same sig+subject+day → 1 incident; next day → 2 incidents; NULL (chat) → excluded.
+- Schema version 48 asserted in `test_core_agent.py` (AdvancedDB + SandboxDB) and `test_netalertx.py`.
+
+**Decisions:**
+- No code changes needed. The implementation from session 001 (commit `34531d9`) is correct and complete. The orcher INTERNALERROR was an environment issue (ulimit 256 → FD exhaustion), fixed in orcher itself via 6148fa9.
