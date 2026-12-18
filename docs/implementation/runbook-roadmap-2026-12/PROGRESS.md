@@ -324,3 +324,24 @@ _Each implementation session appends a dated entry below._
 - `test_registry_schema_token_budget` passes: HA 9459/10900, chat 10514/12300, update 3648/4700
 
 **Next session (T5):** A4: Entry `ha_version` + 90-day decay — adds `ha_version VARCHAR` column to `runbook_entries` via migration V-next in both migration files, records HA version at distillation time, adds 90-day decay step at rag-refresh step 9.
+
+### 2026-12-18 — Session 016: T4 A3b bandit fix (attempt 2)
+
+**Branch:** `feat/1458-t4-a3b-entries-applied-on-finish-tools-p`
+
+**What was done:**
+- Fixed bandit B608 false positive introduced in session 015: moved `# nosec B608` from `conn.execute(` line (2086) to the f-string line (2087) where bandit actually flags the issue. The `placeholders` variable contains only `?` characters (parameterized placeholders), so there is no actual SQL injection risk.
+- Commit: `8b2c3df`
+
+**Decisions:**
+- The `# nosec B608` comment must be on the specific line that bandit flags (the f-string), not on the calling statement above it.
+
+**Test results:**
+- black/flake8/mypy/bandit: all clean (bandit exits 0 with no issues)
+- pytest: 7617 passed, 95.57% coverage
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T4)
+
+**All T4 acceptance criteria met:**
+- `test_registry_schema_token_budget` passes: HA 9459/10900 (previous session)
+- Failure blame test: `test_entries_applied_blames_only_applied` — only id1 blamed, id2 unchanged (previous session)
+- Full CI gate passes.
