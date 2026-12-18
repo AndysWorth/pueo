@@ -1636,6 +1636,149 @@ class TestGateItem:
         text = "mosquitto 7.1.3 notes configuration.yaml uses keep_days"
         assert self._gate(text, wildcard=False) is None
 
+    def test_circular_query_knowledge_rejected(self):
+        text = (
+            "when query_knowledge returns past successes conclude the sensor is benign"
+        )
+        evidence = self.EVIDENCE + "\nquery_knowledge returns past successes for sensor"
+        assert self._gate(text, evidence=evidence) == "circular"
+
+    def test_circular_remember_rejected(self):
+        text = "when remember returns that the device is known conclude it is benign"
+        evidence = self.EVIDENCE + "\nremember returns known device conclusion benign"
+        assert self._gate(text, evidence=evidence) == "circular"
+
+    def test_absence_of_evidence_returns_nothing(self):
+        # absence-of-evidence: "returns nothing" pattern (the known bad entry shape)
+        text = "when read_logs returns nothing conclude not caused by configuration"
+        evidence = self.EVIDENCE + "\nread_logs returns nothing for configuration"
+        assert self._gate(text, evidence=evidence) == "negative_search"
+
+    def test_absence_of_evidence_returns_no_records(self):
+        # absence-of-evidence: "returns no records" pattern
+        text = "get_entity_history returns no records conclude entity is unavailable temporarily"
+        evidence = self.EVIDENCE + "\nget_entity_history returns no records for entity"
+        assert self._gate(text, evidence=evidence) == "negative_search"
+
+    def test_no_observable_rejected(self):
+        # conclusion that cites no snake_case identifier (no tool output or observable state)
+        text = "when recorder runs check configuration to ensure correct setup"
+        evidence = (
+            "check_config_against_breaking_change({})\n"
+            "recorder runs check configuration ensure correct setup"
+        )
+        assert self._gate(text, evidence=evidence) == "no_observable"
+
+    def test_no_observable_passes_with_snake_case(self):
+        # an entry with a snake_case identifier (like a config key) has an observable
+        assert self._gate(_RULE) is None  # _RULE contains "keep_days"
+
+
+class TestRelintEntries:
+    def test_circular_entry_retired(self, tmp_path):
+        from utils.knowledge.runbook_distiller import relint_runbook_entries
+
+        db = _make_db(tmp_path)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
+                " episode_refs, success_count, failure_count, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, NULL, '[]', 1, 0, '2026-01-01T00:00:00Z',"
+                " '2026-01-01T00:00:00Z')",
+                (
+                    "circular-id",
+                    "repair:sensor:*",
+                    "decision_rule",
+                    "when query_knowledge returns past successes conclude sensor benign",
+                ),
+            )
+            conn.commit()
+
+        retired = relint_runbook_entries(db)
+        assert retired == 1
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT retired_at FROM runbook_entries WHERE id = 'circular-id'"
+            ).fetchone()
+        assert row[0] is not None
+
+    def test_absence_of_evidence_entry_retired(self, tmp_path):
+        from utils.knowledge.runbook_distiller import relint_runbook_entries
+
+        db = _make_db(tmp_path)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
+                " episode_refs, success_count, failure_count, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, NULL, '[]', 1, 0, '2026-01-01T00:00:00Z',"
+                " '2026-01-01T00:00:00Z')",
+                (
+                    "absence-id",
+                    "repair:sensor:*",
+                    "decision_rule",
+                    "when read_logs returns nothing conclude not caused by configuration",
+                ),
+            )
+            conn.commit()
+
+        retired = relint_runbook_entries(db)
+        assert retired == 1
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT retired_at FROM runbook_entries WHERE id = 'absence-id'"
+            ).fetchone()
+        assert row[0] is not None
+
+    def test_good_entry_not_retired(self, tmp_path):
+        from utils.knowledge.runbook_distiller import relint_runbook_entries
+
+        db = _make_db(tmp_path)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
+                " episode_refs, success_count, failure_count, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, NULL, '[]', 1, 0, '2026-01-01T00:00:00Z',"
+                " '2026-01-01T00:00:00Z')",
+                (
+                    "good-id",
+                    "update:core:ha",
+                    "decision_rule",
+                    _RULE,
+                ),
+            )
+            conn.commit()
+
+        retired = relint_runbook_entries(db)
+        assert retired == 0
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT retired_at FROM runbook_entries WHERE id = 'good-id'"
+            ).fetchone()
+        assert row[0] is None
+
+    def test_already_retired_entry_skipped(self, tmp_path):
+        from utils.knowledge.runbook_distiller import relint_runbook_entries
+
+        db = _make_db(tmp_path)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
+                " episode_refs, success_count, failure_count, created_at, updated_at,"
+                " retired_at)"
+                " VALUES (?, ?, ?, ?, NULL, '[]', 1, 0, '2026-01-01T00:00:00Z',"
+                " '2026-01-01T00:00:00Z', '2026-06-01T00:00:00Z')",
+                (
+                    "already-retired",
+                    "repair:sensor:*",
+                    "decision_rule",
+                    "when query_knowledge returns past successes conclude sensor benign",
+                ),
+            )
+            conn.commit()
+
+        retired = relint_runbook_entries(db)
+        assert retired == 0
+
 
 class TestWriteEntries:
     def test_insert_then_reinforce_then_unchanged(self, tmp_path):

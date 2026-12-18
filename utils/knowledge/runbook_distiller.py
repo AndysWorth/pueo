@@ -1438,9 +1438,12 @@ _OVERLAP_THRESHOLD = 0.6
 _RENDER_MAX_PER_KIND = 8
 _VERSION_RE = re.compile(r"\b\d+\.\d+(?:\.\d+)?\b")
 # Facts that only report absence of results add no actionable knowledge.
+# Also catches "returns no records" / "returns nothing" (absence-of-evidence rules).
 _NEGATIVE_SEARCH_RE = re.compile(
     r"returned no (?:matches|results)|not found in (?:logs|results|output)"
-    r"|no results (?:found|returned)",
+    r"|no results (?:found|returned)"
+    r"|returns no (?:records|results|matches)"
+    r"|returns nothing\b",
     re.I,
 )
 # HA/OS/Supervisor version facts are already in the environment profile; don't record them.
@@ -1571,6 +1574,7 @@ _SELF_REFERENTIAL_PHRASES = frozenset(
         "verified as failure",
         "already verified",
         "query_knowledge return",  # "query_knowledge returns past ..."
+        "remember return",  # "when remember returns a known fact, conclude…"
     }
 )
 
@@ -1650,11 +1654,60 @@ def _gate_item(
         return "ha_version_fact"
     if _unknown_tools(text, known_tools):
         return "unknown_tool"
+    if _is_self_referential_rule(text):
+        return "circular"
+    if _TOOL_TOKEN_RE.search(text) is None:
+        return "no_observable"
     return None
 
 
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def relint_runbook_entries(db_path: str) -> int:
+    """Apply new quality lint checks to live runbook_entries, retiring failures.
+
+    Applies the circular and absence-of-evidence checks (the two evidence-free
+    checks) to all non-retired entries.  These checks do not need the original
+    trace evidence, so they can safely run on historical rows.  Returns the
+    number of entries retired.  Synchronous.  Returns 0 gracefully when the
+    table does not yet exist (e.g. before the first migration run).
+    """
+    now = _now_iso()
+    retired = 0
+    try:
+        with sqlite3.connect(db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, signature, kind, text FROM runbook_entries"
+                " WHERE retired_at IS NULL"
+            ).fetchall()
+            for row_id, signature, kind, text in rows:
+                reason: Optional[str] = None
+                if _is_self_referential_rule(text):
+                    reason = "circular"
+                elif _NEGATIVE_SEARCH_RE.search(text):
+                    reason = "negative_search"
+                if reason:
+                    conn.execute(
+                        "UPDATE runbook_entries SET retired_at = ?, updated_at = ?"
+                        " WHERE id = ?",
+                        (now, now, row_id),
+                    )
+                    log.info(
+                        "relint_entry_rejected",
+                        entry_id=row_id,
+                        signature=signature,
+                        kind=kind,
+                        reason=reason,
+                        text=text[:200],
+                    )
+                    retired += 1
+    except sqlite3.OperationalError:
+        # Table does not exist yet (pre-migration startup); skip silently.
+        return 0
+    log.info("relint_entries_complete", retired=retired)
+    return retired
 
 
 # Stop words used by _subject_tokens when deciding if an entry is subject-scoped.
