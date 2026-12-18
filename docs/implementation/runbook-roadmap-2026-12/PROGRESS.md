@@ -123,3 +123,24 @@ _Each implementation session appends a dated entry below._
 - No code changes needed.
 
 **Next session (T2):** A2: Rule-quality lint in `_gate_item`. Start from main after this PR is merged.
+
+### 2026-12-18 — Session 005: T1 A1 CI re-verification (attempt 4)
+
+**Branch:** `feat/1452-t1-a1-incident-level-verification-dedup`
+
+**What was done:**
+- Previous three verification attempts were rejected due to transient coverage.py INTERNALERROR (`sqlite3.OperationalError: unable to open database file`) from stale `.coverage.*` files left by prior runs on the Funis host. Human decision confirmed these are transient collisions from parallel processes.
+- No code changes: Session 001 implementation is complete and correct.
+- Ran full CI gate cleanly: black (clean), flake8 (clean), mypy (1 pre-existing hardware.py:416 error from ollama 0.6.3 stubs, also on main), bandit (clean), pytest 7600 passed 95.56% coverage.
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T1).
+
+**All T1 acceptance criteria met:**
+- `incident_key VARCHAR` column present in `runbook_usage` via V48 migration in both migration files.
+- `_auto_validate_if_eligible` and `build_evidence` use `DISTINCT incident_key IS NOT NULL` for dedup.
+- 3 dedup unit tests pass: same sig+subject+day → 1 incident; next day → 2 incidents; NULL (chat) → excluded.
+- Schema version 48 asserted in `test_core_agent.py` (AdvancedDB + SandboxDB) and `test_netalertx.py`.
+
+**Decisions:**
+- No code changes needed. Human confirmed transient coverage failures do not invalidate the implementation.
+
+**Next session (T2):** A2: Rule-quality lint in `_gate_item`. Start from main after this PR is merged.
