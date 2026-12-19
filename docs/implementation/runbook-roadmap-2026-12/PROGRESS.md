@@ -9,17 +9,17 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 3/25 tasks done; current: T4: A3b: `entries_applied` on `finish_*` tools; precise failure blame [in_progress, stage verified]
-- **Sessions:** 14; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-18T21:17:53+00:00
+- **Progress:** 4/25 tasks done; current: T5: A4: Entry `ha_version` + 90-day decay [in_progress, stage verified]
+- **Sessions:** 15; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-19T04:17:53+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
 | T1 | A1: Incident-level verification dedup | done | #1452 | [#1453](https://github.com/AndysWorth/pueo/pull/1453) | `a064ac879` |
 | T2 | A2: Rule-quality lint in `_gate_item` | done | #1454 | [#1455](https://github.com/AndysWorth/pueo/pull/1455) | `d0b602ab5` |
 | T3 | A3a: Entry IDs in injected learned chunk | done | #1456 | [#1457](https://github.com/AndysWorth/pueo/pull/1457) | `e5726f82f` |
-| T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | in_progress | #1458 |  |  |
-| T5 | A4: Entry `ha_version` + 90-day decay | todo |  |  |  |
+| T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | done | #1458 | [#1459](https://github.com/AndysWorth/pueo/pull/1459) | `cc0ea24b8` |
+| T5 | A4: Entry `ha_version` + 90-day decay | in_progress | #1460 |  |  |
 | T6 | A5: Export `registered_tools.json` from Pueo CI | todo |  |  |  |
 | T7 | B1: Import 34 signatured local seeds into pueo-kb | todo |  |  |  |
 | T8 | B2: pueo-kb CI structural lint | todo |  |  |  |

@@ -100,9 +100,9 @@
       "kind": "plan",
       "status": "done",
       "issue": 1458,
-      "pr_url": null,
-      "merge_sha": null,
-      "completed_at": null
+      "pr_url": "https://github.com/AndysWorth/pueo/pull/1459",
+      "merge_sha": "cc0ea24b8ee0d2321a28a612459c809fa74d9c87",
+      "completed_at": "2026-12-18T21:21:38+00:00"
     },
     {
       "id": "T5",
@@ -120,8 +120,8 @@
         "T4"
       ],
       "kind": "plan",
-      "status": "todo",
-      "issue": null,
+      "status": "done",
+      "issue": 1460,
       "pr_url": null,
       "merge_sha": null,
       "completed_at": null
