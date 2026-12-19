@@ -381,3 +381,30 @@ _Each implementation session appends a dated entry below._
 - Full CI gate passes.
 
 **Next session (T6):** A5: Export `registered_tools.json` from Pueo CI — emit a JSON file listing all registered tool names for use by pueo-kb B2 lint.
+
+### 2026-12-19 — Session 019: T6 A5 Export `registered_tools.json` from Pueo CI
+
+**Branch:** `feat/1462-t6-a5-export-registered-tools-json-from`
+
+**What was done:**
+- Added `_ALL_REGISTRY_BUILDERS` dict and `export_registered_tools(output_path: str) -> None` to the end of `utils/agent/tool_registry.py`. The function builds all 17 registries defined in that file, collects per-registry tool names, computes the sorted union, and writes `{"registries": {...}, "all_tools": [...]}` JSON to the given path. The function is a pure utility — no external imports needed beyond the stdlib `json`.
+- Added two new steps to `.github/workflows/test.yml` after the Codecov upload: step 10 runs `python -c "from utils.agent.tool_registry import export_registered_tools; export_registered_tools('registered_tools.json')"`, and step 11 uploads `registered_tools.json` as the `registered-tools` artifact via `actions/upload-artifact@v4`.
+- Added `TestExportRegisteredTools` class (3 tests) to `tests/test_tool_registry.py`: `test_export_produces_valid_json` (file exists, valid JSON, expected keys), `test_export_contains_all_ha_tools` (every tool from `build_ha_tool_registry()` appears in `all_tools`), `test_export_all_tools_is_sorted_union` (`all_tools` equals the sorted union of all per-registry lists).
+
+**Decisions:**
+- Used a module-level `_ALL_REGISTRY_BUILDERS` dict mapping registry names to their builder callables. This keeps the export function self-contained and makes it easy for B2 or future callers to know which registries are covered.
+- Did not include `build_investigation_tool_registry` from `utils/agent/investigation_loop.py` — that file imports from `tool_registry.py`, so importing it here would create a circular dependency. All tools in the investigation registry are a subset of tools already covered by the other registries, so there is no coverage gap.
+- Uploaded the artifact on every CI run (not conditional on branch) so PRs into `plan/**` and `main` both produce the artifact for B2 to consume.
+
+**Test results:**
+- black/flake8/mypy/bandit: all clean
+- pytest: 7627 passed, 95.56% coverage (above 90% gate)
+- 3 new tests pass: `TestExportRegisteredTools` (all 3)
+
+**All T6 acceptance criteria met:**
+- `.github/workflows/test.yml` exports `registered_tools.json` as a named artifact (`registered-tools`).
+- The artifact contains all tool names from `build_ha_tool_registry()` (confirmed by `test_export_contains_all_ha_tools`).
+- Unit test verifies valid JSON with at least all ha tools.
+- Full CI gate passes.
+
+**Next session (T7):** B1: Import 34 signatured local seeds into pueo-kb — add front matter and manifest entries for all local seed_*.md files.

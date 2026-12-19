@@ -74,3 +74,15 @@ jobs:
         flags: python-${{ matrix.python-version }}
         fail_ci_if_error: false
 
+    # 10. Export registered tool names for pueo-kb B2 lint
+    - name: Export registered_tools.json
+      run: |
+        python -c "from utils.agent.tool_registry import export_registered_tools; export_registered_tools('registered_tools.json')"
+
+    # 11. Upload registered_tools.json as a workflow artifact
+    - name: Upload registered_tools.json artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: registered-tools
+        path: registered_tools.json
+

@@ -3935,3 +3935,54 @@ def build_setup_tool_registry() -> ToolRegistry:
     ):
         reg.register(tool)
     return reg
+
+
+# ---------------------------------------------------------------------------
+# Tool export (A5 — feeds pueo-kb B2 lint)
+# ---------------------------------------------------------------------------
+
+_ALL_REGISTRY_BUILDERS = {
+    "ha": build_ha_tool_registry,
+    "chat": build_chat_tool_registry,
+    "netalertx": build_netalertx_tool_registry,
+    "device_availability": build_device_availability_tool_registry,
+    "host_health": build_host_health_tool_registry,
+    "code_proposal": build_code_proposal_registry,
+    "setup": build_setup_tool_registry,
+    "update_analysis": build_update_analysis_registry,
+    "change_screening": build_change_screening_registry,
+    "pueo_impact": build_pueo_impact_registry,
+    "bc_assessment": build_bc_assessment_registry,
+    "installer_diagnosis": build_installer_diagnosis_registry,
+    "health_diagnosis": build_health_diagnosis_registry,
+    "config_analysis": build_config_analysis_registry,
+    "impact_analysis": build_impact_analysis_registry,
+    "lovelace_investigation": build_lovelace_investigation_registry,
+    "notification_investigation": build_notification_investigation_registry,
+}
+
+
+def export_registered_tools(output_path: str) -> None:
+    """Write a JSON snapshot of all registered tool names to *output_path*.
+
+    Consumed by pueo-kb B2 CI lint to validate that seed front matter only
+    references tools that actually exist in Pueo's registries.
+
+    JSON schema::
+
+        {
+          "registries": {"ha": [...], "chat": [...], ...},
+          "all_tools": [...]   // sorted union across all registries
+        }
+    """
+    import json
+
+    registries: dict[str, list[str]] = {
+        name: sorted(builder().names())
+        for name, builder in _ALL_REGISTRY_BUILDERS.items()
+    }
+    all_tools = sorted({t for names in registries.values() for t in names})
+    payload = {"registries": registries, "all_tools": all_tools}
+    with open(output_path, "w") as fh:
+        json.dump(payload, fh, indent=2)
+        fh.write("\n")
