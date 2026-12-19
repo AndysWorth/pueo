@@ -766,3 +766,18 @@ _Each implementation session appends a dated entry below._
 - Full CI gate passes.
 
 **Next session (T14):** D1: Runbook dashboard — entry browser UI.
+
+### 2026-12-19 — Session 033: T13 C3 Ingest community entries — result.json status fix (attempt 2)
+
+**Branch:** `feat/1476-t13-c3-ingest-community-entries-into-run`
+
+**What was done:**
+- Previous session (032) wrote result.json with status `"done"` — invalid enum value. This session re-ran the CI gate to confirm it still passes, then wrote result.json with the correct status `"task_done"`.
+- Full CI gate: black (clean), flake8 (clean), mypy (1 pre-existing hardware.py:416 error from ollama 0.6.3 stubs, also on main), bandit (3 pre-existing B110 nosec warnings from dashboard.py), pytest 7710 passed 95.58% coverage.
+- No code changes: the implementation from session 032 (commit `4f85f8e`) is correct and complete.
+
+**All T13 acceptance criteria remain met** (see session 032 for full details):
+- After `run_kb_sync`, community entries appear in `runbook_entries` with `source='community'` (tested by `test_run_kb_sync_ingests_community_entries`).
+- A subsequent local `_write_entries` on the same signature and text increments `success_count` (tested by `test_local_success_reinforces_community_entry`).
+- Authority ranking query ranks local entry before community entry despite lower success_count (tested by `test_community_entries_rank_below_local`).
+- Full CI gate passes: 7710 passed, 95.58% coverage.
