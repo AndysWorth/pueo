@@ -1121,6 +1121,17 @@ class TestGenerateContributionPayload:
         full_content = "".join(f["content"] for f in result["files"])
         assert "10.0.0.5" not in full_content
 
+    def test_entity_id_anonymized_in_payload(self):
+        """sensor.living_room_temperature must not appear in the exported payload."""
+        text = "sensor.living_room_temperature was unavailable; check integration."
+        conn = self._conn_with_entry(text=text)
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="review"
+        )
+        full_content = "".join(f["content"] for f in result["files"])
+        assert "sensor.living_room_temperature" not in full_content
+        assert "<entity_" in full_content
+
     def test_evidence_v2_format_in_payload(self):
         conn = self._conn_with_entry()
         result = generate_contribution_payload(

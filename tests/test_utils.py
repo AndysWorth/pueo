@@ -7641,6 +7641,45 @@ class TestAnonymizer:
         result = a.args(original)
         assert result["key"] == "value"
 
+    def test_entity_id_replaced_with_placeholder(self):
+        from utils.repair.anonymizer import Anonymizer
+
+        a = Anonymizer()
+        result = a.text("sensor.living_room_temperature is unavailable")
+        assert "sensor.living_room_temperature" not in result
+        assert "<entity_1>" in result
+
+    def test_same_entity_id_gets_same_placeholder(self):
+        from utils.repair.anonymizer import Anonymizer
+
+        a = Anonymizer()
+        result = a.text("switch.bedroom_light and switch.bedroom_light")
+        assert result.count("<entity_1>") == 2
+        assert "<entity_2>" not in result
+
+    def test_different_entity_ids_get_different_placeholders(self):
+        from utils.repair.anonymizer import Anonymizer
+
+        a = Anonymizer()
+        result = a.text("light.kitchen is on; sensor.outdoor_temp is 22")
+        assert "<entity_1>" in result
+        assert "<entity_2>" in result
+
+    def test_non_entity_domain_word_not_matched(self):
+        from utils.repair.anonymizer import Anonymizer
+
+        a = Anonymizer()
+        result = a.text("The sensor reads 23 degrees")
+        assert result == "The sensor reads 23 degrees"
+
+    def test_entity_id_in_binary_sensor_domain(self):
+        from utils.repair.anonymizer import Anonymizer
+
+        a = Anonymizer()
+        result = a.text("binary_sensor.front_door is open")
+        assert "binary_sensor.front_door" not in result
+        assert "<entity_" in result
+
 
 # ── export_episodes_yaml ─────────────────────────────────────────────────────────
 
