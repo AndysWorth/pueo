@@ -309,6 +309,11 @@ DIAGNOSTIC_WAN_TIMEOUT_SECONDS: int = int(
 # Leave false for appliance / production operation.
 DEVELOPMENT_MODE: bool = bool(_agent.get("development_mode", False))
 
+# KB contribution mode: "off" = no contribution; "review" = generate the
+# anonymized atomic-entry payload locally but do not open a PR (see C2b for
+# the preview screen and PR step).  Default is "off" (opt-in).
+KB_CONTRIBUTE: str = str(_agent.get("kb_contribute", "off")).lower()
+
 
 # Numeric debug level: 0=off, 1=debug (tool previews + LLM headers),
 # 2=verbose (full payloads), 3=ultra (RAG internals + all state).

@@ -19,6 +19,20 @@ import yaml
 
 _SAFE_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
+# ── federation-stable entry ID ────────────────────────────────────────────────
+# Matches pueo-kb's compute_entry_id(text, signature) in scripts/schemas.py so
+# contributions from different instances merge by ID, not by overwriting prose.
+
+
+def _normalize_entry_text(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _compute_federation_id(text: str, signature: str) -> str:
+    """Stable cross-instance entry ID: sha256(normalize(text)|signature)[:16]."""
+    norm = _normalize_entry_text(text)
+    return hashlib.sha256(f"{norm}|{signature}".encode()).hexdigest()[:16]
+
 
 class KbContributeError(Exception):
     pass
@@ -288,6 +302,166 @@ def build_evidence(
         item_id=instance_id,
         item_type="evidence",
     )
+
+
+# ── new atomic-entry contribution format (C2a) ───────────────────────────────
+
+
+def build_entries_payload(conn: sqlite3.Connection) -> list[ContributionFile]:
+    """Build contribution files for all live runbook_entries in atomic format.
+
+    Groups entries by signature, writes one ``entries/<family>/<sig>.yaml``
+    file per signature.  Chat-session entries (signature starting with
+    'chat:') and entries without a signature are skipped.  Entry text is
+    anonymized.  The exported ``id`` is the federation-stable ID (not the
+    local UUID) so contributions from different instances merge by content.
+    """
+    rows = conn.execute(
+        "SELECT id, signature, kind, text, tool, ha_version "
+        "FROM runbook_entries "
+        "WHERE retired_at IS NULL AND COALESCE(decayed, 0) = 0 "
+        "  AND signature IS NOT NULL"
+    ).fetchall()
+
+    # Group by signature, skip chat: and empty signatures.
+    by_sig: dict[str, list[dict]] = {}
+    for local_id, signature, kind, text, tool, ha_version in rows:
+        if not _is_federatable(signature):
+            continue
+        fed_id = _compute_federation_id(text, signature)
+        anon_text = _anonymize_text(text)
+        entry: dict = {"id": fed_id, "kind": kind, "text": anon_text}
+        if tool:
+            entry["tool"] = tool
+        if ha_version:
+            entry["ha_version"] = ha_version
+        by_sig.setdefault(signature, []).append(entry)
+
+    files: list[ContributionFile] = []
+    for signature, entries in sorted(by_sig.items()):
+        family = signature.split(":")[0]
+        sig_slug = re.sub(r"[^A-Za-z0-9_-]", "_", signature)[:64]
+        filename = f"entries/{family}/{sig_slug}.yaml"
+        payload = {"signature": signature, "entries": entries}
+        content = yaml.dump(
+            payload, default_flow_style=False, sort_keys=False, allow_unicode=True
+        )
+        files.append(
+            ContributionFile(
+                filename=filename,
+                content=content,
+                item_id=signature,
+                item_type="entry",
+            )
+        )
+    return files
+
+
+def build_evidence_v2(
+    conn: sqlite3.Connection,
+    instance_id: str,
+    pueo_version: str,
+    entry_files: Optional[list[ContributionFile]] = None,
+) -> Optional[ContributionFile]:
+    """Build the v2 evidence file: per-entry incident-level stats.
+
+    For each live runbook_entry, attributes all ``runbook_usage`` incidents
+    for the same signature to that entry's federation-stable ID.  Entries
+    with NULL or chat: signatures are skipped.  Usage rows with NULL
+    incident_key (pre-V48 unlinked rows or chat sessions) are excluded.
+    Returns None when there are no eligible rows.
+    """
+    # Load all live entries: local_id → (fed_id, signature).
+    entry_rows = conn.execute(
+        "SELECT id, signature, text "
+        "FROM runbook_entries "
+        "WHERE retired_at IS NULL AND COALESCE(decayed, 0) = 0 "
+        "  AND signature IS NOT NULL"
+    ).fetchall()
+
+    sig_to_fed_ids: dict[str, list[str]] = {}
+    for local_id, signature, text in entry_rows:
+        if not _is_federatable(signature):
+            continue
+        fed_id = _compute_federation_id(text, signature)
+        sig_to_fed_ids.setdefault(signature, []).append(fed_id)
+
+    if not sig_to_fed_ids:
+        return None
+
+    # Load usage rows with incident_key.
+    usage_rows = conn.execute(
+        "SELECT signature, outcome, incident_key "
+        "FROM runbook_usage "
+        "WHERE signature IS NOT NULL AND incident_key IS NOT NULL"
+    ).fetchall()
+
+    # Map: fed_id → {incident_key: "success"|"failure"}
+    entry_incidents: dict[str, dict[str, str]] = {}
+    for signature, outcome, incident_key in usage_rows:
+        if not _is_federatable(signature):
+            continue
+        fed_ids = sig_to_fed_ids.get(signature)
+        if not fed_ids:
+            continue
+        outcome_str = "success" if outcome == "success" else "failure"
+        for fed_id in fed_ids:
+            entry_incidents.setdefault(fed_id, {})[incident_key] = outcome_str
+
+    if not entry_incidents:
+        return None
+
+    payload = {
+        "instance_id": instance_id,
+        "pueo_version": pueo_version,
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "schema_version": 2,
+        "entries": {
+            fed_id: {"incidents": incidents}
+            for fed_id, incidents in sorted(entry_incidents.items())
+        },
+    }
+    content = json.dumps(payload, indent=2) + "\n"
+    return ContributionFile(
+        filename=f"evidence/{instance_id}.json",
+        content=content,
+        item_id=instance_id,
+        item_type="evidence",
+    )
+
+
+def generate_contribution_payload(
+    conn: sqlite3.Connection,
+    instance_id: str,
+    pueo_version: str,
+    kb_contribute: str = "off",
+) -> dict:
+    """Generate the contribution payload or return a disabled response.
+
+    When *kb_contribute* is ``"off"`` (the default), returns
+    ``{"status": "disabled"}``.  When ``"review"``, builds the atomic-entry
+    files and evidence v2, and returns
+    ``{"status": "review", "files": [{"filename": ..., "content": ...}, ...]}``.
+    Never instance facts (agent_memory) or chat sessions appear in the payload.
+    Does not open a PR — that is handled by C2b.
+    """
+    if kb_contribute != "review":
+        return {
+            "status": "disabled",
+            "message": "KB contribution is disabled (KB_CONTRIBUTE is not 'review').",
+        }
+
+    entry_files = build_entries_payload(conn)
+    evidence_file = build_evidence_v2(conn, instance_id, pueo_version, entry_files)
+
+    all_files: list[ContributionFile] = list(entry_files)
+    if evidence_file is not None:
+        all_files.append(evidence_file)
+
+    return {
+        "status": "review",
+        "files": [{"filename": f.filename, "content": f.content} for f in all_files],
+    }
 
 
 async def submit_batch(
