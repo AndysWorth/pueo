@@ -30,6 +30,7 @@ from config import (
     DB_PATH,
     DEBUG_LEVEL,
     DEVELOPMENT_MODE,
+    KB_CONTRIBUTE,
     NOTIFY_WATCH_DIR,
     PUEO_KB_REPO,
 )
@@ -6634,11 +6635,21 @@ async def mark_runbook_contribution(runbook_id: str) -> JSONResponse:
     return JSONResponse({"ok": True, "contributed_at": now})
 
 
-@app.post("/runbooks/contribute")
-async def submit_runbooks_to_kb() -> JSONResponse:
-    """Submit all queued runbooks to pueo-kb via a single GitHub PR."""
-    if not DEVELOPMENT_MODE:
-        raise HTTPException(status_code=404)
+@app.get("/runbooks/contribute/preview")
+async def preview_contribution() -> JSONResponse:
+    """Show the full anonymized payload that would be submitted (KB_CONTRIBUTE=review).
+
+    Returns every file (entries + evidence) that the next POST /runbooks/contribute
+    with confirm=true would send to pueo-kb, so the user can inspect the content
+    before authorising the PR.
+    """
+    import config as _config  # dynamic lookup — KB_CONTRIBUTE may be monkeypatched
+
+    if _config.KB_CONTRIBUTE != "review":
+        raise HTTPException(
+            status_code=404,
+            detail="Contribution preview requires KB_CONTRIBUTE=review in config.yaml.",
+        )
     if not PUEO_KB_REPO:
         raise HTTPException(
             status_code=400,
@@ -6646,54 +6657,67 @@ async def submit_runbooks_to_kb() -> JSONResponse:
             "Add 'pueo_kb_repo: owner/pueo-kb' under 'agent:' in config.yaml.",
         )
 
-    def _load_queued() -> tuple[list[dict], list[dict], list[dict]]:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.row_factory = sqlite3.Row
-            runbook_rows = conn.execute(
-                "SELECT id, title, trigger_pattern, approach, contributed_at,"
-                " COALESCE(signature, '') AS signature, runbook_state"
-                " FROM agent_strategies"
-                " WHERE contributed_at IS NOT NULL AND kb_pr_url IS NULL"
-                " AND runbook_state IN ('validated', 'seed')"
-            ).fetchall()
-            candidate_rows = conn.execute(
-                "SELECT id, title, trigger_pattern, approach,"
-                " COALESCE(signature, '') AS signature, runbook_state"
-                " FROM agent_strategies"
-                " WHERE runbook_state = 'candidate'"
-            ).fetchall()
-            gap_rows = conn.execute(
-                "SELECT id, title, trigger_pattern, approach,"
-                " COALESCE(signature, '') AS signature,"
-                " created_at"
-                " FROM agent_strategies"
-                " WHERE runbook_state = 'gap'"
-                " ORDER BY created_at DESC"
-            ).fetchall()
-        return (
-            [dict(r) for r in runbook_rows],
-            [dict(r) for r in candidate_rows],
-            [dict(r) for r in gap_rows],
-        )
+    from utils.knowledge.kb_contributor import generate_contribution_payload
+    from utils.instance import get_instance_id
+    from importlib.metadata import version as _pkg_version, PackageNotFoundError
 
-    queued, candidate_runbooks, open_gaps = await asyncio.to_thread(_load_queued)
-    if not queued and not candidate_runbooks and not open_gaps:
-        return JSONResponse(
-            {
-                "ok": True,
-                "pr_url": None,
-                "count": 0,
-                "message": "No runbooks queued and no open gaps to contribute.",
-            }
+    try:
+        pueo_version = _pkg_version("pueo")
+    except PackageNotFoundError:
+        pueo_version = "dev"
+
+    def _gen() -> dict:
+        instance_id = get_instance_id(_get_dirs().state_dir)
+        with sqlite3.connect(DB_PATH) as conn:
+            return generate_contribution_payload(
+                conn, instance_id, pueo_version, _config.KB_CONTRIBUTE
+            )
+
+    payload = await asyncio.to_thread(_gen)
+    files = payload.get("files", [])
+    return JSONResponse(
+        {
+            "ok": True,
+            "file_count": len(files),
+            "files": files,
+        }
+    )
+
+
+class _ContributeRequest(BaseModel):
+    confirm: bool = False
+
+
+@app.post("/runbooks/contribute")
+async def submit_runbooks_to_kb(
+    body: _ContributeRequest = _ContributeRequest(),
+) -> JSONResponse:
+    """Submit atomic runbook entries to pueo-kb via a GitHub PR (KB_CONTRIBUTE=review).
+
+    Requires ``confirm: true`` in the JSON body — preview with
+    GET /runbooks/contribute/preview first, then confirm here to open the PR.
+    """
+    import config as _config  # dynamic lookup — KB_CONTRIBUTE may be monkeypatched
+
+    if _config.KB_CONTRIBUTE != "review":
+        raise HTTPException(status_code=404)
+    if not PUEO_KB_REPO:
+        raise HTTPException(
+            status_code=400,
+            detail="PUEO_KB_REPO is not configured. "
+            "Add 'pueo_kb_repo: owner/pueo-kb' under 'agent:' in config.yaml.",
+        )
+    if not body.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Preview the payload at GET /runbooks/contribute/preview first,"
+            ' then resubmit with {"confirm": true}.',
         )
 
     from utils.knowledge.kb_contributor import (
+        ContributionFile,
         KbContributeError,
-        build_evidence,
-        compute_kb_id,
-        load_contributed_gap_keys,
-        mark_gaps_contributed,
-        prepare_contribution_batch,
+        generate_contribution_payload,
         submit_batch,
     )
     from utils.instance import get_instance_id
@@ -6704,77 +6728,53 @@ async def submit_runbooks_to_kb() -> JSONResponse:
     except PackageNotFoundError:
         pueo_version = "dev"
 
-    def _load_gap_keys() -> set[str]:
-        with sqlite3.connect(DB_PATH) as conn:
-            return load_contributed_gap_keys(conn)
-
-    skip_gap_keys = await asyncio.to_thread(_load_gap_keys)
-
-    try:
-        batch = prepare_contribution_batch(
-            queued,
-            gap_reports=open_gaps,
-            candidates=candidate_runbooks,
-            skip_gap_keys=skip_gap_keys,
-        )
-    except KbContributeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
-
-    def _build_ev():  # type: ignore[return]
+    def _gen() -> dict:
         instance_id = get_instance_id(_get_dirs().state_dir)
         with sqlite3.connect(DB_PATH) as conn:
-            return build_evidence(conn, instance_id, pueo_version, batch)
+            return generate_contribution_payload(
+                conn, instance_id, pueo_version, _config.KB_CONTRIBUTE
+            )
 
-    evidence_file = await asyncio.to_thread(_build_ev)
-    if evidence_file is not None:
-        batch.append(evidence_file)
-
-    if not batch:
+    payload = await asyncio.to_thread(_gen)
+    files = payload.get("files", [])
+    if not files:
         return JSONResponse(
             {
                 "ok": True,
                 "pr_url": None,
                 "count": 0,
-                "message": "Nothing new to contribute (no federatable runbooks;"
-                " open gaps unchanged since their last submission).",
+                "message": "No eligible entries to contribute.",
             }
         )
+
+    def _item_type(filename: str) -> str:
+        if filename.startswith("entries/"):
+            return "entry"
+        if filename.startswith("evidence/"):
+            return "evidence"
+        return "other"
+
+    batch = [
+        ContributionFile(
+            filename=f["filename"],
+            content=f["content"],
+            item_id=f["filename"],
+            item_type=_item_type(f["filename"]),
+        )
+        for f in files
+    ]
 
     try:
         pr_url = await submit_batch(batch, PUEO_KB_REPO)
     except KbContributeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
-    now = datetime.utcnow().isoformat()
-    ids = [r["id"] for r in queued]
-
-    def _mark_submitted() -> None:
-        if not ids:
-            return
-        with sqlite3.connect(DB_PATH) as conn:
-            placeholders = ",".join("?" for _ in ids)
-            conn.execute(
-                f"UPDATE agent_strategies SET kb_pr_url=? WHERE id IN ({placeholders})",  # nosec B608 — placeholders built from len(ids) only, no user input
-                [now + "|" + pr_url] + ids,
-            )
-            conn.commit()
-
-    def _mark_gaps() -> int:
-        with sqlite3.connect(DB_PATH) as conn:
-            return mark_gaps_contributed(conn, batch, now + "|" + pr_url)
-
-    await asyncio.to_thread(_mark_submitted)
-    gaps_sent = await asyncio.to_thread(_mark_gaps)
-    total = len(queued) + len(candidate_runbooks) + gaps_sent
     log.info(
-        "runbooks_contributed",
-        runbooks=len(queued),
-        candidates=len(candidate_runbooks),
-        gaps=gaps_sent,
-        gaps_unchanged=len(open_gaps) - gaps_sent,
+        "kb_entries_contributed",
+        file_count=len(batch),
         pr_url=pr_url,
     )
-    return JSONResponse({"ok": True, "pr_url": pr_url, "count": total})
+    return JSONResponse({"ok": True, "pr_url": pr_url, "count": len(batch)})
 
 
 _REPORT_ID_RE = re.compile(r"^core_[\d.]+$")

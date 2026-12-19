@@ -8881,66 +8881,122 @@ class TestExecuteAutomationCreate:
         assert CARD_TYPE_AUTOMATION_CREATE in dashboard._CARD_DISPATCH
 
 
-# ── TestRunbookContributeRoute (#1414) ────────────────────────────────────────
+# ── TestRunbookContributeRoute (#1414, updated C2b) ───────────────────────────
 
 
 class TestRunbookContributeRoute:
-    """POST /runbooks/contribute does not resend unchanged gaps."""
+    """POST /runbooks/contribute requires KB_CONTRIBUTE=review (C2b)."""
+
+    def test_returns_404_when_kb_contribute_off(self, tmp_path, monkeypatch):
+        """The old DEVELOPMENT_MODE gate is replaced by KB_CONTRIBUTE=review."""
+        import web.dashboard as dashboard
+        import config as _config
+        from fastapi.testclient import TestClient
+
+        monkeypatch.setattr(dashboard, "DEVELOPMENT_MODE", True)
+        monkeypatch.setattr(_config, "KB_CONTRIBUTE", "off")
+        client = TestClient(dashboard.app, raise_server_exceptions=True)
+        resp = client.post("/runbooks/contribute", json={"confirm": True})
+        assert resp.status_code == 404
+
+
+# ── TestContributePreviewRoute (C2b) ─────────────────────────────────────────
+
+
+class TestContributePreviewRoute:
+    """GET /runbooks/contribute/preview and POST /runbooks/contribute (C2b)."""
 
     def _make_db(self, tmp_path: Path) -> Path:
         db = tmp_path / "state.db"
         with sqlite3.connect(str(db)) as conn:
             conn.execute(
-                "CREATE TABLE agent_strategies"
-                " (id TEXT PRIMARY KEY, title TEXT, trigger_pattern TEXT,"
-                "  approach TEXT, runbook_state TEXT, created_at TEXT,"
-                "  signature TEXT, contributed_at TEXT, kb_pr_url TEXT)"
+                "CREATE TABLE runbook_entries ("
+                "  id TEXT PRIMARY KEY, signature TEXT, kind TEXT NOT NULL,"
+                "  text TEXT NOT NULL, tool TEXT, ha_version TEXT,"
+                "  retired_at TEXT, decayed INTEGER NOT NULL DEFAULT 0,"
+                "  updated_at TEXT NOT NULL DEFAULT (datetime('now')),"
+                "  created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+                "  success_count INTEGER NOT NULL DEFAULT 0,"
+                "  failure_count INTEGER NOT NULL DEFAULT 0)"
             )
             conn.execute(
-                "CREATE TABLE user_prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                "CREATE TABLE runbook_usage ("
+                "  id INTEGER PRIMARY KEY, strategy_id TEXT, signature TEXT,"
+                "  outcome TEXT, episode_id TEXT, incident_key TEXT)"
             )
             conn.execute(
-                "INSERT INTO agent_strategies VALUES"
-                " ('gap-1','G','t','tried','gap','2026-12-01',NULL,NULL,NULL)"
+                "INSERT INTO runbook_entries (id, signature, kind, text)"
+                " VALUES ('e1','repair:zha:x','decision_rule',"
+                " 'sensor.living_room_temperature was unavailable')"
             )
             conn.commit()
         return db
 
-    def _client(self, tmp_path, monkeypatch, sent: list):
+    def _client(self, tmp_path, monkeypatch, kb_contribute: str = "review"):
         import web.dashboard as dashboard
-        import utils.knowledge.kb_contributor as kbc
+        import config as _config
         from fastapi.testclient import TestClient
 
         db = self._make_db(tmp_path)
         monkeypatch.setattr(dashboard, "DB_PATH", str(db))
-        monkeypatch.setattr(dashboard, "DEVELOPMENT_MODE", True)
         monkeypatch.setattr(dashboard, "PUEO_KB_REPO", "owner/pueo-kb")
-        monkeypatch.setattr(kbc, "build_evidence", lambda *a, **k: None)
+        monkeypatch.setattr(_config, "KB_CONTRIBUTE", kb_contribute)
+        monkeypatch.setattr(
+            "utils.instance.get_instance_id", lambda *a, **k: "test-instance"
+        )
+        return TestClient(dashboard.app, raise_server_exceptions=True)
+
+    def test_preview_returns_payload_when_review_enabled(self, tmp_path, monkeypatch):
+        client = self._client(tmp_path, monkeypatch, kb_contribute="review")
+        resp = client.get("/runbooks/contribute/preview")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["file_count"] >= 1
+        assert any(f["filename"].startswith("entries/") for f in data["files"])
+
+    def test_preview_entity_id_anonymized_in_response(self, tmp_path, monkeypatch):
+        client = self._client(tmp_path, monkeypatch, kb_contribute="review")
+        resp = client.get("/runbooks/contribute/preview")
+        full_content = "".join(f["content"] for f in resp.json()["files"])
+        assert "sensor.living_room_temperature" not in full_content
+        assert "<entity_" in full_content
+
+    def test_preview_returns_404_when_disabled(self, tmp_path, monkeypatch):
+        client = self._client(tmp_path, monkeypatch, kb_contribute="off")
+        resp = client.get("/runbooks/contribute/preview")
+        assert resp.status_code == 404
+
+    def test_contribute_requires_confirm(self, tmp_path, monkeypatch):
+        client = self._client(tmp_path, monkeypatch, kb_contribute="review")
+        resp = client.post("/runbooks/contribute", json={})
+        assert resp.status_code == 400
+        assert "preview" in resp.json()["detail"].lower()
+
+    def test_contribute_returns_404_when_disabled(self, tmp_path, monkeypatch):
+        client = self._client(tmp_path, monkeypatch, kb_contribute="off")
+        resp = client.post("/runbooks/contribute", json={"confirm": True})
+        assert resp.status_code == 404
+
+    def test_contribute_creates_pr_on_confirm(self, tmp_path, monkeypatch):
+        import web.dashboard as dashboard
+        import utils.knowledge.kb_contributor as kbc
+
+        sent: list = []
 
         async def _fake_submit(batch, repo):
-            sent.append([f.item_id for f in batch])
-            return "https://github.com/owner/pueo-kb/pull/1"
+            sent.append([f.filename for f in batch])
+            return "https://github.com/owner/pueo-kb/pull/42"
 
         monkeypatch.setattr(kbc, "submit_batch", _fake_submit)
-        return TestClient(dashboard.app, raise_server_exceptions=True), db
-
-    def test_unchanged_gap_sent_once_changed_gap_resent(self, tmp_path, monkeypatch):
-        sent: list = []
-        client, db = self._client(tmp_path, monkeypatch, sent)
-
-        first = client.post("/runbooks/contribute").json()
-        assert first["count"] == 1 and first["pr_url"]
-
-        second = client.post("/runbooks/contribute").json()
-        assert second["count"] == 0 and second["pr_url"] is None
-        assert "Nothing new" in second["message"]
-
-        with sqlite3.connect(str(db)) as conn:
-            conn.execute("UPDATE agent_strategies SET approach='tried more'")
-            conn.commit()
-        third = client.post("/runbooks/contribute").json()
-        assert third["count"] == 1
-        assert sent == [["gap-1"], ["gap-1"]]
+        client = self._client(tmp_path, monkeypatch, kb_contribute="review")
+        resp = client.post("/runbooks/contribute", json={"confirm": True})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["pr_url"] == "https://github.com/owner/pueo-kb/pull/42"
+        assert data["count"] >= 1
+        assert len(sent) == 1
 
 
 # ── TestRunbookDiscardRoute ───────────────────────────────────────────────────
