@@ -1844,6 +1844,7 @@ def _load_entries_for_session(db_path: str, signature: str) -> list[dict]:
                 f" COALESCE(decayed, 0) AS decayed FROM runbook_entries"
                 f" WHERE signature IN ({placeholders}) AND retired_at IS NULL"
                 f" ORDER BY (1 - COALESCE(decayed, 0)) DESC,"
+                f" CASE WHEN COALESCE(source, 'local') = 'local' THEN 0 ELSE 1 END ASC,"
                 f" (success_count - failure_count) DESC, created_at DESC",
                 sigs,
             ).fetchall()

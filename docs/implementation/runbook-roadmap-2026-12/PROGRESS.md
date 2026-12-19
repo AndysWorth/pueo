@@ -9,9 +9,9 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 11/25 tasks done; current: T12: C2b: Security review gate + entity-ID anonymization verification + preview screen [in_progress, stage verified]
-- **Sessions:** 26; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-19T17:49:33+00:00
+- **Progress:** 12/25 tasks done; current: T13: C3: Ingest community entries into `runbook_entries` [in_progress, stage verified]
+- **Sessions:** 28; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-19T18:14:23+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
@@ -26,8 +26,8 @@ _Maintained by orcher — do not edit this block by hand._
 | T9 | B3: Ingester signature metadata + bundled snapshot fallback | done | #1468 | [#1469](https://github.com/AndysWorth/pueo/pull/1469) | `76666360b` |
 | T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | done | #1470 | [#1471](https://github.com/AndysWorth/pueo/pull/1471) | `13d8d4b35` |
 | T11 | C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config | done | #1472 | [#1473](https://github.com/AndysWorth/pueo/pull/1473) | `228824e08` |
-| T12 | C2b: Security review gate + entity-ID anonymization verification + preview screen | in_progress | #1474 |  |  |
-| T13 | C3: Ingest community entries into `runbook_entries` | todo |  |  |  |
+| T12 | C2b: Security review gate + entity-ID anonymization verification + preview screen | done | #1474 | [#1475](https://github.com/AndysWorth/pueo/pull/1475) | `d9acf577a` |
+| T13 | C3: Ingest community entries into `runbook_entries` | in_progress | #1476 |  |  |
 | T14 | C4: Gap federation → ranked pueo-kb issues | todo |  |  |  |
 | T15 | D1: Replay regression evals from verified episodes | todo |  |  |  |
 | T16 | D2: Contradiction detector + `contested` state | todo |  |  |  |
@@ -720,3 +720,64 @@ _Each implementation session appends a dated entry below._
 - Full CI gate passes.
 
 **Next session (T13):** C3: Ingest community entries into `runbook_entries` (`source='community'`, lower authority).
+
+### 2026-12-19 — Session 032: T13 C3 Ingest community entries
+
+**Branch:** `feat/1476-t13-c3-ingest-community-entries-into-run`
+
+**What was done:**
+
+**SQLite migration V50 (`agents/ha_agent_advanced.py` + `agents/ha_agent_sandbox_engine.py`):**
+- Added `_migrate_v50` to both files (dual-file rule): `ALTER TABLE runbook_entries ADD COLUMN source VARCHAR DEFAULT 'local'` (guarded by PRAGMA table_info check).
+- Added `(50, _migrate_v50)` to `_MIGRATIONS` list in both files.
+- Updated 6 schema-version assertions in `test_core_agent.py` and 1 in `test_netalertx.py` from 49 → 50.
+
+**`CommunityEntry` dataclass + ingestion functions (`utils/knowledge/kb_ingester.py`):**
+- Added `CommunityEntry` dataclass: `id`, `signature`, `kind`, `text`, `tool` (optional), `ha_version` (optional), `state` (default `"candidate"`).
+- Added `fetch_community_entries(repo) -> list[CommunityEntry]`: downloads MANIFEST.json, parses `entries` list from v2 manifest (`manifest_version: 2`). Skips flagged entries and entries missing required fields (`id`, `signature`, `kind`, `text`). Returns empty list for v1 manifests (bare list).
+- Added `ingest_community_entries(entries, db_path) -> int`: writes community entries to `runbook_entries` with `source='community'` via `INSERT OR IGNORE` keyed on the federation-stable `id`. Returns count inserted. Best-effort: returns 0 on exception or empty `db_path`.
+- Added `_sync_community_entries(repo, db_path)`: wrapper with error-swallowing so community entry failures cannot break RAG-refresh flow.
+- Updated `run_kb_sync`: calls `_sync_community_entries(repo, db_path)` in both the "no relevant entries" branch and after the main embed loop, when `db_path` is provided.
+
+**Authority ranking (`utils/knowledge/runbook_distiller.py`):**
+- Updated `_load_entries_for_session` SQL `ORDER BY` to rank community entries below local within the same decay bucket: `CASE WHEN COALESCE(source, 'local') = 'local' THEN 0 ELSE 1 END ASC`. Ranking: fresh local > fresh community > decayed local > decayed community.
+- `_write_entries` uses `INSERT OR IGNORE`-compatible path: when a community entry's text matches via `_same_entry`, the entry is reinforced (success_count++) without changing the `source` column. Source stays `'community'`.
+
+**Tests:**
+- `tests/test_runbook_distiller.py`: Updated `_make_db` to import and apply `_migrate_v50`. Added `test_community_entries_rank_below_local` to `TestFamilyScopedEntries`: inserts community entry (success_count=10) and local entry (success_count=1) for same signature, verifies local entry ranks first.
+- `tests/test_kb_ingester.py`: Added `SAMPLE_V2_MANIFEST` fixture (2 valid + 1 flagged entry). Added `TestCommunityEntry` (2 tests), `TestFetchCommunityEntries` (7 tests including v1 manifest, missing fields, flagged exclusion), `TestIngestCommunityEntries` (6 tests including source='community', idempotency, local reinforcement via `_write_entries`, integration via `run_kb_sync`).
+
+**Decisions:**
+- Community entries are keyed by their federation-stable `id` (sha256-based, computed by pueo-kb). `INSERT OR IGNORE` on `id` makes re-sync idempotent.
+- Source ranking is added within each decay bucket so a community entry with a very high success_count still ranks below a fresh local entry — this maintains local instance authority.
+- Local reinforcement of community entries: `_write_entries` already uses `_same_entry` text-overlap matching and `UPDATE success_count++`. No code change needed — reinforcement happens automatically when a local distillation on the same signature produces the same text.
+- Two `_run_gh` calls happen per `run_kb_sync` (manifest for runbooks + manifest for entries). Acceptable for a background sync task running at most daily.
+
+**Test results:**
+- black/flake8: clean
+- mypy: 1 pre-existing `hardware.py:416` error (unchanged)
+- bandit: clean
+- pytest: 7710 passed, 95.60% coverage (above 90% gate)
+
+**All T13 acceptance criteria met:**
+- After `run_kb_sync` against a fork with a community entry, the entry appears in `runbook_entries` with `source='community'` (tested by `test_run_kb_sync_ingests_community_entries`).
+- A subsequent local `_write_entries` on the same signature and text increments `success_count` (tested by `test_local_success_reinforces_community_entry`).
+- Authority ranking query ranks local entry before community entry despite lower success_count (tested by `test_community_entries_rank_below_local`).
+- Full CI gate passes.
+
+**Next session (T14):** D1: Runbook dashboard — entry browser UI.
+
+### 2026-12-19 — Session 033: T13 C3 Ingest community entries — result.json status fix (attempt 2)
+
+**Branch:** `feat/1476-t13-c3-ingest-community-entries-into-run`
+
+**What was done:**
+- Previous session (032) wrote result.json with status `"done"` — invalid enum value. This session re-ran the CI gate to confirm it still passes, then wrote result.json with the correct status `"task_done"`.
+- Full CI gate: black (clean), flake8 (clean), mypy (1 pre-existing hardware.py:416 error from ollama 0.6.3 stubs, also on main), bandit (3 pre-existing B110 nosec warnings from dashboard.py), pytest 7710 passed 95.58% coverage.
+- No code changes: the implementation from session 032 (commit `4f85f8e`) is correct and complete.
+
+**All T13 acceptance criteria remain met** (see session 032 for full details):
+- After `run_kb_sync`, community entries appear in `runbook_entries` with `source='community'` (tested by `test_run_kb_sync_ingests_community_entries`).
+- A subsequent local `_write_entries` on the same signature and text increments `success_count` (tested by `test_local_success_reinforces_community_entry`).
+- Authority ranking query ranks local entry before community entry despite lower success_count (tested by `test_community_entries_rank_below_local`).
+- Full CI gate passes: 7710 passed, 95.58% coverage.

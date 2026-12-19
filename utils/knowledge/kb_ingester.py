@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import json
 import re
+import sqlite3
 import subprocess  # nosec B404 — fixed gh commands; repo validated before use
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
@@ -41,6 +43,19 @@ class ManifestEntry:
         None  # symptom signature (e.g. "repair:*:restart_required")
     )
     version: str = "1"  # integer-string KB seed version for version-preference logic
+
+
+@dataclass
+class CommunityEntry:
+    """An atomic runbook entry contributed from the pueo-kb community (C3)."""
+
+    id: str  # federation-stable sha256-based ID matching pueo-kb's entry ID
+    signature: str
+    kind: str  # decision_rule | pitfall | procedure
+    text: str
+    tool: Optional[str] = None
+    ha_version: Optional[str] = None
+    state: str = "candidate"  # candidate | validated
 
 
 def _ingest_key(entry: ManifestEntry) -> str:
@@ -204,6 +219,93 @@ def _write_kb_seed_to_db(db_path: str, entry: "ManifestEntry", content: str) -> 
         pass
 
 
+def fetch_community_entries(repo: str) -> list[CommunityEntry]:
+    """Download MANIFEST.json and return parsed community entry records.
+
+    Reads the ``entries`` list from a v2 manifest (``manifest_version: 2``).
+    Skips flagged entries and entries with missing required fields.  Returns an
+    empty list for v1 manifests (bare list) or when ``entries`` is absent.
+    """
+    _validate_repo(repo)
+    raw = _run_gh(["api", f"repos/{repo}/contents/MANIFEST.json"], timeout=30)
+    content = _decode_gh_content(raw)
+    manifest_data = json.loads(content)
+    if not isinstance(manifest_data, dict):
+        return []
+    entries_raw = manifest_data.get("entries", [])
+    if not isinstance(entries_raw, list):
+        return []
+    result: list[CommunityEntry] = []
+    for item in entries_raw:
+        if not isinstance(item, dict):
+            continue
+        state = str(item.get("state") or "candidate")
+        if state == "flagged":
+            continue
+        entry_id = str(item.get("id") or "")
+        sig = str(item.get("signature") or "")
+        kind = str(item.get("kind") or "")
+        text = str(item.get("text") or "")
+        if not all([entry_id, sig, kind, text]):
+            continue
+        result.append(
+            CommunityEntry(
+                id=entry_id,
+                signature=sig,
+                kind=kind,
+                text=text,
+                tool=item.get("tool") or None,
+                ha_version=item.get("ha_version") or None,
+                state=state,
+            )
+        )
+    return result
+
+
+def ingest_community_entries(entries: list[CommunityEntry], db_path: str) -> int:
+    """Write community entries to local ``runbook_entries`` with ``source='community'``.
+
+    Uses the federation-stable entry ID as the primary key — ``INSERT OR IGNORE``
+    ensures re-syncing the same entries is idempotent.  Local verification
+    reinforces community entries the same way as local learned entries: when
+    ``_write_entries`` in ``runbook_distiller`` finds a near-duplicate by text
+    overlap, it increments ``success_count`` on the existing community row.
+
+    Returns the number of rows inserted.  Best-effort: silently returns 0 when
+    the table or ``source`` column does not yet exist (pre-V50 schema).
+    """
+    if not entries or not db_path:
+        return 0
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    count = 0
+    try:
+        with sqlite3.connect(db_path) as conn:
+            for entry in entries:
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO runbook_entries"
+                    " (id, signature, kind, text, tool, episode_refs,"
+                    "  success_count, failure_count, created_at, updated_at,"
+                    "  ha_version, source)"
+                    " VALUES (?, ?, ?, ?, ?, '[]', 0, 0, ?, ?, ?, 'community')",
+                    (
+                        entry.id,
+                        entry.signature,
+                        entry.kind,
+                        entry.text,
+                        entry.tool,
+                        now,
+                        now,
+                        entry.ha_version,
+                    ),
+                )
+                if cursor.rowcount:
+                    count += 1
+            conn.commit()
+    except Exception:  # nosec B110 — best-effort; table may not exist or lack source
+        return 0
+    return count
+
+
 def download_and_embed(
     entries: list[ManifestEntry],
     repo: str,
@@ -332,6 +434,9 @@ def run_kb_sync(
     if not relevant:
         state["all_manifest_ids"] = sorted(all_manifest_ids)
         save_sync_state(cache_dir, state)
+        # C3: still ingest community entries even when no runbook seeds changed.
+        if db_path:
+            _sync_community_entries(repo, db_path)
         return 0
 
     count, new_keys = download_and_embed(
@@ -341,4 +446,28 @@ def run_kb_sync(
     state["ingested_keys"] = sorted(ingested_keys)
     state["all_manifest_ids"] = sorted(all_manifest_ids)
     save_sync_state(cache_dir, state)
+    # C3: ingest community atomic entries into runbook_entries.
+    if db_path:
+        _sync_community_entries(repo, db_path)
     return count
+
+
+def _sync_community_entries(repo: str, db_path: str) -> None:
+    """Fetch community entries from pueo-kb and write them to runbook_entries.
+
+    Best-effort — any error is logged at debug level and swallowed so it cannot
+    break the main RAG-refresh flow.
+    """
+    from utils.core.logging import get_logger
+
+    _log = get_logger(__name__)
+    try:
+        community = fetch_community_entries(repo)
+    except Exception as exc:  # nosec B110
+        _log.debug("community_entries_fetch_failed", repo=repo, error=str(exc))
+        return
+    if not community:
+        return
+    written = ingest_community_entries(community, db_path)
+    if written:
+        _log.info("community_entries_ingested", count=written, repo=repo)

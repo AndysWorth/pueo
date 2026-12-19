@@ -7,13 +7,18 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import sqlite3
+
 from utils.knowledge.kb_ingester import (
+    CommunityEntry,
     KbIngestError,
     ManifestEntry,
     _collection_for_type,
     _ingest_key,
     download_and_embed,
+    fetch_community_entries,
     fetch_manifest,
+    ingest_community_entries,
     load_kb_manifest_ids,
     load_sync_state,
     run_kb_sync,
@@ -894,3 +899,297 @@ class TestRunKbSync:
             )
         assert count == 0
         store.upsert.assert_not_called()
+
+
+# ── SAMPLE_V2_MANIFEST for community entry tests ─────────────────────────────
+
+SAMPLE_V2_MANIFEST = {
+    "manifest_version": 2,
+    "runbooks": [],
+    "entries": [
+        {
+            "id": "e122067258469019",
+            "signature": "repair:sensor:*",
+            "kind": "decision_rule",
+            "text": "When read_config shows missing state_class, add it.",
+            "tool": "read_config",
+            "ha_version": "2026.12",
+            "state": "candidate",
+        },
+        {
+            "id": "e299abcdef012345",
+            "signature": "device:offline:lifx",
+            "kind": "pitfall",
+            "text": "Avoid calling reload when device is off.",
+            "state": "validated",
+        },
+        {
+            "id": "e399flaggedentry0",
+            "signature": "repair:sensor:*",
+            "kind": "pitfall",
+            "text": "This entry is flagged and should be skipped.",
+            "state": "flagged",
+        },
+    ],
+}
+
+
+# ── CommunityEntry dataclass ──────────────────────────────────────────────────
+
+
+class TestCommunityEntry:
+    def test_defaults(self):
+        e = CommunityEntry(
+            id="e122067258469019",
+            signature="repair:sensor:*",
+            kind="decision_rule",
+            text="When read_config shows missing state_class, add it.",
+        )
+        assert e.tool is None
+        assert e.ha_version is None
+        assert e.state == "candidate"
+
+    def test_custom_fields(self):
+        e = CommunityEntry(
+            id="abc123",
+            signature="device:offline:lifx",
+            kind="pitfall",
+            text="Avoid calling reload when device is off.",
+            tool="reload_integration",
+            ha_version="2026.12",
+            state="validated",
+        )
+        assert e.tool == "reload_integration"
+        assert e.ha_version == "2026.12"
+        assert e.state == "validated"
+
+
+# ── fetch_community_entries ───────────────────────────────────────────────────
+
+
+class TestFetchCommunityEntries:
+    def _make_manifest_response(self, data: Any) -> str:
+        return json.dumps({"content": json.dumps(data).encode().hex()})
+
+    def _make_gh_response(self, body: str) -> str:
+        import base64
+
+        b64 = base64.b64encode(body.encode()).decode()
+        return json.dumps({"content": b64, "encoding": "base64"})
+
+    def test_returns_non_flagged_entries(self):
+        manifest_raw = self._make_gh_response(json.dumps(SAMPLE_V2_MANIFEST))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=manifest_raw):
+            entries = fetch_community_entries("owner/kb")
+        assert len(entries) == 2
+
+    def test_flagged_entries_excluded(self):
+        manifest_raw = self._make_gh_response(json.dumps(SAMPLE_V2_MANIFEST))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=manifest_raw):
+            entries = fetch_community_entries("owner/kb")
+        assert all(e.state != "flagged" for e in entries)
+
+    def test_parses_fields_correctly(self):
+        manifest_raw = self._make_gh_response(json.dumps(SAMPLE_V2_MANIFEST))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=manifest_raw):
+            entries = fetch_community_entries("owner/kb")
+        first = next(e for e in entries if e.id == "e122067258469019")
+        assert first.signature == "repair:sensor:*"
+        assert first.kind == "decision_rule"
+        assert first.text == "When read_config shows missing state_class, add it."
+        assert first.tool == "read_config"
+        assert first.ha_version == "2026.12"
+
+    def test_v1_manifest_returns_empty(self):
+        v1_manifest = [
+            {
+                "id": "rb",
+                "type": "runbook",
+                "path": "p.md",
+                "sha256": "s1",
+                "state": "seed",
+            }
+        ]
+        manifest_raw = self._make_gh_response(json.dumps(v1_manifest))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=manifest_raw):
+            entries = fetch_community_entries("owner/kb")
+        assert entries == []
+
+    def test_empty_entries_list_returns_empty(self):
+        v2_empty = {"manifest_version": 2, "runbooks": [], "entries": []}
+        manifest_raw = self._make_gh_response(json.dumps(v2_empty))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=manifest_raw):
+            entries = fetch_community_entries("owner/kb")
+        assert entries == []
+
+    def test_skips_entries_with_missing_required_fields(self):
+        v2_bad = {
+            "manifest_version": 2,
+            "runbooks": [],
+            "entries": [
+                {
+                    "id": "e1",
+                    "signature": "repair:sensor:*",
+                    "kind": "decision_rule",
+                    # text is missing
+                },
+            ],
+        }
+        manifest_raw = self._make_gh_response(json.dumps(v2_bad))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=manifest_raw):
+            entries = fetch_community_entries("owner/kb")
+        assert entries == []
+
+    def test_invalid_repo_raises(self):
+        with patch(
+            "utils.knowledge.kb_ingester._run_gh", side_effect=KbIngestError("fail")
+        ):
+            with pytest.raises(KbIngestError):
+                fetch_community_entries("bad/repo")
+
+
+# ── ingest_community_entries ──────────────────────────────────────────────────
+
+
+def _make_ingester_db(tmp_path: Path, monkeypatch: Any) -> str:
+    """Initialize a fully-migrated DB for community entry ingestion tests."""
+    import agents.ha_agent_advanced as haa
+
+    db_path = str(tmp_path / "state.db")
+    monkeypatch.setattr("config.DB_PATH", db_path)
+    monkeypatch.setattr(haa, "DB_PATH", db_path)
+    haa.init_local_database()
+    return db_path
+
+
+class TestIngestCommunityEntries:
+    def test_inserts_entries_with_community_source(self, tmp_path, monkeypatch):
+        db_path = _make_ingester_db(tmp_path, monkeypatch)
+        entries = [
+            CommunityEntry(
+                id="e122067258469019",
+                signature="repair:sensor:*",
+                kind="decision_rule",
+                text="When read_config shows missing state_class, add it.",
+            )
+        ]
+        count = ingest_community_entries(entries, db_path)
+        assert count == 1
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT source, success_count FROM runbook_entries WHERE id=?",
+                ("e122067258469019",),
+            ).fetchone()
+        assert row is not None
+        assert row[0] == "community"
+        assert row[1] == 0
+
+    def test_idempotent_on_duplicate_id(self, tmp_path, monkeypatch):
+        db_path = _make_ingester_db(tmp_path, monkeypatch)
+        entries = [
+            CommunityEntry(
+                id="e122067258469019",
+                signature="repair:sensor:*",
+                kind="decision_rule",
+                text="When read_config shows missing state_class, add it.",
+            )
+        ]
+        ingest_community_entries(entries, db_path)
+        count2 = ingest_community_entries(entries, db_path)
+        assert count2 == 0
+
+    def test_returns_zero_on_empty_list(self, tmp_path, monkeypatch):
+        db_path = _make_ingester_db(tmp_path, monkeypatch)
+        count = ingest_community_entries([], db_path)
+        assert count == 0
+
+    def test_returns_zero_on_empty_db_path(self):
+        entries = [
+            CommunityEntry(
+                id="e1",
+                signature="repair:sensor:*",
+                kind="decision_rule",
+                text="Some text.",
+            )
+        ]
+        count = ingest_community_entries(entries, "")
+        assert count == 0
+
+    def test_local_success_reinforces_community_entry(self, tmp_path, monkeypatch):
+        """After ingestion, a local distillation matching text bumps success_count."""
+        from utils.knowledge.runbook_distiller import _write_entries
+
+        db_path = _make_ingester_db(tmp_path, monkeypatch)
+        entries = [
+            CommunityEntry(
+                id="e122067258469019",
+                signature="repair:sensor:*",
+                kind="decision_rule",
+                text="When read_config shows missing state_class, add it.",
+            )
+        ]
+        ingest_community_entries(entries, db_path)
+
+        # _write_entries with overlapping text on the same signature should reinforce
+        # Signature: (db_path, signature, episode_id, items[(kind, text, tool)])
+        _write_entries(
+            db_path,
+            "repair:sensor:*",
+            "ep-test-001",
+            [
+                (
+                    "decision_rule",
+                    "When read_config shows missing state_class, add it.",
+                    None,
+                )
+            ],
+        )
+
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT source, success_count FROM runbook_entries WHERE id=?",
+                ("e122067258469019",),
+            ).fetchone()
+        assert row[0] == "community"
+        assert row[1] == 1
+
+    def test_run_kb_sync_ingests_community_entries(self, tmp_path, monkeypatch):
+        """run_kb_sync with db_path calls _sync_community_entries."""
+        import base64
+
+        db_path = _make_ingester_db(tmp_path, monkeypatch)
+        store = MagicMock()
+
+        v2_manifest = {
+            "manifest_version": 2,
+            "runbooks": [],
+            "entries": [
+                {
+                    "id": "e_sync_test_0001",
+                    "signature": "repair:sensor:*",
+                    "kind": "decision_rule",
+                    "text": "community text from sync",
+                    "state": "candidate",
+                }
+            ],
+        }
+        manifest_body = json.dumps(v2_manifest)
+        b64 = base64.b64encode(manifest_body.encode()).decode()
+        manifest_raw = json.dumps({"content": b64, "encoding": "base64"})
+
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=manifest_raw):
+            run_kb_sync(
+                "owner/kb",
+                str(tmp_path),
+                store,
+                integration_profile=[],
+                db_path=db_path,
+            )
+
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT source FROM runbook_entries WHERE id=?",
+                ("e_sync_test_0001",),
+            ).fetchone()
+        assert row is not None
+        assert row[0] == "community"

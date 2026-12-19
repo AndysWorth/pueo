@@ -109,11 +109,17 @@ def _make_db(tmp_path):
         conn.execute(
             "CREATE TABLE user_prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
-        from agents.ha_agent_advanced import _migrate_v42, _migrate_v44, _migrate_v49
+        from agents.ha_agent_advanced import (
+            _migrate_v42,
+            _migrate_v44,
+            _migrate_v49,
+            _migrate_v50,
+        )
 
         _migrate_v42(conn.cursor())
         _migrate_v44(conn.cursor())
         _migrate_v49(conn.cursor())
+        _migrate_v50(conn.cursor())
         conn.commit()
     return db_path
 
@@ -2799,6 +2805,34 @@ class TestFamilyScopedEntries:
         db = str(tmp_path / "empty.db")
         sqlite3.connect(db).close()
         assert _load_entries_for_session(db, "update:addon:matter_server") == []
+
+    def test_community_entries_rank_below_local(self, tmp_path):
+        """Community entries (source='community') sort below local entries."""
+        from utils.knowledge.runbook_distiller import _load_entries_for_session
+
+        db = _make_db(tmp_path)
+        with sqlite3.connect(db) as conn:
+            # Community entry with higher success count than local entry.
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, episode_refs,"
+                " success_count, failure_count, created_at, updated_at, source)"
+                " VALUES ('c1', 'repair:sensor:*', 'decision_rule',"
+                " 'community text with_tool_name', '[]', 10, 0, 'a', 'a', 'community')"
+            )
+            # Local entry with lower success count than community entry.
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, episode_refs,"
+                " success_count, failure_count, created_at, updated_at, source)"
+                " VALUES ('l1', 'repair:sensor:*', 'decision_rule',"
+                " 'local text with_tool_name', '[]', 1, 0, 'b', 'b', 'local')"
+            )
+            conn.commit()
+        entries = _load_entries_for_session(db, "repair:sensor:state_removed")
+        ids = [e["id"] for e in entries]
+        assert ids == [
+            "l1",
+            "c1",
+        ], "Local entry must rank before community entry regardless of success count"
 
 
 # ---------------------------------------------------------------------------
