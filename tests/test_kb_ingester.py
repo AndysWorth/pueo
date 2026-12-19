@@ -221,11 +221,44 @@ class TestFetchManifest:
         with pytest.raises(KbIngestError):
             fetch_manifest("")
 
-    def test_non_list_manifest_raises(self):
-        raw = _make_gh_response(json.dumps({"not": "a list"}))
+    def test_non_object_manifest_raises(self):
+        # A manifest that is neither a list nor a dict raises KbIngestError.
+        raw = _make_gh_response(json.dumps("just a string"))
         with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
             with pytest.raises(KbIngestError):
                 fetch_manifest("owner/pueo-kb")
+
+    def test_v2_manifest_dict_parsed_as_runbooks(self):
+        # Manifest v2 is a dict with manifest_version + runbooks; ingester reads runbooks.
+        v2_manifest = {
+            "manifest_version": 2,
+            "runbooks": [
+                {
+                    "id": "rb_v2",
+                    "type": "runbook",
+                    "path": "runbooks/rb_v2.md",
+                    "sha256": "abc",
+                    "state": "seed",
+                    "integrations": ["all"],
+                    "signature": "repair:*:restart_required",
+                    "version": "1",
+                }
+            ],
+            "entries": [],
+        }
+        raw = _make_gh_response(json.dumps(v2_manifest))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
+            entries = fetch_manifest("owner/pueo-kb")
+        assert len(entries) == 1
+        assert entries[0].id == "rb_v2"
+        assert entries[0].signature == "repair:*:restart_required"
+
+    def test_v2_manifest_dict_no_runbooks_key_returns_empty(self):
+        # A dict manifest without 'runbooks' key returns empty list (not an error).
+        raw = _make_gh_response(json.dumps({"manifest_version": 2, "entries": []}))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
+            entries = fetch_manifest("owner/pueo-kb")
+        assert entries == []
 
     def test_gh_failure_raises(self):
         with patch(

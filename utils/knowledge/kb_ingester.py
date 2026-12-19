@@ -80,8 +80,11 @@ def fetch_manifest(repo: str) -> list[ManifestEntry]:
     raw = _run_gh(["api", f"repos/{repo}/contents/MANIFEST.json"], timeout=30)
     content = _decode_gh_content(raw)
     entries_raw = json.loads(content)
-    if not isinstance(entries_raw, list):
-        raise KbIngestError("MANIFEST.json must be a JSON array.")
+    # Support manifest v2 (dict with manifest_version + runbooks key) and v1 (bare list).
+    if isinstance(entries_raw, dict):
+        entries_raw = entries_raw.get("runbooks", [])
+    elif not isinstance(entries_raw, list):
+        raise KbIngestError("MANIFEST.json must be a JSON array or object.")
     entries = []
     for item in entries_raw:
         if not isinstance(item, dict):
