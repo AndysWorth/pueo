@@ -551,3 +551,14 @@ _Each implementation session appends a dated entry below._
 - 1 pre-existing flaky timing failure (`test_trigger_backup_fails_cleanly`) — passes in isolation (2.38s), fails only under full parallel suite load (5.6s vs 5.0s limit); unrelated to this change
 
 **Next session (T10):** C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion.
+
+### 2026-12-19 — Session 026: T9 B3 — result.json status fix (attempt 2)
+
+**Branch:** `feat/1468-t9-b3-ingester-signature-metadata-bundle`
+
+**What was done:**
+- Previous session (025) wrote result.json with status `"complete"` — invalid enum value. This session re-ran the CI gate to confirm it still passes, then wrote result.json with the correct status `"task_done"`.
+- Full CI gate: black (clean), flake8 (clean), mypy (1 pre-existing hardware.py:416 error from ollama 0.6.3 stubs, also on main), bandit (clean), pytest 7641 passed 95.56% coverage.
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T9).
+
+**All T9 acceptance criteria met** (implementation from session 025, commit `f922c36`).
