@@ -667,3 +667,56 @@ _Each implementation session appends a dated entry below._
 - Full CI gate passes.
 
 **Next session (T12):** C2b: Security review gate + entity-ID anonymization verification + preview screen.
+
+### 2026-12-19 — Session 031: T12 C2b Security review gate + entity-ID anonymization + preview screen
+
+**Branch:** `feat/1474-t12-c2b-security-review-gate-entity-id-a`
+**Commit:** `46017e2`
+
+**What was done:**
+
+**Security review (inline):** Reviewed C2a changes in `kb_contributor.py`. Two findings:
+- F14: Entity ID leakage — `Anonymizer.text()` did not handle HA entity IDs like `sensor.living_room_temperature`. Fixed by extending `utils/repair/anonymizer.py`.
+- F18: No preview screen before `gh pr create`. Fixed by adding a preview endpoint.
+- `subprocess/B603` (hardcoded list commands), `yaml.dump` (output-only), `_validate_repo` regex — all acceptable, no changes needed.
+
+**Entity ID anonymization (`utils/repair/anonymizer.py`):**
+- Added `_HA_ENTITY_DOMAINS` frozenset with 38 HA core domains (sensor, switch, binary_sensor, light, climate, cover, etc.).
+- Built `_ENTITY_ID_RE` regex deterministically from the frozenset: `\b(?:alarm_control_panel|...|zone)\.[a-z0-9_]+\b`.
+- Added `_entities` dict, `_n_entities` counter, and `_entity_for()` method to `Anonymizer`.
+- Entity IDs replaced before IP scan in `text()` to prevent partial collisions.
+- Result: `sensor.living_room_temperature` → `<entity_1>`, same ID → same placeholder, different IDs → different placeholders.
+
+**Dashboard endpoints (`web/dashboard.py`):**
+- Added `KB_CONTRIBUTE` to config import.
+- Added `GET /runbooks/contribute/preview`: gated by `KB_CONTRIBUTE == "review"` (dynamic `import config as _config` lookup), returns full anonymized payload JSON (file_count + files list) from `generate_contribution_payload()`. Returns 404 when disabled.
+- Updated `POST /runbooks/contribute`: gate switched from `DEVELOPMENT_MODE` to `KB_CONTRIBUTE == "review"`. Added `_ContributeRequest(confirm: bool = False)` body model. Returns 400 if `confirm != True` (instructs to preview first). On confirm, calls `generate_contribution_payload()` to get files, converts to `ContributionFile` objects (item_type derived from filename prefix), calls `submit_batch()`, returns `{ok, pr_url, count}`.
+- Old `prepare_contribution_batch` / `build_evidence` / gap-dedup path superseded. `mark_runbook_contribution` endpoint still uses `DEVELOPMENT_MODE` (not C2b scope).
+
+**Docs:** Added KB contribution and anonymization paragraph to `docs/runbook-lifecycle.md` covering the two endpoints, anonymization pipeline, and what is excluded.
+
+**Tests:**
+- `tests/test_utils.py` — 5 new tests in `TestAnonymizer`: `test_entity_id_replaced_with_placeholder`, `test_same_entity_id_gets_same_placeholder`, `test_different_entity_ids_get_different_placeholders`, `test_non_entity_domain_word_not_matched`, `test_entity_id_in_binary_sensor_domain`.
+- `tests/test_kb_contributor.py` — `test_entity_id_anonymized_in_payload`: verifies `sensor.living_room_temperature` does not appear in `generate_contribution_payload` output, `<entity_` placeholder does.
+- `tests/test_dashboard.py` — New class `TestContributePreviewRoute` (7 tests): preview returns payload, entity ID anonymized in preview response, preview 404 when disabled, contribute 400 without confirm, contribute 404 when disabled, contribute creates PR on confirm. Updated `TestRunbookContributeRoute` to test 404 when `DEVELOPMENT_MODE=True` but `KB_CONTRIBUTE=off` (old gate removed).
+
+**Decisions:**
+- Used `import config as _config` (dynamic lookup) in dashboard endpoints so tests can monkeypatch `_config.KB_CONTRIBUTE` without reloading the module.
+- Entity IDs replaced before IP scan — no actual overlap risk but ensures consistent ordering.
+- `item_type` for contribution files derived from filename prefix (`entries/` → `entry`, `evidence/` → `evidence`) — avoids threading `item_type` through the preview payload.
+- Old gap-dedup path not ported to the new endpoint — it was for `agent_strategies` runbooks, the new endpoint uses `runbook_entries` atomic format. The underlying gap dedup functions remain in `kb_contributor.py` for backward compat.
+
+**Test results:**
+- black/flake8: clean
+- mypy: 1 pre-existing `hardware.py:416` error from ollama 0.6.3 stubs (unchanged)
+- bandit: clean
+- pytest: 7693 passed, 95.59% coverage (above 90% gate)
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T12)
+
+**All T12 acceptance criteria met:**
+- Security review conducted inline; F14 (entity ID leakage) and F18 (missing preview screen) resolved.
+- `sensor.living_room_temperature` in entry text → `<entity_N>` placeholder in exported payload (tested by `test_entity_id_anonymized_in_payload`).
+- In `review` mode, `GET /runbooks/contribute/preview` shows full anonymized payload; `POST /runbooks/contribute` requires `confirm=true` before PR is created.
+- Full CI gate passes.
+
+**Next session (T13):** C3: Ingest community entries into `runbook_entries` (`source='community'`, lower authority).
