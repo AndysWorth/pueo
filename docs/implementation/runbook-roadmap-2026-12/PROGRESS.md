@@ -9,9 +9,9 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 5/25 tasks done; current: T6: A5: Export `registered_tools.json` from Pueo CI [in_progress, stage verified]
-- **Sessions:** 16; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-19T04:28:08+00:00
+- **Progress:** 6/25 tasks done; current: T7: B1: Import 34 signatured local seeds into pueo-kb [in_progress, stage verified]
+- **Sessions:** 19; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-19T05:32:22+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
@@ -20,8 +20,8 @@ _Maintained by orcher — do not edit this block by hand._
 | T3 | A3a: Entry IDs in injected learned chunk | done | #1456 | [#1457](https://github.com/AndysWorth/pueo/pull/1457) | `e5726f82f` |
 | T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | done | #1458 | [#1459](https://github.com/AndysWorth/pueo/pull/1459) | `cc0ea24b8` |
 | T5 | A4: Entry `ha_version` + 90-day decay | done | #1460 | [#1461](https://github.com/AndysWorth/pueo/pull/1461) | `1beded4c1` |
-| T6 | A5: Export `registered_tools.json` from Pueo CI | in_progress | #1462 |  |  |
-| T7 | B1: Import 34 signatured local seeds into pueo-kb | todo |  |  |  |
+| T6 | A5: Export `registered_tools.json` from Pueo CI | done | #1462 | [#1463](https://github.com/AndysWorth/pueo/pull/1463) | `2124c59d3` |
+| T7 | B1: Import 34 signatured local seeds into pueo-kb | in_progress | #1464 |  |  |
 | T8 | B2: pueo-kb CI structural lint | todo |  |  |  |
 | T9 | B3: Ingester signature metadata + bundled snapshot fallback | todo |  |  |  |
 | T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | todo |  |  |  |
