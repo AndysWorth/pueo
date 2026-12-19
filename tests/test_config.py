@@ -1133,6 +1133,26 @@ class TestHAUpdateManagerConfig:
 
         assert config.DEVELOPMENT_MODE is True
 
+    def test_kb_contribute_default(self, isolated_config):
+        importlib.reload(sys.modules["config"])
+        import config
+
+        assert config.KB_CONTRIBUTE == "off"
+
+    def test_kb_contribute_from_yaml(self, isolated_config):
+        isolated_config.write_text(yaml.dump({"agent": {"kb_contribute": "review"}}))
+        importlib.reload(sys.modules["config"])
+        import config
+
+        assert config.KB_CONTRIBUTE == "review"
+
+    def test_kb_contribute_case_folded(self, isolated_config):
+        isolated_config.write_text(yaml.dump({"agent": {"kb_contribute": "Review"}}))
+        importlib.reload(sys.modules["config"])
+        import config
+
+        assert config.KB_CONTRIBUTE == "review"
+
     def test_chat_allow_tool_registration_default(self, isolated_config):
         importlib.reload(sys.modules["config"])
         import config

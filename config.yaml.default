@@ -170,6 +170,9 @@ agent:
                                     # cloud: immediately escalate to the cloud LLM (requires LLM_PROVIDER=both/cloud)
                                     # cloud_then_hitl: try cloud first; fall back to HITL if billing cap exceeded
   # development_mode: false  # Unlock dev-only surfaces: Runbook Review tab, cloud escalation cards, KB submission, code proposals, debug toggle
+  # kb_contribute: "off"  # Contribute anonymized learned entries to pueo-kb: off | review
+  #   off: KB contribution is disabled (default)
+  #   review: generate the anonymized payload locally; a preview screen lets you open the PR
   # debug_level: 0         # 0=off, 1=debug (tool previews + LLM headers), 2=verbose (full payloads), 3=ultra (RAG internals).
   # debug_episode_retention_days: 30  # Delete episode HTML files older than this many days
   # prevent_idle_sleep: false

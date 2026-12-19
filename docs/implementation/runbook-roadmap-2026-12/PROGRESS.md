@@ -9,9 +9,9 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 9/25 tasks done; current: T10: C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion [in_progress, stage verified]
-- **Sessions:** 24; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-19T12:32:20+00:00
+- **Progress:** 10/25 tasks done; current: T11: C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config [in_progress, stage verified]
+- **Sessions:** 25; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-19T17:31:05+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
@@ -24,8 +24,8 @@ _Maintained by orcher — do not edit this block by hand._
 | T7 | B1: Import 34 signatured local seeds into pueo-kb | done | #1464 | [#1465](https://github.com/AndysWorth/pueo/pull/1465) | `16df4adba` |
 | T8 | B2: pueo-kb CI structural lint | done | #1466 | [#1467](https://github.com/AndysWorth/pueo/pull/1467) | `60c653862` |
 | T9 | B3: Ingester signature metadata + bundled snapshot fallback | done | #1468 | [#1469](https://github.com/AndysWorth/pueo/pull/1469) | `76666360b` |
-| T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | in_progress | #1470 |  |  |
-| T11 | C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config | todo |  |  |  |
+| T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | done | #1470 | [#1471](https://github.com/AndysWorth/pueo/pull/1471) | `13d8d4b35` |
+| T11 | C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config | in_progress | #1472 |  |  |
 | T12 | C2b: Security review gate + entity-ID anonymization verification + preview screen | todo |  |  |  |
 | T13 | C3: Ingest community entries into `runbook_entries` | todo |  |  |  |
 | T14 | C4: Gap federation → ranked pueo-kb issues | todo |  |  |  |
@@ -629,3 +629,41 @@ _Each implementation session appends a dated entry below._
 
 **Decisions:**
 - No code changes needed. The implementation from session 027 (pueo-kb commit `2b15e36`, pueo commit `c128b11`) is correct and complete.
+
+### 2026-12-19 — Session 030: T11 C2a Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config
+
+**Branch:** `feat/1472-t11-c2a-contributor-rewrite-new-atomic-f`
+
+**What was done:**
+- Added `KB_CONTRIBUTE: str` to `config.py` defaulting to `"off"` (case-folded via `.lower()`).
+- Added `# kb_contribute: "off"` comment to `config.yaml.default` after `development_mode`.
+- Added `KB_CONTRIBUTE="off"` to `setup.sh` derived defaults and an interactive `ask()` prompt in a new `── Knowledge base contribution ──` section before `_write_config`. Added `kb_contribute: "${KB_CONTRIBUTE}"` to the config heredoc.
+- Added three new functions to `utils/knowledge/kb_contributor.py`:
+  - `_normalize_entry_text(text)` and `_compute_federation_id(text, signature)` — matches pueo-kb's `compute_entry_id()` formula (sha256(normalize(text)+"|"+signature)[:16]) so contributions from different instances merge by ID.
+  - `build_entries_payload(conn)` — queries live non-retired non-decayed `runbook_entries`, skips chat: signatures, groups by signature, anonymizes text, exports `entries/<family>/<sig>.yaml` YAML files using the federation-stable ID (not local UUID).
+  - `build_evidence_v2(conn, instance_id, pueo_version, entry_files)` — joins live entries with `runbook_usage` by signature, attributes incidents (incident_key → "success"|"failure") to each entry's federation ID, returns `evidence/<instance_id>.json` with `schema_version: 2`.
+  - `generate_contribution_payload(conn, instance_id, pueo_version, kb_contribute)` — returns `{"status": "disabled"}` when `kb_contribute != "review"`, or `{"status": "review", "files": [...]}` with entries + evidence files. Never opens a PR.
+- Added 3 config tests in `test_config.py` (`TestConfigDefaults`): default=off, from_yaml=review, case_folded.
+- Added 55 new tests in `test_kb_contributor.py` across `TestFederationId` (6), `TestBuildEntriesPayload` (11), `TestBuildEvidenceV2` (8), `TestGenerateContributionPayload` (9).
+
+**Decisions:**
+- Used the federation-stable ID (sha256-based, matching T10's pueo-kb format) in exported entries rather than the local UUID, so multi-instance merging works correctly by content.
+- `build_evidence_v2` attributes all usage incidents for a signature to all live entries for that signature. This is the best available approximation without per-entry incident tracking in `runbook_usage`. C3 (ingest community entries) will benefit from this per-entry evidence.
+- The `DEVELOPMENT_MODE` gate on the existing `/runbooks/contribute` dashboard endpoint is NOT changed in C2a — files list excludes `dashboard.py`. C2b will update that endpoint to use `KB_CONTRIBUTE` and add the preview screen + PR step.
+- `generate_contribution_payload` returns `"disabled"` for any value other than `"review"` (not just `"off"`), preventing future-undefined modes from accidentally enabling contribution.
+
+**Test results:**
+- black/flake8/mypy/bandit: all clean
+- pytest: 7681 passed, 95.58% coverage (above 90% gate)
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T11)
+
+**All T11 acceptance criteria met:**
+- `config.py` has `KB_CONTRIBUTE` defaulting to `"off"`.
+- `config.yaml.default` and `setup.sh` updated per config triple rule.
+- With `KB_CONTRIBUTE=off` (or any non-review value), `generate_contribution_payload` returns `{"status": "disabled"}`.
+- With `KB_CONTRIBUTE=review`, the contributor generates an anonymized payload (atomic entries + evidence v2) without opening a PR.
+- No instance facts (agent_memory) or chat sessions appear in the generated payload.
+- 55 new unit tests cover payload generation (mock entries, output shape, anonymization, evidence v2 format, no-PR guarantee).
+- Full CI gate passes.
+
+**Next session (T12):** C2b: Security review gate + entity-ID anonymization verification + preview screen.

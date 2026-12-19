@@ -621,6 +621,7 @@ if $WRITE_CONFIG; then
     LOG_THRESHOLD="0.7"
     SELF_HEALING="true"
     DEVELOPMENT_MODE="false"
+    KB_CONTRIBUTE="off"
     PREVENT_IDLE_SLEEP="false"
     DEBUG_LEVEL="0"
     DEBUG_MODE="false"
@@ -946,6 +947,17 @@ if $WRITE_CONFIG; then
         fi
     fi
 
+    # ── Knowledge base contribution ───────────────────────────────────────────────
+    echo
+    echo "  ── Knowledge base contribution ────────────────────────────────────────"
+    echo "  Pueo can contribute anonymized learned entries (decision rules,"
+    echo "  pitfalls, procedure notes) to pueo-kb, the community runbook library."
+    echo "  'off'    — no contribution (default)"
+    echo "  'review' — generate the anonymized payload locally; a preview screen"
+    echo "             in the Runbooks tab lets you inspect it before opening a PR."
+    echo
+    ask "KB contribution mode (off/review)"  "off"  KB_CONTRIBUTE
+
     # ── Write config ─────────────────────────────────────────────────────────────
     _write_config() {
         local dest="$1"
@@ -1020,6 +1032,7 @@ agent:
   dashboard_port: ${DASHBOARD_PORT}
   timeline_page_size: 25             # Number of events shown per page on the Timeline tab
   development_mode: ${DEVELOPMENT_MODE}
+  kb_contribute: "${KB_CONTRIBUTE}"
   prevent_idle_sleep: ${PREVENT_IDLE_SLEEP}
   debug_level: ${DEBUG_LEVEL}         # 0=off 1=debug 2=verbose 3=ultra; debug_mode/debug_verbose below are legacy
   debug_mode: ${DEBUG_MODE}

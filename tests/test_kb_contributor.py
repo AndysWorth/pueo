@@ -12,12 +12,17 @@ import yaml
 from utils.knowledge.kb_contributor import (
     ContributionFile,
     KbContributeError,
+    _compute_federation_id,
     _is_federatable,
+    _normalize_entry_text,
     _runbook_to_markdown,
     _submit_blocking,
+    build_entries_payload,
     build_evidence,
+    build_evidence_v2,
     compute_kb_id,
     gap_contribution_key,
+    generate_contribution_payload,
     load_contributed_gap_keys,
     mark_gaps_contributed,
     prepare_contribution_batch,
@@ -610,3 +615,527 @@ class TestGapContributionTracking:
         rb = {"id": "r", "signature": "repair:zha:x", "approach": "a"}
         batch = prepare_contribution_batch([rb], skip_gap_keys={"kb:gap_contributed:x"})
         assert [f.item_type for f in batch] == ["runbook"]
+
+
+# ── _compute_federation_id / _normalize_entry_text ────────────────────────────
+
+
+class TestFederationId:
+    def test_normalize_lowercases_and_collapses_whitespace(self):
+        assert _normalize_entry_text("  Hello  World  ") == "hello world"
+
+    def test_federation_id_is_16_hex_chars(self):
+        fed_id = _compute_federation_id("some rule text", "repair:zha:device_offline")
+        assert len(fed_id) == 16
+        assert all(c in "0123456789abcdef" for c in fed_id)
+
+    def test_federation_id_is_deterministic(self):
+        sig = "repair:config:yaml"
+        text = "When YAML is invalid, check indentation."
+        assert _compute_federation_id(text, sig) == _compute_federation_id(text, sig)
+
+    def test_federation_id_different_text_different_id(self):
+        sig = "repair:zha:x"
+        assert _compute_federation_id("rule A", sig) != _compute_federation_id(
+            "rule B", sig
+        )
+
+    def test_federation_id_different_sig_different_id(self):
+        text = "same rule text"
+        assert _compute_federation_id(text, "repair:a:b") != _compute_federation_id(
+            text, "repair:a:c"
+        )
+
+    def test_federation_id_case_insensitive_match(self):
+        """Normalization collapses case so IDs match across caps differences."""
+        sig = "repair:zha:x"
+        assert _compute_federation_id("Rule text.", sig) == _compute_federation_id(
+            "rule text.", sig
+        )
+
+
+# ── build_entries_payload ─────────────────────────────────────────────────────
+
+
+def _entries_conn(rows: list[dict] | None = None) -> sqlite3.Connection:
+    """In-memory DB with runbook_entries table, optionally pre-populated."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE runbook_entries ("
+        "  id TEXT PRIMARY KEY,"
+        "  signature TEXT NOT NULL,"
+        "  kind TEXT NOT NULL,"
+        "  text TEXT NOT NULL,"
+        "  tool TEXT,"
+        "  ha_version TEXT,"
+        "  retired_at TEXT,"
+        "  decayed INTEGER NOT NULL DEFAULT 0"
+        ")"
+    )
+    for r in rows or []:
+        conn.execute(
+            "INSERT INTO runbook_entries (id, signature, kind, text, tool, ha_version,"
+            " retired_at, decayed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                r.get("id", "uuid-1"),
+                r["signature"],
+                r.get("kind", "decision_rule"),
+                r["text"],
+                r.get("tool"),
+                r.get("ha_version"),
+                r.get("retired_at"),
+                r.get("decayed", 0),
+            ),
+        )
+    return conn
+
+
+class TestBuildEntriesPayload:
+    def _live_entry(
+        self, sig: str = "repair:zha:device_offline", text: str = "a"
+    ) -> dict:
+        return {"id": "uuid-1", "signature": sig, "kind": "decision_rule", "text": text}
+
+    def test_returns_yaml_files_with_entries_prefix(self):
+        conn = _entries_conn([self._live_entry()])
+        files = build_entries_payload(conn)
+        assert len(files) == 1
+        assert files[0].filename.startswith("entries/repair/")
+        assert files[0].filename.endswith(".yaml")
+        assert files[0].item_type == "entry"
+
+    def test_entries_grouped_by_signature(self):
+        sig = "repair:zha:device_offline"
+        rows = [
+            {"id": "u1", "signature": sig, "kind": "decision_rule", "text": "rule 1"},
+            {"id": "u2", "signature": sig, "kind": "pitfall", "text": "pitfall 1"},
+        ]
+        conn = _entries_conn(rows)
+        files = build_entries_payload(conn)
+        assert len(files) == 1
+        parsed = yaml.safe_load(files[0].content)
+        assert parsed["signature"] == sig
+        assert len(parsed["entries"]) == 2
+
+    def test_different_signatures_produce_separate_files(self):
+        rows = [
+            {
+                "id": "u1",
+                "signature": "repair:a:x",
+                "kind": "decision_rule",
+                "text": "r1",
+            },
+            {
+                "id": "u2",
+                "signature": "repair:b:y",
+                "kind": "decision_rule",
+                "text": "r2",
+            },
+        ]
+        conn = _entries_conn(rows)
+        files = build_entries_payload(conn)
+        assert len(files) == 2
+
+    def test_chat_entries_excluded(self):
+        conn = _entries_conn(
+            [
+                {
+                    "id": "u1",
+                    "signature": "chat:repair:x",
+                    "kind": "decision_rule",
+                    "text": "t",
+                },
+            ]
+        )
+        files = build_entries_payload(conn)
+        assert files == []
+
+    def test_retired_entries_excluded(self):
+        conn = _entries_conn(
+            [
+                {
+                    "id": "u1",
+                    "signature": "repair:zha:x",
+                    "kind": "decision_rule",
+                    "text": "retired",
+                    "retired_at": "2026-01-01T00:00:00Z",
+                }
+            ]
+        )
+        files = build_entries_payload(conn)
+        assert files == []
+
+    def test_decayed_entries_excluded(self):
+        conn = _entries_conn(
+            [
+                {
+                    "id": "u1",
+                    "signature": "repair:zha:x",
+                    "kind": "decision_rule",
+                    "text": "decayed",
+                    "decayed": 1,
+                }
+            ]
+        )
+        files = build_entries_payload(conn)
+        assert files == []
+
+    def test_federation_id_in_exported_entry(self):
+        text = "When device offline, check radio."
+        sig = "repair:zha:device_offline"
+        conn = _entries_conn([{"id": "local-uuid", "signature": sig, "text": text}])
+        files = build_entries_payload(conn)
+        parsed = yaml.safe_load(files[0].content)
+        expected_id = _compute_federation_id(text, sig)
+        assert parsed["entries"][0]["id"] == expected_id
+
+    def test_text_is_anonymized(self):
+        text = "Connect to 192.168.1.5 for diagnosis."
+        conn = _entries_conn(
+            [
+                {
+                    "id": "u1",
+                    "signature": "repair:zha:x",
+                    "kind": "decision_rule",
+                    "text": text,
+                }
+            ]
+        )
+        files = build_entries_payload(conn)
+        assert "192.168.1.5" not in files[0].content
+        assert "<host_" in files[0].content
+
+    def test_tool_and_ha_version_included_when_set(self):
+        conn = _entries_conn(
+            [
+                {
+                    "id": "u1",
+                    "signature": "repair:zha:x",
+                    "kind": "procedure",
+                    "text": "call read_logs",
+                    "tool": "read_logs",
+                    "ha_version": "2026.12.0",
+                }
+            ]
+        )
+        files = build_entries_payload(conn)
+        parsed = yaml.safe_load(files[0].content)
+        entry = parsed["entries"][0]
+        assert entry["tool"] == "read_logs"
+        assert entry["ha_version"] == "2026.12.0"
+
+    def test_tool_omitted_when_null(self):
+        conn = _entries_conn(
+            [
+                {
+                    "id": "u1",
+                    "signature": "repair:zha:x",
+                    "kind": "decision_rule",
+                    "text": "t",
+                }
+            ]
+        )
+        files = build_entries_payload(conn)
+        parsed = yaml.safe_load(files[0].content)
+        assert "tool" not in parsed["entries"][0]
+
+    def test_empty_db_returns_empty_list(self):
+        conn = _entries_conn([])
+        assert build_entries_payload(conn) == []
+
+
+# ── build_evidence_v2 ─────────────────────────────────────────────────────────
+
+
+def _ev2_conn(
+    entries: list[dict] | None = None,
+    usage: list[dict] | None = None,
+) -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE runbook_entries ("
+        "  id TEXT PRIMARY KEY, signature TEXT NOT NULL,"
+        "  kind TEXT NOT NULL DEFAULT 'decision_rule',"
+        "  text TEXT NOT NULL, tool TEXT, ha_version TEXT,"
+        "  retired_at TEXT,"
+        "  decayed INTEGER NOT NULL DEFAULT 0"
+        ")"
+    )
+    conn.execute(
+        "CREATE TABLE runbook_usage ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  strategy_id TEXT NOT NULL, signature TEXT,"
+        "  outcome TEXT NOT NULL, incident_key VARCHAR"
+        ")"
+    )
+    for e in entries or []:
+        conn.execute(
+            "INSERT INTO runbook_entries"
+            " (id, signature, kind, text, tool, ha_version, retired_at, decayed)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                e["id"],
+                e["signature"],
+                e.get("kind", "decision_rule"),
+                e["text"],
+                e.get("tool"),
+                e.get("ha_version"),
+                e.get("retired_at"),
+                e.get("decayed", 0),
+            ),
+        )
+    for u in usage or []:
+        conn.execute(
+            "INSERT INTO runbook_usage (strategy_id, signature, outcome, incident_key)"
+            " VALUES (?, ?, ?, ?)",
+            (
+                u.get("strategy_id", "rb1"),
+                u["signature"],
+                u["outcome"],
+                u.get("incident_key"),
+            ),
+        )
+    return conn
+
+
+class TestBuildEvidenceV2:
+    def test_no_entries_returns_none(self):
+        conn = _ev2_conn()
+        assert build_evidence_v2(conn, "inst-1", "0.1.0") is None
+
+    def test_no_usage_rows_returns_none(self):
+        conn = _ev2_conn(
+            entries=[{"id": "u1", "signature": "repair:zha:x", "text": "rule"}]
+        )
+        assert build_evidence_v2(conn, "inst-1", "0.1.0") is None
+
+    def test_null_incident_key_excluded(self):
+        sig = "repair:zha:x"
+        conn = _ev2_conn(
+            entries=[{"id": "u1", "signature": sig, "text": "rule"}],
+            usage=[{"signature": sig, "outcome": "success", "incident_key": None}],
+        )
+        assert build_evidence_v2(conn, "inst-1", "0.1.0") is None
+
+    def test_chat_signature_excluded(self):
+        sig = "chat:unclassified"
+        conn = _ev2_conn(
+            entries=[{"id": "u1", "signature": sig, "text": "rule"}],
+            usage=[
+                {
+                    "signature": sig,
+                    "outcome": "success",
+                    "incident_key": f"{sig}|d|2026-01-01",
+                }
+            ],
+        )
+        assert build_evidence_v2(conn, "inst-1", "0.1.0") is None
+
+    def test_returns_v2_format(self):
+        sig = "repair:zha:device_offline"
+        text = "When device offline, restart integration."
+        conn = _ev2_conn(
+            entries=[{"id": "u1", "signature": sig, "text": text}],
+            usage=[
+                {
+                    "signature": sig,
+                    "outcome": "success",
+                    "incident_key": f"{sig}|dev1|2026-01-01",
+                }
+            ],
+        )
+        result = build_evidence_v2(conn, "inst-abc", "0.1.0")
+        assert result is not None
+        assert result.filename == "evidence/inst-abc.json"
+        payload = json.loads(result.content)
+        assert payload["schema_version"] == 2
+        assert payload["instance_id"] == "inst-abc"
+        assert payload["pueo_version"] == "0.1.0"
+        assert "entries" in payload
+
+    def test_incident_attributed_to_entry(self):
+        sig = "repair:zha:device_offline"
+        text = "Call read_logs."
+        inc = f"{sig}|dev1|2026-01-01"
+        conn = _ev2_conn(
+            entries=[{"id": "u1", "signature": sig, "text": text}],
+            usage=[{"signature": sig, "outcome": "success", "incident_key": inc}],
+        )
+        result = build_evidence_v2(conn, "inst-1", "0.1.0")
+        payload = json.loads(result.content)
+        fed_id = _compute_federation_id(text, sig)
+        assert fed_id in payload["entries"]
+        assert payload["entries"][fed_id]["incidents"][inc] == "success"
+
+    def test_failure_outcome_stored_correctly(self):
+        sig = "repair:zha:y"
+        text = "Call read_config."
+        inc = f"{sig}|dev2|2026-01-02"
+        conn = _ev2_conn(
+            entries=[{"id": "u1", "signature": sig, "text": text}],
+            usage=[{"signature": sig, "outcome": "failed", "incident_key": inc}],
+        )
+        result = build_evidence_v2(conn, "inst-1", "0.1.0")
+        payload = json.loads(result.content)
+        fed_id = _compute_federation_id(text, sig)
+        assert payload["entries"][fed_id]["incidents"][inc] == "failure"
+
+    def test_incident_deduplication_last_wins(self):
+        """Same incident_key with two outcomes: second write wins (last wins)."""
+        sig = "repair:zha:z"
+        text = "some rule"
+        inc = f"{sig}|dev1|2026-01-03"
+        conn = _ev2_conn(
+            entries=[{"id": "u1", "signature": sig, "text": text}],
+            usage=[
+                {"signature": sig, "outcome": "success", "incident_key": inc},
+                {"signature": sig, "outcome": "failed", "incident_key": inc},
+            ],
+        )
+        result = build_evidence_v2(conn, "inst-1", "0.1.0")
+        payload = json.loads(result.content)
+        fed_id = _compute_federation_id(text, sig)
+        # Only one entry per incident_key — latest write wins
+        assert len(payload["entries"][fed_id]["incidents"]) == 1
+
+    def test_retired_entries_not_attributed(self):
+        sig = "repair:zha:w"
+        text = "retired rule"
+        inc = f"{sig}|dev1|2026-01-01"
+        conn = _ev2_conn(
+            entries=[
+                {"id": "u1", "signature": sig, "text": text, "retired_at": "2026-01-01"}
+            ],
+            usage=[{"signature": sig, "outcome": "success", "incident_key": inc}],
+        )
+        assert build_evidence_v2(conn, "inst-1", "0.1.0") is None
+
+
+# ── generate_contribution_payload ─────────────────────────────────────────────
+
+
+class TestGenerateContributionPayload:
+    def _conn_with_entry(
+        self, sig: str = "repair:zha:device_offline", text: str = "Call read_logs."
+    ) -> sqlite3.Connection:
+        entries = [{"id": "u1", "signature": sig, "text": text}]
+        usage = [
+            {
+                "signature": sig,
+                "outcome": "success",
+                "incident_key": f"{sig}|dev1|2026-01-01",
+            }
+        ]
+        return _ev2_conn(entries, usage)
+
+    def test_disabled_when_off(self):
+        conn = self._conn_with_entry()
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="off"
+        )
+        assert result["status"] == "disabled"
+        assert "files" not in result
+
+    def test_disabled_when_unknown_mode(self):
+        conn = self._conn_with_entry()
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="auto"
+        )
+        assert result["status"] == "disabled"
+
+    def test_review_returns_files(self):
+        conn = self._conn_with_entry()
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="review"
+        )
+        assert result["status"] == "review"
+        assert isinstance(result["files"], list)
+        assert len(result["files"]) >= 1
+
+    def test_review_files_have_filename_and_content(self):
+        conn = self._conn_with_entry()
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="review"
+        )
+        for f in result["files"]:
+            assert "filename" in f
+            assert "content" in f
+            assert f["filename"]
+            assert f["content"]
+
+    def test_no_instance_facts_in_payload(self):
+        """agent_memory rows do NOT appear in the payload."""
+        entries = [{"id": "u1", "signature": "repair:zha:x", "text": "rule"}]
+        usage = [
+            {
+                "signature": "repair:zha:x",
+                "outcome": "success",
+                "incident_key": "repair:zha:x|dev1|2026-01-01",
+            }
+        ]
+        conn = _ev2_conn(entries, usage)
+        # Add agent_memory table (would be in a real DB) — fact should not appear
+        conn.execute(
+            "CREATE TABLE agent_memory "
+            "(id TEXT PRIMARY KEY, key TEXT, content TEXT, signature TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO agent_memory VALUES ('m1', 'device_quirk', 'secret fact', 'repair:zha:x')"
+        )
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="review"
+        )
+        full_text = json.dumps(result)
+        assert "secret fact" not in full_text
+
+    def test_no_chat_sessions_in_payload(self):
+        entries = [
+            {"id": "u1", "signature": "repair:zha:x", "text": "real rule"},
+            {"id": "u2", "signature": "chat:repair:x", "text": "chat rule"},
+        ]
+        usage = [
+            {
+                "signature": "repair:zha:x",
+                "outcome": "success",
+                "incident_key": "repair:zha:x|dev1|2026-01-01",
+            },
+            {
+                "signature": "chat:repair:x",
+                "outcome": "success",
+                "incident_key": "chat:repair:x|dev1|2026-01-01",
+            },
+        ]
+        conn = _ev2_conn(entries, usage)
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="review"
+        )
+        filenames = [f["filename"] for f in result["files"]]
+        assert not any("chat" in fn for fn in filenames)
+
+    def test_entries_text_anonymized_in_payload(self):
+        text = "Connect to 10.0.0.5 for repair."
+        conn = self._conn_with_entry(text=text)
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="review"
+        )
+        full_content = "".join(f["content"] for f in result["files"])
+        assert "10.0.0.5" not in full_content
+
+    def test_evidence_v2_format_in_payload(self):
+        conn = self._conn_with_entry()
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="review"
+        )
+        ev_files = [f for f in result["files"] if f["filename"].startswith("evidence/")]
+        assert len(ev_files) == 1
+        payload = json.loads(ev_files[0]["content"])
+        assert payload["schema_version"] == 2
+
+    def test_no_pr_opened(self):
+        """generate_contribution_payload must not call _submit_blocking or submit_batch."""
+        conn = self._conn_with_entry()
+        with patch("utils.knowledge.kb_contributor._submit_blocking") as mock_sub:
+            generate_contribution_payload(
+                conn, "inst-1", "0.1.0", kb_contribute="review"
+            )
+        mock_sub.assert_not_called()
