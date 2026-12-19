@@ -9,9 +9,9 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 6/25 tasks done; current: T7: B1: Import 34 signatured local seeds into pueo-kb [in_progress, stage verified]
-- **Sessions:** 19; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-19T05:32:22+00:00
+- **Progress:** 7/25 tasks done; current: T8: B2: pueo-kb CI structural lint [in_progress, stage verified]
+- **Sessions:** 20; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-19T06:03:25+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
@@ -21,8 +21,8 @@ _Maintained by orcher — do not edit this block by hand._
 | T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | done | #1458 | [#1459](https://github.com/AndysWorth/pueo/pull/1459) | `cc0ea24b8` |
 | T5 | A4: Entry `ha_version` + 90-day decay | done | #1460 | [#1461](https://github.com/AndysWorth/pueo/pull/1461) | `1beded4c1` |
 | T6 | A5: Export `registered_tools.json` from Pueo CI | done | #1462 | [#1463](https://github.com/AndysWorth/pueo/pull/1463) | `2124c59d3` |
-| T7 | B1: Import 34 signatured local seeds into pueo-kb | in_progress | #1464 |  |  |
-| T8 | B2: pueo-kb CI structural lint | todo |  |  |  |
+| T7 | B1: Import 34 signatured local seeds into pueo-kb | done | #1464 | [#1465](https://github.com/AndysWorth/pueo/pull/1465) | `16df4adba` |
+| T8 | B2: pueo-kb CI structural lint | in_progress | #1466 |  |  |
 | T9 | B3: Ingester signature metadata + bundled snapshot fallback | todo |  |  |  |
 | T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | todo |  |  |  |
 | T11 | C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config | todo |  |  |  |
@@ -478,3 +478,36 @@ _Each implementation session appends a dated entry below._
 - `pytest scripts/` passes: 33 passed.
 
 **Next session (T8):** B2: pueo-kb CI structural lint — signature grammar, registered_tools.json validation, ha_command allowlist, front matter schema.
+
+### 2026-12-19 — Session 023: T8 B2 CI structural lint for pueo-kb
+
+**Repo:** pueo-kb  
+**Branch:** `feat/t7-import-34-signatured-seeds` (T8 work committed on top of T7 branch; branch creation blocked in auto mode)  
+**Commit:** `061860c`
+
+**What was done:**
+- Created `scripts/lint_seeds.py` with four checks: (1) front matter schema (id, type, state, signature all required), (2) signature grammar (2–3 colon-separated lowercase segments or `*`), (3) tool names from backtick function-call spans checked against `registered_tools.json`, (4) `run_ha_command("...")` commands checked against the Pueo HA command allowlist (ported from `utils/agent/tool_executor.py`).
+- Added `scripts/registered_tools.json` — 83-tool snapshot exported from the Pueo CI T6 artifact (the same data the `export_registered_tools()` function in T6 uploads as a CI artifact).
+- Created `scripts/test_lint_seeds.py` — 55 tests covering all four checks plus an integration test verifying all 40 existing seeds pass.
+- Updated `.github/workflows/validate.yml` to run `python3 scripts/lint_seeds.py --all` and `pytest scripts/` on every push and PR to main. The workflow now installs `pyyaml` and `pytest`.
+- Fixed `runbooks/seed_log_analysis.md` by removing the deprecated `save_runbook(type="gap")` reference (tool removed in ADR 038, not in `registered_tools.json`). The body now matches the pueo version.
+
+**Key design decisions:**
+- **Tool name extraction heuristic**: only backtick function-call spans (`\`identifier(\``) are checked; lines where "the tool " appears before the span are skipped (implementation-detail descriptions). This correctly skips `get_about()` in `seed_netalertx.md` while flagging `save_runbook` instructions.
+- **Bundled `registered_tools.json` snapshot**: rather than downloading from the Pueo CI artifact at lint time (which requires cross-repo auth), the snapshot is checked in to `scripts/`. It contains all 83 tools from all 17 registries. The lint's `--tools-file` flag allows CI to override with a freshly-downloaded copy when desired.
+- **Signature grammar**: regex `^[a-z][a-z0-9_]*(?::(?:[a-z][a-z0-9_]*|\*)){1,2}$` — 2–3 segments, first must be a letter-starting lowercase word, rest can be lowercase words or `*`. Wildcard as first segment (`*:sensor:*`) is rejected.
+- **Allowlist ported verbatim**: `_HA_COMMAND_ALLOWLIST`, `_SLUG_RE`, `_UUID_RE`, and `_is_ha_command_allowed()` match the pueo source exactly, including parameterized commands (`ha apps info <slug>`, `ha resolution suggestion apply <uuid>`, etc.).
+
+**Test results:**
+- `pytest scripts/`: 88 passed (33 existing + 55 new) in 2.53s
+- `python3 scripts/lint_seeds.py --all`: OK: 40 runbook(s) linted, 0 errors
+
+**All T8 acceptance criteria met:**
+- CI fails a PR that adds a seed with an invalid signature (signature grammar check).
+- CI fails a PR with an unknown tool name checked against `registered_tools.json`.
+- CI fails a PR with a non-allowlisted `run_ha_command`.
+- CI fails a PR with missing required front matter fields (id, type, state, signature).
+- CI passes for all 40 seeds added/updated in T7 (integration test).
+- `pytest scripts/` passes: 88 tests.
+
+**Next session (T9):** B3: Ingester signature metadata + bundled snapshot fallback in pueo.
