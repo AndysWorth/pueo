@@ -562,3 +562,57 @@ _Each implementation session appends a dated entry below._
 - 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T9).
 
 **All T9 acceptance criteria met** (implementation from session 025, commit `f922c36`).
+
+### 2026-12-19 — Session 027: T10 C1 pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion
+
+**Repos:** pueo-kb (commit `2b15e36`) + pueo (commit `c128b11`)  
+**Branch (pueo):** `feat/1470-t10-c1-pueo-kb-atomic-entry-format-evide`  
+**Branch (pueo-kb):** `feat/t7-import-34-signatured-seeds` (T10 stacked on T7/T8/T9)
+
+**What was done:**
+
+**pueo-kb changes:**
+- Added `normalize_entry_text(text)` and `compute_entry_id(text, signature)` to `scripts/schemas.py`. ID = sha256(normalize(text) + "|" + signature)[:16]. Normalize = lowercase + collapse whitespace. Deterministic by design; hardcoded test `_KNOWN_ENTRY_ID = "e122067258469019"` locks against normalization drift.
+- Added `EntryRecord` dataclass: `id`, `kind` (decision_rule/pitfall/procedure), `text`, `tool`, `ha_version` with validate/to_dict/from_dict.
+- Added `EntryFile` dataclass: `signature`, `entries: List[EntryRecord]` with validate/from_dict. Schema for `entries/<family>/<slug>.yaml` files.
+- Added `EvidenceV2EntryStats` dataclass: `incidents: Dict[str, str]` (incident_key → "success"|"failure"), computed `successes`/`failures` properties.
+- Added `EvidenceFileV2` dataclass: `instance_id`, `pueo_version`, `updated_at`, `schema_version=2`, `entries: Dict[str, EvidenceV2EntryStats]`.
+- Added `MANIFEST_VERSION = 2` constant.
+- Added to `build_manifest.py`:
+  - `wilson_lb(successes, total, z=1.96) -> float`: Wilson score interval lower bound.
+  - `compute_entry_state(successes, failures, instances) -> str`: Wilson-LB based promotion/flagging. ≥2 instances + ≥3 incidents + Wilson-LB ≥ 0.4 → `validated`; ≥2 instances + ≥3 incidents + Wilson-LB < 0.3 → `flagged`; otherwise `candidate`. Both promotion and flagging require ≥2 distinct instances — prevents a single noisy instance from flagging.
+  - `load_entries(entries_dir) -> Dict`: Scans `entries/**/*.yaml` for EntryFile records.
+  - `load_evidence_v2(evidence_dir) -> Dict`: Loads v2 evidence files (schema_version==2 only), aggregates per-entry distinct-incident successes/failures.
+  - `build_manifest()` now returns `({"manifest_version": 2, "runbooks": [...], "entries": [...]}, warnings)` instead of `([...], warnings)`.
+- Created `entries/.gitkeep` placeholder (empty directory for future atomic entries).
+- Regenerated `MANIFEST.json` in v2 format: `{"manifest_version": 2, "runbooks": [...40 entries...], "entries": []}`.
+- Added 35 new tests in `scripts/test_build_manifest.py` covering: entry ID determinism + normalization lock, Wilson-LB, compute_entry_state promotion/flagging, load_evidence_v2, load_entries, single-failure-does-not-flag-unrelated-entry, manifest_version, ingester backward-compat, EvidenceFileV2 roundtrip, EntryRecord/EntryFile schema.
+- Updated all existing `build_manifest` tests to use `manifest["runbooks"]` instead of bare list.
+- `pytest scripts/`: 123 passed (up from 88).
+
+**pueo changes:**
+- Updated `fetch_manifest()` in `utils/knowledge/kb_ingester.py` to handle both v1 (bare list) and v2 (dict with manifest_version) format. Dict extracts `runbooks` key (empty list if missing); other types still raise `KbIngestError`.
+- Updated 1 existing test (`test_non_list_manifest_raises` → `test_non_object_manifest_raises`): string still raises, dict now valid.
+- Added 2 new tests: `test_v2_manifest_dict_parsed_as_runbooks`, `test_v2_manifest_dict_no_runbooks_key_returns_empty`.
+
+**Key design decisions:**
+- **Wilson-LB threshold calibration**: `ENTRY_PROMOTE_WILSON_LB = 0.4` (not 0.5) — calibrated so 3/3 all-success (Wilson-LB = 0.44) promotes; 10/10 gives 0.72. Flag threshold `ENTRY_FLAG_MAX_WILSON_LB = 0.3` — 0/3 all-failure (Wilson-LB = 0.0) flags.
+- **2-instance gate for both promotion and flagging**: a single noisy/enthusiastic instance can neither inflate nor deflate entry quality — requires ≥2 distinct `instance_id` values in contributing evidence files.
+- **v1 evidence files skipped**: `load_evidence_v2` only processes files with `schema_version: 2`; v1 files are ignored. No migration needed — instances will start writing v2 evidence when C2 is implemented.
+- **Backward-compatible manifest**: ingester handles both formats so existing deployments (pointing at a local `pueo-kb` clone) continue to work after the MANIFEST.json format change.
+
+**Test results:**
+- pueo-kb `pytest scripts/`: 123 passed
+- pueo black/flake8/mypy/bandit: all clean (1 pre-existing mypy error in `hardware.py:416` from ollama 0.6.3 stubs, also on main)
+- pueo pytest: 7644 passed, 95.56% coverage (above 90% gate)
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated to T10)
+
+**All T10 acceptance criteria met:**
+- Entry ID normalization is deterministic and tested: `test_entry_id_deterministic`, `test_entry_id_normalization_locked` (hardcoded `_KNOWN_ENTRY_ID = "e122067258469019"`), `test_entry_id_whitespace_normalized`.
+- `build_manifest.py` promotes an entry with ≥2 instances and ≥3 incidents via Wilson-LB: `test_build_manifest_entry_promoted_via_wilson_lb`.
+- A single failure on one entry does not flag unrelated entries: `test_single_failure_does_not_flag_unrelated_entry`.
+- `manifest_version` field present in manifest: `test_manifest_has_manifest_version`.
+- Ingester version check test exists: `test_ingester_version_check_manifest_is_dict`, `test_ingester_handles_v2_manifest_runbooks`.
+- `pytest scripts/`: 123 passed.
+
+**Next session (T11):** C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config.
