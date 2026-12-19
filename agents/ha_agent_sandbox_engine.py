@@ -710,6 +710,20 @@ def _migrate_v48(cursor: sqlite3.Cursor) -> None:
             )
 
 
+def _migrate_v49(cursor: sqlite3.Cursor) -> None:
+    # Mirrors ha_agent_advanced._migrate_v49 — keep both in sync.
+    existing_re = {
+        row[1]
+        for row in cursor.execute("PRAGMA table_info(runbook_entries)").fetchall()
+    }
+    if "ha_version" not in existing_re:
+        cursor.execute("ALTER TABLE runbook_entries ADD COLUMN ha_version VARCHAR")
+    if "decayed" not in existing_re:
+        cursor.execute(
+            "ALTER TABLE runbook_entries ADD COLUMN decayed INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 _MIGRATIONS: list[tuple[int, object]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -759,6 +773,7 @@ _MIGRATIONS: list[tuple[int, object]] = [
     (46, _migrate_v46),
     (47, _migrate_v47),
     (48, _migrate_v48),
+    (49, _migrate_v49),
 ]
 
 

@@ -409,7 +409,15 @@ def run_rag_refresh(
     n_deprecated = len(parse_deprecated_keys(config.HA_SKILLS_CACHE_DIR))
     _log.info("rag_refresh_step_done", step="parse_deprecated_keys", count=n_deprecated)
 
-    # ── 9. pueo-kb sync ─────────────────────────────────────────────────────
+    # ── 9. 90-day decay — entries not reinforced recently rank lower ─────────
+    from utils.knowledge.runbook_distiller import decay_runbook_entries
+
+    _cb("Applying 90-day decay to runbook entries")
+    _log.info("rag_refresh_step", step="decay_runbook_entries")
+    n_decayed = decay_runbook_entries(config.DB_PATH)
+    _log.info("rag_refresh_step_done", step="decay_runbook_entries", marked=n_decayed)
+
+    # ── 10. pueo-kb sync ─────────────────────────────────────────────────────
     from utils.knowledge.strategy_seeder import (
         _RETIRED_SEED_PROMPTS as _retired_seeds,
         _SEED_PROMPTS as _seed_prompts,
@@ -445,7 +453,7 @@ def run_rag_refresh(
     else:
         _log.info("rag_refresh_step_skipped", step="kb_sync", reason="not_configured")
 
-    # ── 9.5. Prune orphaned strategies ──────────────────────────────────────
+    # ── 10.5. Prune orphaned strategies ──────────────────────────────────────
     from utils.knowledge.kb_ingester import load_kb_manifest_ids
     from utils.knowledge.strategy_seeder import prune_strategies
 
