@@ -444,6 +444,7 @@ def run_rag_refresh(
                 store,
                 _integration_profile,
                 _local_seed_filenames,
+                db_path=config.DB_PATH,
             )
             _log.info("rag_refresh_step_done", step="kb_sync", embedded=n_kb_sync)
         except KbIngestError as exc:

@@ -222,6 +222,7 @@ import re as _re  # noqa: E402 — used only by _clean_seed_approach
 
 _FRONT_MATTER_STRIP_RE = _re.compile(r"^---\n.*?\n---\s*\n?", _re.DOTALL)
 _LEADING_H1_RE = _re.compile(r"^#[^\n]*\n*")
+_KB_VER_RE = _re.compile(r"""^version:\s*['"]?(\d+)['"]?""", _re.MULTILINE)
 
 
 def _clean_seed_approach(approach: str, title: str) -> str:
@@ -241,11 +242,16 @@ def _clean_seed_approach(approach: str, title: str) -> str:
     return text
 
 
-def _fetch_signature_chunks(db_path: str, signature: str) -> "list[Any]":
+def _fetch_signature_chunks(
+    db_path: str, signature: str, kb_snapshot_dir: "Optional[str]" = None
+) -> "list[Any]":
     """Return up to two KnowledgeChunks for *signature*: best seed + learned runbook.
 
-    **Seed:** read from ``agent_strategies`` as before — wildcard pattern matching,
-    most-specific wins, state priority seed > validated > candidate.
+    **Seed:** read from ``agent_strategies`` — wildcard pattern matching, most-specific
+    wins, priority (spec, state, version): seed > validated > candidate; among same
+    state, higher ``version`` (from KB sync) wins over the bundled copy.  When no DB
+    seed is found and *kb_snapshot_dir* is supplied, the bundled snapshot directory is
+    read as an offline fallback and a staleness warning is logged (G7 fix).
 
     **Learned:** built directly from live ``runbook_entries`` (exact signature +
     family pattern), ranked by (success − failure) desc then recency, rendered via
@@ -258,6 +264,7 @@ def _fetch_signature_chunks(db_path: str, signature: str) -> "list[Any]":
     ``[RUNBOOK FOR THIS EXACT SYMPTOM]``.
     """
     import sqlite3
+    from pathlib import Path
 
     from utils.knowledge.knowledge_store import KnowledgeChunk
     from utils.knowledge.runbook_distiller import (
@@ -272,17 +279,23 @@ def _fetch_signature_chunks(db_path: str, signature: str) -> "list[Any]":
     _STATE_ORDER = {"seed": 0, "validated": 1, "candidate": 2}
     _LEARNED_CHUNK_TOKENS = 1200
 
-    # ── Seed lookup (agent_strategies, unchanged) ─────────────────────────
-    best_seed: Optional[tuple[int, int, "sqlite3.Row"]] = None
+    # ── Seed lookup (agent_strategies) ────────────────────────────────────
+    # Priority: (spec, -state_order, version) — higher specificity first, then
+    # better state (seed before validated), then higher version (KB sync wins
+    # over the bundled copy when it ships a newer version number).
+    best_seed: Optional[tuple[int, int, int, "sqlite3.Row"]] = (
+        None  # spec, state_order, version, row
+    )
 
     try:
         with sqlite3.connect(db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                "SELECT id, title, approach, runbook_state, signature"
+                "SELECT id, title, approach, runbook_state, signature,"
+                " COALESCE(version, 1) AS version"
                 " FROM agent_strategies"
                 " WHERE signature IS NOT NULL"
-                "   AND runbook_state = 'seed'"
+                "   AND runbook_state IN ('seed', 'validated')"
             ).fetchall()
         for row in rows:
             stored_sig = row["signature"] or ""
@@ -290,11 +303,13 @@ def _fetch_signature_chunks(db_path: str, signature: str) -> "list[Any]":
             if not matches:
                 continue
             state_order = _STATE_ORDER.get(row["runbook_state"] or "", 99)
-            if best_seed is None or (spec, -state_order) > (
+            version = int(row["version"] or 1)
+            if best_seed is None or (spec, -state_order, version) > (
                 best_seed[0],
                 -best_seed[1],
+                best_seed[2],
             ):
-                best_seed = (spec, state_order, row)
+                best_seed = (spec, state_order, version, row)
     except Exception:  # nosec B110
         pass
 
@@ -303,9 +318,9 @@ def _fetch_signature_chunks(db_path: str, signature: str) -> "list[Any]":
 
     chunks: list[Any] = []
 
-    # Seed chunk.
+    # Seed chunk — from agent_strategies or kb_snapshot fallback.
     if best_seed is not None:
-        _, _, seed_row = best_seed
+        _, _, _, seed_row = best_seed
         title = seed_row["title"] or signature
         approach = _clean_seed_approach(seed_row["approach"] or "", title)
         main_approach, proc_notes = _split_procedure_notes(approach)
@@ -338,6 +353,76 @@ def _fetch_signature_chunks(db_path: str, signature: str) -> "list[Any]":
                     chunk_id=f"proc:{seed_row['id']}",
                 )
             )
+    elif kb_snapshot_dir:
+        # Offline fallback: read from the bundled kb_snapshot directory shipped
+        # with Pueo.  Used when KB sync has not run and the signature is not
+        # covered by any local seed in agent_strategies.
+        _snap_path = Path(kb_snapshot_dir)
+        if _snap_path.is_dir():
+            _best_snap: Optional[tuple[int, str, "Path"]] = None
+            for _snap_file in _snap_path.glob("*.md"):
+                try:
+                    _snap_content = _snap_file.read_text("utf-8")
+                except OSError:
+                    continue
+                _snap_fm_m = _re.match(
+                    r"^---\s*\n(.*?)\n---\s*\n", _snap_content, _re.DOTALL
+                )
+                if not _snap_fm_m:
+                    continue
+                _snap_fm = _snap_fm_m.group(1)
+                _sig_m = _re.search(r"^signature:\s*(.+)$", _snap_fm, _re.MULTILINE)
+                if not _sig_m:
+                    continue
+                _snap_sig = _sig_m.group(1).strip()
+                _snap_matches, _snap_spec = _sig_specificity(_snap_sig, signature)
+                if not _snap_matches:
+                    continue
+                if _best_snap is None or _snap_spec > _best_snap[0]:
+                    _best_snap = (_snap_spec, _snap_content, _snap_file)
+            if _best_snap is not None:
+                _, _snap_content, _snap_file = _best_snap
+                log.warning(
+                    "kb_snapshot_fallback",
+                    signature=signature,
+                    seed_file=_snap_file.name,
+                    hint="run rag-refresh to sync latest KB seeds",
+                )
+                _snap_body = _FRONT_MATTER_STRIP_RE.sub(
+                    "", _snap_content, count=1
+                ).lstrip("\n")
+                _snap_title = _snap_file.stem
+                _snap_id = f"kb_snapshot:{_snap_file.stem}"
+                _snap_main, _snap_proc = _split_procedure_notes(_snap_body)
+                _snap_text = f"# {_snap_title}\n\n{_snap_main}".strip()
+                if _snap_main.strip():
+                    chunks.append(
+                        KnowledgeChunk(
+                            text=_snap_text,
+                            source=f"kb_snapshot:{_snap_id}",
+                            collection="strategies",
+                            score=1.0,
+                            metadata={
+                                "exact_match": True,
+                                "sig_match": True,
+                                "runbook_type": "seed",
+                            },
+                            authority_score=0.85,
+                            chunk_id=_snap_id,
+                        )
+                    )
+                if _snap_proc:
+                    chunks.append(
+                        KnowledgeChunk(
+                            text=_snap_proc,
+                            source=f"kb_snapshot_proc:{_snap_id}",
+                            collection="strategies",
+                            score=1.0,
+                            metadata={"procedure_note": True, "sig_match": True},
+                            authority_score=0.85,
+                            chunk_id=f"proc:{_snap_id}",
+                        )
+                    )
 
     # Learned chunk from live entries.
     if learned_entries:
@@ -1015,8 +1100,11 @@ class AgentLoop:
         sig_chunks: list[Any] = []
         _sig = getattr(self, "_signature", "")
         if _sig and ":" in _sig and self._db_path:
+            from paths import get_dirs as _get_dirs_snap
+
+            _kb_snap = str(_get_dirs_snap().kb_snapshot_dir)
             sig_chunks = await asyncio.to_thread(
-                _fetch_signature_chunks, self._db_path, _sig
+                _fetch_signature_chunks, self._db_path, _sig, _kb_snap
             )
             if sig_chunks:
                 log.debug(

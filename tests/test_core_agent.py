@@ -21796,7 +21796,12 @@ class TestRunRagRefreshKbSync:
         calls: list[tuple] = []
 
         def _fake_run_kb_sync(
-            repo, cache_dir, store, integration_profile=None, local_seed_filenames=None
+            repo,
+            cache_dir,
+            store,
+            integration_profile=None,
+            local_seed_filenames=None,
+            db_path="",
         ):
             calls.append((repo, cache_dir))
             return 3
@@ -21827,7 +21832,12 @@ class TestRunRagRefreshKbSync:
         seen: list[frozenset] = []
 
         def _fake_run_kb_sync(
-            repo, cache_dir, store, integration_profile=None, local_seed_filenames=None
+            repo,
+            cache_dir,
+            store,
+            integration_profile=None,
+            local_seed_filenames=None,
+            db_path="",
         ):
             seen.append(local_seed_filenames)
             return 0

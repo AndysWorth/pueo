@@ -8492,6 +8492,72 @@ class TestFetchSignatureChunks:
         assert len(proc) == 1
         assert "entry_id: proc-xyz" in proc[0].text
 
+    def test_kb_seed_higher_version_wins(self, tmp_path, monkeypatch):
+        """KB seed with higher version beats local seed of same state."""
+        from utils.agent.agent_loop import _fetch_signature_chunks
+
+        db = self._init_db(tmp_path, monkeypatch)
+        # Local seed — version 1 (default)
+        self._insert_row(
+            db,
+            "seed:local",
+            "seed",
+            "repair:*:restart_required",
+            "Local seed content",
+        )
+        # KB seed — version 2 (higher, should win)
+        import sqlite3
+
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO agent_strategies"
+                " (id, title, trigger_pattern, approach, runbook_state, signature, version, created_at)"
+                " VALUES ('kb:restart_required_v2', 'KB Seed', '', 'KB seed v2 content',"
+                " 'seed', 'repair:*:restart_required', 2, datetime('now'))"
+            )
+
+        chunks = _fetch_signature_chunks(db, "repair:hacs:restart_required")
+        seed_chunks = [c for c in chunks if c.metadata.get("runbook_type") == "seed"]
+        assert len(seed_chunks) == 1
+        assert seed_chunks[0].chunk_id == "kb:restart_required_v2"
+        assert "KB seed v2 content" in seed_chunks[0].text
+
+    def test_kb_snapshot_fallback(self, tmp_path, monkeypatch):
+        """Falls back to kb_snapshot_dir when no DB seed matches the signature."""
+        from utils.agent.agent_loop import _fetch_signature_chunks
+
+        db = self._init_db(tmp_path, monkeypatch)
+        # Create a snapshot directory with a matching seed
+        snap_dir = tmp_path / "kb_snapshot"
+        snap_dir.mkdir()
+        (snap_dir / "seed_restart_required.md").write_text(
+            "---\n"
+            "id: restart_required_snap\n"
+            "signature: repair:*:restart_required\n"
+            "version: '1'\n"
+            "---\n\n"
+            "Snapshot seed content for restart_required"
+        )
+
+        chunks = _fetch_signature_chunks(
+            db, "repair:hacs:restart_required", kb_snapshot_dir=str(snap_dir)
+        )
+        seed_chunks = [c for c in chunks if c.metadata.get("runbook_type") == "seed"]
+        assert len(seed_chunks) == 1
+        assert "Snapshot seed content" in seed_chunks[0].text
+        assert seed_chunks[0].metadata.get("sig_match") is True
+        assert seed_chunks[0].metadata.get("exact_match") is True
+
+    def test_no_fallback_without_kb_snapshot_dir(self, tmp_path, monkeypatch):
+        """Returns no seed chunk when no DB match and kb_snapshot_dir not supplied."""
+        from utils.agent.agent_loop import _fetch_signature_chunks
+
+        db = self._init_db(tmp_path, monkeypatch)
+        # No seeds in DB, no kb_snapshot_dir — should return []
+        chunks = _fetch_signature_chunks(db, "repair:hacs:restart_required")
+        seed_chunks = [c for c in chunks if c.metadata.get("runbook_type") == "seed"]
+        assert seed_chunks == []
+
 
 class TestFetchMemoryChunks:
     """_fetch_memory_chunks returns matching [INSTANCE FACT] chunks from agent_memory."""
@@ -11845,7 +11911,7 @@ class TestPreInjectSupplementalCap:
         original = al_mod._fetch_signature_chunks
         original_mem = al_mod._fetch_memory_chunks
 
-        def _sync_fake(db_path, sig):
+        def _sync_fake(db_path, sig, kb_snapshot_dir=None):
             return [exact_chunk]
 
         def _sync_no_mem(db_path, sig, subject_keys=None):
