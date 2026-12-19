@@ -720,3 +720,49 @@ _Each implementation session appends a dated entry below._
 - Full CI gate passes.
 
 **Next session (T13):** C3: Ingest community entries into `runbook_entries` (`source='community'`, lower authority).
+
+### 2026-12-19 — Session 032: T13 C3 Ingest community entries
+
+**Branch:** `feat/1476-t13-c3-ingest-community-entries-into-run`
+
+**What was done:**
+
+**SQLite migration V50 (`agents/ha_agent_advanced.py` + `agents/ha_agent_sandbox_engine.py`):**
+- Added `_migrate_v50` to both files (dual-file rule): `ALTER TABLE runbook_entries ADD COLUMN source VARCHAR DEFAULT 'local'` (guarded by PRAGMA table_info check).
+- Added `(50, _migrate_v50)` to `_MIGRATIONS` list in both files.
+- Updated 6 schema-version assertions in `test_core_agent.py` and 1 in `test_netalertx.py` from 49 → 50.
+
+**`CommunityEntry` dataclass + ingestion functions (`utils/knowledge/kb_ingester.py`):**
+- Added `CommunityEntry` dataclass: `id`, `signature`, `kind`, `text`, `tool` (optional), `ha_version` (optional), `state` (default `"candidate"`).
+- Added `fetch_community_entries(repo) -> list[CommunityEntry]`: downloads MANIFEST.json, parses `entries` list from v2 manifest (`manifest_version: 2`). Skips flagged entries and entries missing required fields (`id`, `signature`, `kind`, `text`). Returns empty list for v1 manifests (bare list).
+- Added `ingest_community_entries(entries, db_path) -> int`: writes community entries to `runbook_entries` with `source='community'` via `INSERT OR IGNORE` keyed on the federation-stable `id`. Returns count inserted. Best-effort: returns 0 on exception or empty `db_path`.
+- Added `_sync_community_entries(repo, db_path)`: wrapper with error-swallowing so community entry failures cannot break RAG-refresh flow.
+- Updated `run_kb_sync`: calls `_sync_community_entries(repo, db_path)` in both the "no relevant entries" branch and after the main embed loop, when `db_path` is provided.
+
+**Authority ranking (`utils/knowledge/runbook_distiller.py`):**
+- Updated `_load_entries_for_session` SQL `ORDER BY` to rank community entries below local within the same decay bucket: `CASE WHEN COALESCE(source, 'local') = 'local' THEN 0 ELSE 1 END ASC`. Ranking: fresh local > fresh community > decayed local > decayed community.
+- `_write_entries` uses `INSERT OR IGNORE`-compatible path: when a community entry's text matches via `_same_entry`, the entry is reinforced (success_count++) without changing the `source` column. Source stays `'community'`.
+
+**Tests:**
+- `tests/test_runbook_distiller.py`: Updated `_make_db` to import and apply `_migrate_v50`. Added `test_community_entries_rank_below_local` to `TestFamilyScopedEntries`: inserts community entry (success_count=10) and local entry (success_count=1) for same signature, verifies local entry ranks first.
+- `tests/test_kb_ingester.py`: Added `SAMPLE_V2_MANIFEST` fixture (2 valid + 1 flagged entry). Added `TestCommunityEntry` (2 tests), `TestFetchCommunityEntries` (7 tests including v1 manifest, missing fields, flagged exclusion), `TestIngestCommunityEntries` (6 tests including source='community', idempotency, local reinforcement via `_write_entries`, integration via `run_kb_sync`).
+
+**Decisions:**
+- Community entries are keyed by their federation-stable `id` (sha256-based, computed by pueo-kb). `INSERT OR IGNORE` on `id` makes re-sync idempotent.
+- Source ranking is added within each decay bucket so a community entry with a very high success_count still ranks below a fresh local entry — this maintains local instance authority.
+- Local reinforcement of community entries: `_write_entries` already uses `_same_entry` text-overlap matching and `UPDATE success_count++`. No code change needed — reinforcement happens automatically when a local distillation on the same signature produces the same text.
+- Two `_run_gh` calls happen per `run_kb_sync` (manifest for runbooks + manifest for entries). Acceptable for a background sync task running at most daily.
+
+**Test results:**
+- black/flake8: clean
+- mypy: 1 pre-existing `hardware.py:416` error (unchanged)
+- bandit: clean
+- pytest: 7710 passed, 95.60% coverage (above 90% gate)
+
+**All T13 acceptance criteria met:**
+- After `run_kb_sync` against a fork with a community entry, the entry appears in `runbook_entries` with `source='community'` (tested by `test_run_kb_sync_ingests_community_entries`).
+- A subsequent local `_write_entries` on the same signature and text increments `success_count` (tested by `test_local_success_reinforces_community_entry`).
+- Authority ranking query ranks local entry before community entry despite lower success_count (tested by `test_community_entries_rank_below_local`).
+- Full CI gate passes.
+
+**Next session (T14):** D1: Runbook dashboard — entry browser UI.

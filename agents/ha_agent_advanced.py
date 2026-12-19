@@ -732,6 +732,22 @@ def _migrate_v49(cursor: sqlite3.Cursor) -> None:
         )
 
 
+def _migrate_v50(cursor: sqlite3.Cursor) -> None:
+    # Add source column to runbook_entries to distinguish community entries
+    # (ingested from pueo-kb) from locally learned ones (source='local', the default).
+    # Locally learned entries keep source='local' via the column default; entries
+    # written by kb_ingester.ingest_community_entries get source='community'.
+    # Rollback: columns are additive; revert the commit and schema_version stays at 50.
+    existing_re = {
+        row[1]
+        for row in cursor.execute("PRAGMA table_info(runbook_entries)").fetchall()
+    }
+    if "source" not in existing_re:
+        cursor.execute(
+            "ALTER TABLE runbook_entries ADD COLUMN source VARCHAR DEFAULT 'local'"
+        )
+
+
 _MIGRATIONS: list[tuple[int, object]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -782,6 +798,7 @@ _MIGRATIONS: list[tuple[int, object]] = [
     (47, _migrate_v47),
     (48, _migrate_v48),
     (49, _migrate_v49),
+    (50, _migrate_v50),
 ]
 
 
