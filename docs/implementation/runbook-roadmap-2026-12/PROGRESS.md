@@ -9,9 +9,9 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 9/25 tasks done; current: T10: C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion [in_progress, stage verified]
-- **Sessions:** 24; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-19T12:32:20+00:00
+- **Progress:** 10/25 tasks done; current: T11: C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config [in_progress, stage verified]
+- **Sessions:** 25; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-19T17:31:05+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
@@ -24,8 +24,8 @@ _Maintained by orcher — do not edit this block by hand._
 | T7 | B1: Import 34 signatured local seeds into pueo-kb | done | #1464 | [#1465](https://github.com/AndysWorth/pueo/pull/1465) | `16df4adba` |
 | T8 | B2: pueo-kb CI structural lint | done | #1466 | [#1467](https://github.com/AndysWorth/pueo/pull/1467) | `60c653862` |
 | T9 | B3: Ingester signature metadata + bundled snapshot fallback | done | #1468 | [#1469](https://github.com/AndysWorth/pueo/pull/1469) | `76666360b` |
-| T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | in_progress | #1470 |  |  |
-| T11 | C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config | todo |  |  |  |
+| T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | done | #1470 | [#1471](https://github.com/AndysWorth/pueo/pull/1471) | `13d8d4b35` |
+| T11 | C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config | in_progress | #1472 |  |  |
 | T12 | C2b: Security review gate + entity-ID anonymization verification + preview screen | todo |  |  |  |
 | T13 | C3: Ingest community entries into `runbook_entries` | todo |  |  |  |
 | T14 | C4: Gap federation → ranked pueo-kb issues | todo |  |  |  |
