@@ -9,9 +9,9 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 7/25 tasks done; current: T8: B2: pueo-kb CI structural lint [in_progress, stage verified]
-- **Sessions:** 20; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-19T06:03:25+00:00
+- **Progress:** 8/25 tasks done; current: T9: B3: Ingester signature metadata + bundled snapshot fallback [in_progress, stage verified]
+- **Sessions:** 22; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-19T11:31:21+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
@@ -22,8 +22,8 @@ _Maintained by orcher — do not edit this block by hand._
 | T5 | A4: Entry `ha_version` + 90-day decay | done | #1460 | [#1461](https://github.com/AndysWorth/pueo/pull/1461) | `1beded4c1` |
 | T6 | A5: Export `registered_tools.json` from Pueo CI | done | #1462 | [#1463](https://github.com/AndysWorth/pueo/pull/1463) | `2124c59d3` |
 | T7 | B1: Import 34 signatured local seeds into pueo-kb | done | #1464 | [#1465](https://github.com/AndysWorth/pueo/pull/1465) | `16df4adba` |
-| T8 | B2: pueo-kb CI structural lint | in_progress | #1466 |  |  |
-| T9 | B3: Ingester signature metadata + bundled snapshot fallback | todo |  |  |  |
+| T8 | B2: pueo-kb CI structural lint | done | #1466 | [#1467](https://github.com/AndysWorth/pueo/pull/1467) | `60c653862` |
+| T9 | B3: Ingester signature metadata + bundled snapshot fallback | in_progress | #1468 |  |  |
 | T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | todo |  |  |  |
 | T11 | C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config | todo |  |  |  |
 | T12 | C2b: Security review gate + entity-ID anonymization verification + preview screen | todo |  |  |  |
