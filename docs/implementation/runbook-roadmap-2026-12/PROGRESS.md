@@ -9,9 +9,9 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 10/25 tasks done; current: T11: C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config [in_progress, stage verified]
-- **Sessions:** 25; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-19T17:31:05+00:00
+- **Progress:** 11/25 tasks done; current: T12: C2b: Security review gate + entity-ID anonymization verification + preview screen [in_progress, stage verified]
+- **Sessions:** 26; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-19T17:49:33+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
@@ -25,8 +25,8 @@ _Maintained by orcher — do not edit this block by hand._
 | T8 | B2: pueo-kb CI structural lint | done | #1466 | [#1467](https://github.com/AndysWorth/pueo/pull/1467) | `60c653862` |
 | T9 | B3: Ingester signature metadata + bundled snapshot fallback | done | #1468 | [#1469](https://github.com/AndysWorth/pueo/pull/1469) | `76666360b` |
 | T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | done | #1470 | [#1471](https://github.com/AndysWorth/pueo/pull/1471) | `13d8d4b35` |
-| T11 | C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config | in_progress | #1472 |  |  |
-| T12 | C2b: Security review gate + entity-ID anonymization verification + preview screen | todo |  |  |  |
+| T11 | C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config | done | #1472 | [#1473](https://github.com/AndysWorth/pueo/pull/1473) | `228824e08` |
+| T12 | C2b: Security review gate + entity-ID anonymization verification + preview screen | in_progress | #1474 |  |  |
 | T13 | C3: Ingest community entries into `runbook_entries` | todo |  |  |  |
 | T14 | C4: Gap federation → ranked pueo-kb issues | todo |  |  |  |
 | T15 | D1: Replay regression evals from verified episodes | todo |  |  |  |
