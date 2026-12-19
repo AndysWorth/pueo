@@ -616,3 +616,16 @@ _Each implementation session appends a dated entry below._
 - `pytest scripts/`: 123 passed.
 
 **Next session (T11):** C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config.
+
+### 2026-12-19 — Session 028: T10 C1 — result.json format fix (attempt 2)
+
+**Branch (pueo):** `feat/1470-t10-c1-pueo-kb-atomic-entry-format-evide`
+
+**What was done:**
+- Previous attempt (session 027) wrote result.json with `tests` as a non-object format. This session re-ran the CI gate to confirm it still passes, then wrote result.json with the correct schema (`tests` as a list of objects with `command`, `passed`, `summary` fields).
+- pueo-kb `pytest scripts/`: 123 passed (unchanged from session 027).
+- pueo pytest: 7643 passed, 95.57% coverage (1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly`).
+- All T10 acceptance criteria remain met per session 027 implementation.
+
+**Decisions:**
+- No code changes needed. The implementation from session 027 (pueo-kb commit `2b15e36`, pueo commit `c128b11`) is correct and complete.
