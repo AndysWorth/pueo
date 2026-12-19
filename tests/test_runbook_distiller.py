@@ -109,10 +109,11 @@ def _make_db(tmp_path):
         conn.execute(
             "CREATE TABLE user_prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
-        from agents.ha_agent_advanced import _migrate_v42, _migrate_v44
+        from agents.ha_agent_advanced import _migrate_v42, _migrate_v44, _migrate_v49
 
         _migrate_v42(conn.cursor())
         _migrate_v44(conn.cursor())
+        _migrate_v49(conn.cursor())
         conn.commit()
     return db_path
 
@@ -1778,6 +1779,185 @@ class TestRelintEntries:
 
         retired = relint_runbook_entries(db)
         assert retired == 0
+
+
+class TestDecayEntries:
+    """Tests for decay_runbook_entries and ha_version recording (A4 / ADR 051)."""
+
+    def test_decay_marks_stale_entries(self, tmp_path):
+        """Entries not reinforced in 90+ days are marked decayed=1."""
+        from utils.knowledge.runbook_distiller import decay_runbook_entries
+
+        db = _make_db(tmp_path)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
+                " episode_refs, success_count, failure_count, created_at, updated_at)"
+                " VALUES (?, ?, 'decision_rule', ?, NULL, '[]', 1, 0, ?, ?)",
+                (
+                    "stale-id",
+                    _UPDATE_SIG,
+                    _RULE,
+                    "2025-01-01T00:00:00Z",
+                    "2025-01-01T00:00:00Z",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
+                " episode_refs, success_count, failure_count, created_at, updated_at)"
+                " VALUES (?, ?, 'decision_rule', ?, NULL, '[]', 1, 0, ?, ?)",
+                (
+                    "fresh-id",
+                    _UPDATE_SIG,
+                    _RULE + " fresh",
+                    "2026-12-01T00:00:00Z",
+                    "2026-12-01T00:00:00Z",
+                ),
+            )
+            conn.commit()
+        marked = decay_runbook_entries(db)
+        assert marked >= 1
+        with sqlite3.connect(db) as conn:
+            rows = {
+                r[0]: r[1]
+                for r in conn.execute(
+                    "SELECT id, decayed FROM runbook_entries"
+                ).fetchall()
+            }
+        assert rows["stale-id"] == 1
+        assert rows["fresh-id"] == 0
+
+    def test_decay_does_not_mark_retired_entries(self, tmp_path):
+        """Already-retired entries are not touched by decay."""
+        from utils.knowledge.runbook_distiller import decay_runbook_entries
+
+        db = _make_db(tmp_path)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
+                " episode_refs, success_count, failure_count, created_at, updated_at,"
+                " retired_at)"
+                " VALUES (?, ?, 'decision_rule', ?, NULL, '[]', 1, 0, ?, ?, ?)",
+                (
+                    "retired-id",
+                    _UPDATE_SIG,
+                    _RULE,
+                    "2025-01-01T00:00:00Z",
+                    "2025-01-01T00:00:00Z",
+                    "2025-06-01T00:00:00Z",
+                ),
+            )
+            conn.commit()
+        marked = decay_runbook_entries(db)
+        assert marked == 0
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT decayed FROM runbook_entries WHERE id = 'retired-id'"
+            ).fetchone()
+        assert row[0] == 0
+
+    def test_decayed_entry_ranks_lower_than_fresh(self, tmp_path):
+        """Entry with updated_at > 90 days (decayed=1) sorts below a fresh entry."""
+        from utils.knowledge.runbook_distiller import (
+            _load_entries_for_session,
+            decay_runbook_entries,
+        )
+
+        db = _make_db(tmp_path)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
+                " episode_refs, success_count, failure_count, created_at, updated_at)"
+                " VALUES (?, ?, 'decision_rule', ?, NULL, '[]', 5, 0, ?, ?)",
+                (
+                    "stale-id",
+                    _UPDATE_SIG,
+                    _RULE,
+                    "2025-01-01T00:00:00Z",
+                    "2025-01-01T00:00:00Z",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
+                " episode_refs, success_count, failure_count, created_at, updated_at)"
+                " VALUES (?, ?, 'decision_rule', ?, NULL, '[]', 1, 0, ?, ?)",
+                (
+                    "fresh-id",
+                    _UPDATE_SIG,
+                    _RULE + " fresh entry",
+                    "2026-12-01T00:00:00Z",
+                    "2026-12-01T00:00:00Z",
+                ),
+            )
+            conn.commit()
+        # Mark stale entry as decayed
+        decay_runbook_entries(db)
+        entries = _load_entries_for_session(db, _UPDATE_SIG)
+        ids = [e["id"] for e in entries]
+        # Fresh entry must rank before stale (decayed) even though stale has higher success count
+        assert ids.index("fresh-id") < ids.index("stale-id")
+
+    def test_reinforce_clears_decayed_flag(self, tmp_path):
+        """Reinforcing a decayed entry resets decayed=0."""
+        from utils.knowledge.runbook_distiller import _write_entries
+
+        db = _make_db(tmp_path)
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
+                " episode_refs, success_count, failure_count, created_at, updated_at,"
+                " decayed)"
+                " VALUES (?, ?, 'decision_rule', ?, NULL, '[]', 1, 0, ?, ?, 1)",
+                (
+                    "decayed-id",
+                    _UPDATE_SIG,
+                    _RULE,
+                    "2025-01-01T00:00:00Z",
+                    "2025-01-01T00:00:00Z",
+                ),
+            )
+            conn.commit()
+        # Reinforce with a new episode (near-duplicate text)
+        _write_entries(db, _UPDATE_SIG, "ep-new", [("decision_rule", _RULE, None)])
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT decayed FROM runbook_entries WHERE id = 'decayed-id'"
+            ).fetchone()
+        assert row[0] == 0
+
+    def test_ha_version_stored_on_insert(self, tmp_path):
+        """When ha_version is passed to _write_entries, it is stored on the new entry."""
+        from utils.knowledge.runbook_distiller import _write_entries
+
+        db = _make_db(tmp_path)
+        _write_entries(
+            db,
+            _UPDATE_SIG,
+            "ep1",
+            [("decision_rule", _RULE, None)],
+            ha_version="2026.12.0",
+        )
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT ha_version FROM runbook_entries WHERE signature = ?",
+                (_UPDATE_SIG,),
+            ).fetchone()
+        assert row is not None
+        assert row[0] == "2026.12.0"
+
+    def test_ha_version_not_set_when_empty(self, tmp_path):
+        """When ha_version is omitted, the column stores NULL."""
+        from utils.knowledge.runbook_distiller import _write_entries
+
+        db = _make_db(tmp_path)
+        _write_entries(db, _UPDATE_SIG, "ep1", [("decision_rule", _RULE, None)])
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT ha_version FROM runbook_entries WHERE signature = ?",
+                (_UPDATE_SIG,),
+            ).fetchone()
+        assert row is not None
+        assert row[0] is None
 
 
 class TestWriteEntries:

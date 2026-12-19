@@ -988,6 +988,7 @@ async def distill_and_persist(
     subject_key: str = "",
     deviated_from_runbook: Optional[dict] = None,
     entries_applied: Optional[list[str]] = None,
+    ha_version: str = "",
 ) -> None:
     """Orchestrate post-session distillation.
 
@@ -1066,6 +1067,7 @@ async def distill_and_persist(
             subject_key=subject_key,
             deviated_from_runbook=deviated_from_runbook,
             entries_applied=entries_applied,
+            ha_version=ha_version,
         )
     finally:
         # Every terminal path — entries written, nothing new, LLM or write
@@ -1092,6 +1094,7 @@ async def _distill_verified(
     subject_key: str = "",
     deviated_from_runbook: Optional[dict] = None,
     entries_applied: Optional[list[str]] = None,
+    ha_version: str = "",
 ) -> None:
     """LLM distillation of a verified session (ADR 051).
 
@@ -1286,7 +1289,13 @@ async def _distill_verified(
     if kept:
         try:
             entry_results, written_sigs = await asyncio.to_thread(
-                _write_entries, db_path, signature, episode_id, kept, subj_tokens
+                _write_entries,
+                db_path,
+                signature,
+                episode_id,
+                kept,
+                subj_tokens,
+                ha_version,
             )
             # Trigger sibling promotion for new concrete entries.
             if signature in written_sigs:
@@ -1717,6 +1726,41 @@ def relint_runbook_entries(db_path: str) -> int:
     return retired
 
 
+_DECAY_DAYS = 90
+
+
+def decay_runbook_entries(db_path: str) -> int:
+    """Mark live entries not reinforced in 90 days as decayed.
+
+    Sets ``decayed = 1`` for every non-retired entry whose ``updated_at`` is
+    older than 90 days, so ``_load_entries_for_session`` places them below
+    fresh entries of the same quality.  When an entry is reinforced (success),
+    ``_write_entries`` resets ``decayed = 0``.  Returns the number of entries
+    marked.  Synchronous.  Returns 0 gracefully when the table or column does
+    not yet exist (pre-migration startup).  Called at rag-refresh step 9.
+    """
+    try:
+        with sqlite3.connect(db_path) as conn:
+            existing_cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(runbook_entries)").fetchall()
+            }
+            if "decayed" not in existing_cols:
+                return 0
+            cur = conn.execute(
+                "UPDATE runbook_entries SET decayed = 1"
+                " WHERE retired_at IS NULL AND decayed = 0"
+                f"   AND updated_at < date('now', '-{_DECAY_DAYS} days')"  # nosec B608
+            )
+            conn.commit()
+            marked = cur.rowcount
+    except sqlite3.OperationalError:
+        return 0
+    if marked:
+        log.info("runbook_entries_decayed", count=marked, days=_DECAY_DAYS)
+    return marked
+
+
 # Stop words used by _subject_tokens when deciding if an entry is subject-scoped.
 _SUBJECT_STOPWORDS = frozenset(
     "the its and for but are was has this that with from "
@@ -1792,11 +1836,15 @@ def _load_entries_for_session(db_path: str, signature: str) -> list[dict]:
         with sqlite3.connect(db_path) as conn:
             conn.row_factory = sqlite3.Row
             placeholders = ",".join("?" * len(sigs))
+            # Decayed entries (not reinforced in 90 days) sort below fresh ones;
+            # within each group rank by net success score then recency.
             rows = conn.execute(
                 f"SELECT id, kind, text, tool, episode_refs, success_count,"  # nosec B608
-                f" failure_count, created_at, signature FROM runbook_entries"
+                f" failure_count, created_at, signature,"
+                f" COALESCE(decayed, 0) AS decayed FROM runbook_entries"
                 f" WHERE signature IN ({placeholders}) AND retired_at IS NULL"
-                f" ORDER BY (success_count - failure_count) DESC, created_at DESC",
+                f" ORDER BY (1 - COALESCE(decayed, 0)) DESC,"
+                f" (success_count - failure_count) DESC, created_at DESC",
                 sigs,
             ).fetchall()
     except sqlite3.Error:
@@ -1828,6 +1876,7 @@ def _write_entries(
     episode_id: str,
     items: list[tuple[str, str, Optional[str]]],
     subject_tokens: frozenset[str] = frozenset(),
+    ha_version: str = "",
 ) -> tuple[list[tuple[str, str]], set[str]]:
     """Insert each (kind, text, tool) item, or reinforce a near-duplicate entry.
 
@@ -1879,7 +1928,7 @@ def _write_entries(
                 conn.execute(
                     "INSERT INTO runbook_entries (id, signature, kind, text, tool,"
                     " episode_refs, success_count, failure_count, created_at,"
-                    " updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?)",
+                    " updated_at, ha_version) VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)",
                     (
                         entry["id"],
                         wsig,
@@ -1889,6 +1938,7 @@ def _write_entries(
                         json.dumps(entry["episode_refs"]),
                         now,
                         now,
+                        ha_version or None,
                     ),
                 )
                 entries.append(entry)
@@ -1899,7 +1949,7 @@ def _write_entries(
                 match["success_count"] += 1
                 conn.execute(
                     "UPDATE runbook_entries SET success_count = ?, episode_refs = ?,"
-                    " updated_at = ? WHERE id = ?",
+                    " updated_at = ?, decayed = 0 WHERE id = ?",
                     (
                         match["success_count"],
                         json.dumps(match["episode_refs"]),

@@ -1707,6 +1707,10 @@ class AgentLoop:
                 _outcome = outcome
                 _stub = dict(episode_stub) if episode_stub else None
                 _entries_applied = getattr(self._executor, "_entries_applied", None)
+                _ha_ver: str = ""
+                _prof = getattr(self._executor, "_ha_profile", None)
+                if _prof is not None:
+                    _ha_ver = getattr(_prof, "ha_version", None) or ""
 
                 async def _run_gap() -> None:
                     from utils.knowledge.runbook_distiller import distill_and_persist
@@ -1724,6 +1728,7 @@ class AgentLoop:
                         episode_stub=_stub,
                         llm_client=_llm,
                         entries_applied=_entries_applied,
+                        ha_version=_ha_ver,
                     )
 
                 submitted = await queue.submit(

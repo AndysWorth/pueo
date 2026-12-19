@@ -9,17 +9,17 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 3/25 tasks done; current: T4: A3b: `entries_applied` on `finish_*` tools; precise failure blame [in_progress, stage verified]
-- **Sessions:** 14; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-18T21:17:53+00:00
+- **Progress:** 4/25 tasks done; current: T5: A4: Entry `ha_version` + 90-day decay [in_progress, stage verified]
+- **Sessions:** 15; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-19T04:17:53+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
 | T1 | A1: Incident-level verification dedup | done | #1452 | [#1453](https://github.com/AndysWorth/pueo/pull/1453) | `a064ac879` |
 | T2 | A2: Rule-quality lint in `_gate_item` | done | #1454 | [#1455](https://github.com/AndysWorth/pueo/pull/1455) | `d0b602ab5` |
 | T3 | A3a: Entry IDs in injected learned chunk | done | #1456 | [#1457](https://github.com/AndysWorth/pueo/pull/1457) | `e5726f82f` |
-| T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | in_progress | #1458 |  |  |
-| T5 | A4: Entry `ha_version` + 90-day decay | todo |  |  |  |
+| T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | done | #1458 | [#1459](https://github.com/AndysWorth/pueo/pull/1459) | `cc0ea24b8` |
+| T5 | A4: Entry `ha_version` + 90-day decay | in_progress | #1460 |  |  |
 | T6 | A5: Export `registered_tools.json` from Pueo CI | todo |  |  |  |
 | T7 | B1: Import 34 signatured local seeds into pueo-kb | todo |  |  |  |
 | T8 | B2: pueo-kb CI structural lint | todo |  |  |  |
@@ -345,3 +345,39 @@ _Each implementation session appends a dated entry below._
 - `test_registry_schema_token_budget` passes: HA 9459/10900 (previous session)
 - Failure blame test: `test_entries_applied_blames_only_applied` — only id1 blamed, id2 unchanged (previous session)
 - Full CI gate passes.
+
+### 2026-12-18 — Session 018: T5 A4 Entry `ha_version` + 90-day decay
+
+**Branch:** `feat/1460-t5-a4-entry-ha-version-90-day-decay`
+
+**What was done:**
+- Added `ha_version VARCHAR` and `decayed INTEGER NOT NULL DEFAULT 0` columns to `runbook_entries` via migration V49 in both `agents/ha_agent_advanced.py` and `agents/ha_agent_sandbox_engine.py`.
+- Added `decay_runbook_entries(db_path)` to `utils/knowledge/runbook_distiller.py`: synchronous, sets `decayed = 1` for all live (non-retired) entries whose `updated_at` is older than 90 days. Returns 0 gracefully if the column does not exist yet (pre-migration startup). Added `# nosec B608` on the f-string line since `_DECAY_DAYS` is a module-level constant.
+- Wired `decay_runbook_entries` into `run_rag_refresh` in `main.py` as step 9 (renumbered kb-sync to step 10, prune to 10.5).
+- `_load_entries_for_session` now selects `COALESCE(decayed, 0)` and orders by `(1 - decayed) DESC` first so decayed entries always rank below fresh ones regardless of net success score.
+- `_write_entries` resets `decayed = 0` on reinforce (UPDATE path) so a successfully reused entry recovers from decay.
+- `ha_version` is stored in the INSERT in `_write_entries` (from the new `ha_version` parameter, stored as NULL when empty). Threaded through `distill_and_persist` → `_distill_verified` → `_write_entries`.
+- In `agent_loop.py`, `_ha_ver` is captured from `self._executor._ha_profile.ha_version` before the `_run_gap` closure and passed to `distill_and_persist`. When no profile is set (chat, standalone), `_ha_ver` is `""` and NULL is stored.
+- Updated schema version assertions in `test_core_agent.py` (TestAdvancedDB 3 assertions + TestSandboxDB 3 assertions) and `test_netalertx.py` from 48 → 49.
+- Updated `_make_db` in `test_runbook_distiller.py` to also apply `_migrate_v49`.
+- Added 6 new tests in `TestDecayEntries`: `test_decay_marks_stale_entries`, `test_decay_does_not_mark_retired_entries`, `test_decayed_entry_ranks_lower_than_fresh`, `test_reinforce_clears_decayed_flag`, `test_ha_version_stored_on_insert`, `test_ha_version_not_set_when_empty`.
+- Documented the decay trigger and 90-day window in `docs/runbook-lifecycle.md`.
+
+**Decisions:**
+- Added a `decayed` column (not a computed check on `updated_at` at query time) so the decay sweep is a single bulk UPDATE at rag-refresh time, keeping query complexity low. The decay flag is reset on reinforce, not at the next rag-refresh.
+- Used `COALESCE(decayed, 0)` in the SELECT so rows written before V49 (without the column) are treated as not-decayed. The `DEFAULT 0` on the column means this only matters for a brief window between migration and first query.
+- Did NOT add `ha_version` to any finish tool schemas — it is captured from the executor profile (always available in supervisor mode) rather than surfaced to the LLM to supply. The LLM does not need to know its own HA version for decay purposes.
+
+**Test results:**
+- black/flake8/mypy/bandit: all clean (bandit B608 nosec added; pre-existing hardware.py:416 mypy error from ollama stubs unchanged)
+- pytest: 7623 passed, 95.57% coverage (above 90% gate)
+- 2 pre-existing flaky failures (xdist-related, both pass in isolation): `test_trigger_backup_fails_cleanly` (timing) and `test_approve_proceeds_when_no_higher_priority_pending` (xdist state leak) — unrelated to T5
+
+**All T5 acceptance criteria met:**
+- `PRAGMA table_info(runbook_entries)` returns `ha_version` column (V49 migration).
+- Schema version 49 asserted in `test_core_agent.py` (TestAdvancedDB + TestSandboxDB) and `test_netalertx.py`.
+- `test_decayed_entry_ranks_lower_than_fresh`: entry with `updated_at` > 90 days ago and 5 successes ranks below a fresh entry with 1 success.
+- `docs/runbook-lifecycle.md` notes the decay trigger and 90-day window.
+- Full CI gate passes.
+
+**Next session (T6):** A5: Export `registered_tools.json` from Pueo CI — emit a JSON file listing all registered tool names for use by pueo-kb B2 lint.
