@@ -408,3 +408,22 @@ _Each implementation session appends a dated entry below._
 - Full CI gate passes.
 
 **Next session (T7):** B1: Import 34 signatured local seeds into pueo-kb — add front matter and manifest entries for all local seed_*.md files.
+
+### 2026-12-19 — Session 020: T6 CI fix — `test_approve_proceeds_when_no_higher_priority_pending`
+
+**Branch:** `feat/1462-t6-a5-export-registered-tools-json-from`
+
+**What was done:**
+- Fixed the flaky CI failure on `tests/test_dashboard.py::TestUpdateOrderingGuard::test_approve_proceeds_when_no_higher_priority_pending`.
+- Root cause: `_CARD_DISPATCH` is a module-level dict that captures direct function references at import time. The test used `patch("web.dashboard._execute_queued_update", new_callable=AsyncMock)`, which replaces the module attribute but not the reference already held in `_CARD_DISPATCH`. When `approve()` does `handler = _CARD_DISPATCH.get(card_type)`, it gets the original real `_execute_queued_update`, which then runs as an `asyncio.create_task` in the background and attempts to connect to `homeassistant.local`, triggering the network guard.
+- Fix: replaced the ineffective `patch(...)` with `patch.dict(dashboard._CARD_DISPATCH, {CARD_TYPE_UPDATE: AsyncMock()})` so the dispatch table itself is updated, preventing the real handler from running.
+- Also dropped the unused `import json` that the original test included.
+
+**Decisions:**
+- Used `patch.dict` on `_CARD_DISPATCH` rather than changing the approve() dispatch logic — the fix is minimal and isolated to the test. The test only exercises the ordering guard behavior (no-higher-priority → no order_error), not the update execution itself, so a mock handler is correct.
+
+**Test results:**
+- black/flake8/mypy/bandit: all clean
+- pytest: 7626 passed, 95.57% coverage (above 90% gate)
+- `test_approve_proceeds_when_no_higher_priority_pending`: PASSED (was ERROR in CI)
+- 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated)

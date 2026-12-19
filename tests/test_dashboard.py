@@ -6958,11 +6958,11 @@ class TestUpdateOrderingGuard:
     def test_approve_proceeds_when_no_higher_priority_pending(
         self, tmp_path, monkeypatch
     ):
-        import json
         from unittest.mock import AsyncMock, patch
 
         import web.dashboard as dashboard
         from starlette.testclient import TestClient
+        from utils.hitl.card_types import CARD_TYPE_UPDATE
 
         watch_dir = tmp_path / "hitl"
         watch_dir.mkdir()
@@ -6976,9 +6976,10 @@ class TestUpdateOrderingGuard:
         os_nid = "os-card-1111"
         self._write_update_card(watch_dir, os_nid, "os")
 
-        with patch(
-            "web.dashboard._execute_queued_update", new_callable=AsyncMock
-        ) as mock_exec:
+        # _CARD_DISPATCH holds direct function references captured at import time, so
+        # patching the module attribute alone does not intercept the dispatch call.
+        # Patch the dict entry directly to prevent a real HA network connection.
+        with patch.dict(dashboard._CARD_DISPATCH, {CARD_TYPE_UPDATE: AsyncMock()}):
             client = TestClient(dashboard.app, follow_redirects=False)
             resp = client.post(f"/approve/{os_nid}")
 
