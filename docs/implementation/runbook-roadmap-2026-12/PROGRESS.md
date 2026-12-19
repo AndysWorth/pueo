@@ -9,9 +9,9 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 5/25 tasks done; current: T6: A5: Export `registered_tools.json` from Pueo CI [in_progress, stage verified]
-- **Sessions:** 16; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-19T04:28:08+00:00
+- **Progress:** 6/25 tasks done; current: T7: B1: Import 34 signatured local seeds into pueo-kb [in_progress, stage verified]
+- **Sessions:** 19; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-19T05:32:22+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
@@ -20,8 +20,8 @@ _Maintained by orcher — do not edit this block by hand._
 | T3 | A3a: Entry IDs in injected learned chunk | done | #1456 | [#1457](https://github.com/AndysWorth/pueo/pull/1457) | `e5726f82f` |
 | T4 | A3b: `entries_applied` on `finish_*` tools; precise failure blame | done | #1458 | [#1459](https://github.com/AndysWorth/pueo/pull/1459) | `cc0ea24b8` |
 | T5 | A4: Entry `ha_version` + 90-day decay | done | #1460 | [#1461](https://github.com/AndysWorth/pueo/pull/1461) | `1beded4c1` |
-| T6 | A5: Export `registered_tools.json` from Pueo CI | in_progress | #1462 |  |  |
-| T7 | B1: Import 34 signatured local seeds into pueo-kb | todo |  |  |  |
+| T6 | A5: Export `registered_tools.json` from Pueo CI | done | #1462 | [#1463](https://github.com/AndysWorth/pueo/pull/1463) | `2124c59d3` |
+| T7 | B1: Import 34 signatured local seeds into pueo-kb | in_progress | #1464 |  |  |
 | T8 | B2: pueo-kb CI structural lint | todo |  |  |  |
 | T9 | B3: Ingester signature metadata + bundled snapshot fallback | todo |  |  |  |
 | T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | todo |  |  |  |
@@ -446,3 +446,35 @@ _Each implementation session appends a dated entry below._
 - pytest: 7626 passed, 95.57% coverage (above 90% gate)
 - `test_approve_proceeds_when_no_higher_priority_pending`: PASSED (was ERROR in CI)
 - 1 pre-existing flaky failure: `test_trigger_backup_fails_cleanly` (timing-sensitive, unrelated)
+
+### 2026-12-19 — Session 022: T7 B1 Import 34 signatured local seeds into pueo-kb
+
+**Repo:** pueo-kb  
+**Branch:** `feat/t7-import-34-signatured-seeds`  
+**Commit:** `8b70fd8`
+
+**What was done:**
+- Added `version: Optional[str]` field to `RunbookFrontmatter` and `ManifestEntry` in `scripts/schemas.py`; `scripts/build_manifest.py` now passes `version` from front matter through to the manifest entry.
+- Imported all 34 signatured `prompts/seed_*.md` files from the pueo repo into `runbooks/` with full YAML front matter (`id`, `type`, `state`, `signature`, `version: "1"`, `tags`, `integrations`, `ha_version_min: null`, `contributed_at: "2026-12-19"`). Content is taken verbatim from pueo (front matter block stripped, full KB front matter prepended).
+- Added proper front matter to `seed_ai_agent_ha.md` (previously had no front matter at all, so it was missing from the manifest). Assigned `signature: "repair:ai_agent_ha:*"` since the seed covers diagnosing issues caused by the ai_agent_ha companion integration.
+- Assigned signatures to the 5 existing unsignatured seeds: `seed_config_error` → `repair:*:invalid_config`, `seed_disk_space` → `host:disk:*`, `seed_integration_error` → `repair:*:integration_error`, `seed_log_analysis` → `log:window:*`, `seed_pueo_log` → `pueo:log:*`.
+- Removed `seed_security_notification.md`: its content was folded into `seed_notification_http_login.md` in pueo #945 (see `_RETIRED_SEED_PROMPTS` in `strategy_seeder.py`). Two seeds prescribing different procedures for the same symptom would cause KB confusion; retiring the duplicate is the correct disposition.
+- Regenerated `MANIFEST.json`: 40 entries total, all with non-null `signature` and `version`.
+- Added `test_build_manifest_version_field_propagated` test to `scripts/test_build_manifest.py`.
+
+**Decisions:**
+- Used the pueo local copy as the canonical content for all 34 signatured seeds (stripping their minimal `---\nsignature: ...\n---` front matter and replacing with the full KB front matter). This aligns with the plan goal of making pueo-kb the source of truth.
+- Assigned general descriptive signatures to the 5 unsignatured existing KB seeds (config_error, disk_space, integration_error, log_analysis, pueo_log). These are not HA repair translation keys — they are categorization signatures for the KB. They don't conflict with any of the 34 signatured seeds since those use specific sub-keys the general ones don't match.
+- `seed_security_notification.md` retired (removed): the security notification scenario is fully covered by `seed_notification_http_login.md` with `signature: notification:http_login`. Keeping both would create ambiguity in the KB.
+
+**Test results:**
+- `pytest scripts/`: 33 passed in 0.06s (new test `test_build_manifest_version_field_propagated` included)
+
+**All T7 acceptance criteria met:**
+- All 34 signatured seeds present in pueo-kb `runbooks/` with valid front matter (signature, version, tags, integrations).
+- `MANIFEST.json` has `signature` and `version` for every entry; none are null (40/40).
+- `seed_ai_agent_ha.md` appears in the manifest with `signature: "repair:ai_agent_ha:*"`.
+- `seed_security_notification.md` removed — disposition documented here and in the commit message.
+- `pytest scripts/` passes: 33 passed.
+
+**Next session (T8):** B2: pueo-kb CI structural lint — signature grammar, registered_tools.json validation, ha_command allowlist, front matter schema.
