@@ -37,6 +37,10 @@ class ManifestEntry:
     ha_version_max: Optional[str] = None
     added_at: str = ""
     source_seed: str = ""  # local seed filename this entry mirrors (if any)
+    signature: Optional[str] = (
+        None  # symptom signature (e.g. "repair:*:restart_required")
+    )
+    version: str = "1"  # integer-string KB seed version for version-preference logic
 
 
 def _ingest_key(entry: ManifestEntry) -> str:
@@ -101,6 +105,8 @@ def fetch_manifest(repo: str) -> list[ManifestEntry]:
                 ha_version_max=item.get("ha_version_max"),
                 added_at=str(item.get("added_at") or ""),
                 source_seed=str(item.get("source_seed") or ""),
+                signature=item.get("signature") or None,
+                version=str(item.get("version") or "1"),
             )
         )
     return entries
@@ -152,15 +158,64 @@ def _collection_for_type(entry_type: str) -> str:
     return "strategies"
 
 
+def _write_kb_seed_to_db(db_path: str, entry: "ManifestEntry", content: str) -> None:
+    """Write a KB seed to agent_strategies for exact-signature lookup.
+
+    Uses id prefix ``kb:<entry.id>`` so KB seeds are distinct from local seeds
+    (``seed:<filename>``).  The ``version`` column (INTEGER, default 1) allows
+    ``_fetch_signature_chunks`` to prefer the higher-version seed.  Best-effort;
+    silently skips on any database error (pre-migration or missing table).
+    """
+    import sqlite3
+
+    version_int = 1
+    try:
+        version_int = int(entry.version)
+    except (ValueError, TypeError):
+        pass
+
+    seed_id = f"kb:{entry.id}"
+    try:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO agent_strategies"
+                " (id, title, trigger_pattern, approach, runbook_state,"
+                "  signature, version, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))"
+                " ON CONFLICT(id) DO UPDATE SET"
+                "  approach=excluded.approach,"
+                "  signature=excluded.signature,"
+                "  version=excluded.version",
+                (
+                    seed_id,
+                    entry.id,
+                    "",
+                    content,
+                    entry.state,
+                    entry.signature,
+                    version_int,
+                ),
+            )
+            conn.commit()
+    except Exception:  # nosec B110 — best-effort; table may not exist yet
+        pass
+
+
 def download_and_embed(
     entries: list[ManifestEntry],
     repo: str,
     knowledge_store: "KnowledgeStoreClientProtocol",
+    db_path: str = "",
 ) -> tuple[int, set[str]]:
     """Download selected entries and upsert into ChromaDB.
 
     Returns (count_embedded, new_ingest_keys).  Each key is id:sha256:state so
     callers can detect future state promotions and re-ingest.
+
+    When *db_path* is provided and an entry carries a ``signature``, the KB seed
+    is also written to ``agent_strategies`` so ``_fetch_signature_chunks`` can
+    return it as an exact-match runbook (G6 fix).  The ``version`` column lets
+    the function prefer a newer KB seed over the bundled local copy (G7 fix).
     """
     embedded = 0
     new_keys: set[str] = set()
@@ -182,7 +237,10 @@ def download_and_embed(
             "sha256": entry.sha256,
             "tags": ",".join(entry.tags),
             "collection": collection,
+            "kb_version": entry.version,
         }
+        if entry.signature:
+            metadata["signature"] = entry.signature
         if entry.community_stats:
             metadata["community_successes"] = int(
                 entry.community_stats.get("successes", 0)
@@ -209,6 +267,9 @@ def download_and_embed(
                 new_keys.add(_ingest_key(entry))
         except Exception:  # nosec B110 — skip embedding failures
             pass
+        # Write KB seeds to agent_strategies for exact-match lookup (G6 fix).
+        if db_path and entry.signature:
+            _write_kb_seed_to_db(db_path, entry, text)
     return embedded, new_keys
 
 
@@ -240,6 +301,7 @@ def run_kb_sync(
     knowledge_store: "KnowledgeStoreClientProtocol",
     integration_profile: Optional[list[str]] = None,
     local_seed_filenames: Optional[frozenset[str]] = None,
+    db_path: str = "",
 ) -> int:
     """Pull manifest, select relevant new/updated entries, download and embed.
 
@@ -247,6 +309,9 @@ def run_kb_sync(
     An entry is re-ingested when its state changes (e.g. candidate → validated),
     because the key encodes state.  Also saves all_manifest_ids so
     prune_strategies can exclude valid kb entries.
+    When *db_path* is provided, KB seeds (entries with a ``signature``) are also
+    written to ``agent_strategies`` so ``_fetch_signature_chunks`` can exact-match
+    them and prefer a newer KB version over the bundled local copy.
     Returns count of newly embedded entries.
     """
     _validate_repo(repo)
@@ -266,7 +331,9 @@ def run_kb_sync(
         save_sync_state(cache_dir, state)
         return 0
 
-    count, new_keys = download_and_embed(relevant, repo, knowledge_store)
+    count, new_keys = download_and_embed(
+        relevant, repo, knowledge_store, db_path=db_path
+    )
     ingested_keys |= new_keys
     state["ingested_keys"] = sorted(ingested_keys)
     state["all_manifest_ids"] = sorted(all_manifest_ids)

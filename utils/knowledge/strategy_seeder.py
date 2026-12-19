@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 _FRONT_MATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 _SIG_LINE_RE = re.compile(r"^signature:\s*(.+)$", re.MULTILINE)
+_VER_LINE_RE = re.compile(r"""^version:\s*['""]?(\d+)['""]?""", re.MULTILINE)
 
 
 def _parse_front_matter_signature(content: str) -> Optional[str]:
@@ -30,6 +31,15 @@ def _parse_front_matter_signature(content: str) -> Optional[str]:
         return None
     sm = _SIG_LINE_RE.search(m.group(1))
     return sm.group(1).strip() if sm else None
+
+
+def _parse_front_matter_version(content: str) -> str:
+    """Return the ``version:`` value from YAML front-matter as a string, or '1'."""
+    m = _FRONT_MATTER_RE.match(content)
+    if not m:
+        return "1"
+    vm = _VER_LINE_RE.search(m.group(1))
+    return vm.group(1) if vm else "1"
 
 
 def _strip_front_matter(content: str) -> str:

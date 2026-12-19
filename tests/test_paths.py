@@ -55,6 +55,18 @@ class TestPueoDirectories:
         for field in dataclasses.fields(dirs):
             assert field.name in summary
 
+    def test_kb_snapshot_dir_under_resources(self):
+        dirs = get_dirs()
+        snap = dirs.kb_snapshot_dir
+        # Must be under resources_dir/prompts/kb_snapshot
+        assert snap == dirs.resources_dir / "prompts" / "kb_snapshot"
+        assert snap.is_absolute()
+
+    def test_kb_snapshot_dir_in_str(self):
+        dirs = get_dirs()
+        summary = str(dirs)
+        assert "kb_snapshot_dir" in summary
+
 
 class TestGetDirs:
     def test_returns_pueo_directories(self):

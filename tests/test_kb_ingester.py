@@ -71,6 +71,26 @@ class TestManifestEntry:
         )
         assert e.source_seed == "seed_update_analysis.md"
 
+    def test_signature_defaults_to_none(self):
+        e = ManifestEntry(id="x", type="runbook", path="p.md", sha256="s")
+        assert e.signature is None
+
+    def test_signature_and_version_fields(self):
+        e = ManifestEntry(
+            id="rb_restart",
+            type="runbook",
+            path="p.md",
+            sha256="s",
+            signature="repair:*:restart_required",
+            version="2",
+        )
+        assert e.signature == "repair:*:restart_required"
+        assert e.version == "2"
+
+    def test_version_defaults_to_one(self):
+        e = ManifestEntry(id="x", type="runbook", path="p.md", sha256="s")
+        assert e.version == "1"
+
 
 # ── _ingest_key ───────────────────────────────────────────────────────────────
 
@@ -220,6 +240,53 @@ class TestFetchManifest:
         with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
             entries = fetch_manifest("owner/pueo-kb")
         assert len(entries) == 1
+
+    def test_signature_parsed_from_manifest(self):
+        manifest = [
+            {
+                "id": "rb_restart",
+                "type": "runbook",
+                "path": "p.md",
+                "sha256": "s",
+                "integrations": ["all"],
+                "signature": "repair:*:restart_required",
+            }
+        ]
+        raw = _make_gh_response(json.dumps(manifest))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
+            entries = fetch_manifest("owner/pueo-kb")
+        assert entries[0].signature == "repair:*:restart_required"
+
+    def test_version_parsed_from_manifest(self):
+        manifest = [
+            {
+                "id": "rb_v2",
+                "type": "runbook",
+                "path": "p.md",
+                "sha256": "s",
+                "integrations": ["all"],
+                "version": 2,
+            }
+        ]
+        raw = _make_gh_response(json.dumps(manifest))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
+            entries = fetch_manifest("owner/pueo-kb")
+        assert entries[0].version == "2"
+
+    def test_missing_signature_defaults_to_none(self):
+        manifest = [
+            {
+                "id": "rb",
+                "type": "runbook",
+                "path": "p.md",
+                "sha256": "s",
+                "integrations": ["all"],
+            }
+        ]
+        raw = _make_gh_response(json.dumps(manifest))
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
+            entries = fetch_manifest("owner/pueo-kb")
+        assert entries[0].signature is None
 
 
 # ── select_relevant_entries ───────────────────────────────────────────────────
@@ -481,6 +548,78 @@ class TestDownloadAndEmbed:
         with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
             _, new_keys = download_and_embed([entry], "owner/pueo-kb", store)
         assert "rb_key:hkey:validated" in new_keys
+
+    def test_signature_in_chroma_metadata(self):
+        entry = _entry(
+            id="rb_sig",
+            sha256="hsig",
+            type="runbook",
+            integrations=["all"],
+            signature="repair:*:restart_required",
+        )
+        store = self._fake_store()
+        raw = _make_gh_response("runbook body")
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
+            download_and_embed([entry], "owner/pueo-kb", store)
+        metadata = store.upsert.call_args.kwargs["metadatas"][0]
+        assert metadata["signature"] == "repair:*:restart_required"
+
+    def test_kb_version_in_chroma_metadata(self):
+        entry = _entry(
+            id="rb_ver",
+            sha256="hver",
+            type="runbook",
+            integrations=["all"],
+            version="3",
+        )
+        store = self._fake_store()
+        raw = _make_gh_response("runbook body")
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
+            download_and_embed([entry], "owner/pueo-kb", store)
+        metadata = store.upsert.call_args.kwargs["metadatas"][0]
+        assert metadata["kb_version"] == "3"
+
+    def test_no_signature_key_when_absent(self):
+        entry = _entry(
+            id="rb_nosig", sha256="hns", type="runbook", integrations=["all"]
+        )
+        store = self._fake_store()
+        raw = _make_gh_response("runbook body")
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
+            download_and_embed([entry], "owner/pueo-kb", store)
+        metadata = store.upsert.call_args.kwargs["metadatas"][0]
+        assert "signature" not in metadata
+
+    def test_kb_seed_written_to_agent_strategies(self, tmp_path, monkeypatch):
+        """download_and_embed writes KB seeds to agent_strategies when db_path given."""
+        import sqlite3
+
+        import agents.ha_agent_advanced as haa
+
+        db = str(tmp_path / "test.db")
+        monkeypatch.setattr(haa, "DB_PATH", db)
+        haa.init_local_database()
+
+        entry = _entry(
+            id="rb_dbseed",
+            sha256="hdb",
+            type="runbook",
+            integrations=["all"],
+            signature="repair:*:restart_required",
+            version="2",
+        )
+        store = self._fake_store()
+        raw = _make_gh_response("KB seed content for restart_required")
+        with patch("utils.knowledge.kb_ingester._run_gh", return_value=raw):
+            download_and_embed([entry], "owner/pueo-kb", store, db_path=db)
+
+        with sqlite3.connect(db) as conn:
+            row = conn.execute(
+                "SELECT id, signature, version FROM agent_strategies WHERE id = 'kb:rb_dbseed'"
+            ).fetchone()
+        assert row is not None
+        assert row[1] == "repair:*:restart_required"
+        assert row[2] == 2
 
 
 # ── load/save sync state ──────────────────────────────────────────────────────

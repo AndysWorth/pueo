@@ -39,15 +39,21 @@ class PueoDirectories:
         ):
             getattr(self, field_name).mkdir(parents=True, exist_ok=True)
 
+    @property
+    def kb_snapshot_dir(self) -> Path:
+        """Bundled KB seed snapshot directory shipped with Pueo (offline fallback)."""
+        return self.resources_dir / "prompts" / "kb_snapshot"
+
     def __str__(self) -> str:
         lines = [
-            f"  config_dir:    {self.config_dir}",
-            f"  data_dir:      {self.data_dir}",
-            f"  state_dir:     {self.state_dir}",
-            f"  cache_dir:     {self.cache_dir}",
-            f"  log_dir:       {self.log_dir}",
-            f"  runtime_dir:   {self.runtime_dir}",
-            f"  resources_dir: {self.resources_dir}",
+            f"  config_dir:      {self.config_dir}",
+            f"  data_dir:        {self.data_dir}",
+            f"  state_dir:       {self.state_dir}",
+            f"  cache_dir:       {self.cache_dir}",
+            f"  log_dir:         {self.log_dir}",
+            f"  runtime_dir:     {self.runtime_dir}",
+            f"  resources_dir:   {self.resources_dir}",
+            f"  kb_snapshot_dir: {self.kb_snapshot_dir}",
         ]
         return "\n".join(lines)
 
