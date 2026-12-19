@@ -862,3 +862,50 @@ class TestSetupRegistry:
         prompt = load_agent_prompt("setup", "finish_setup_plan")
         assert "finish_setup_plan" in prompt
         assert "probe_config_flow" in prompt
+
+
+class TestExportRegisteredTools:
+    """Tests for export_registered_tools() — A5 CI artifact."""
+
+    def test_export_produces_valid_json(self, tmp_path):
+        import json
+
+        from utils.agent.tool_registry import export_registered_tools
+
+        out = tmp_path / "registered_tools.json"
+        export_registered_tools(str(out))
+        assert out.exists()
+        payload = json.loads(out.read_text())
+        assert "registries" in payload
+        assert "all_tools" in payload
+        assert isinstance(payload["all_tools"], list)
+        assert len(payload["all_tools"]) > 0
+
+    def test_export_contains_all_ha_tools(self, tmp_path):
+        import json
+
+        from utils.agent.tool_registry import (
+            build_ha_tool_registry,
+            export_registered_tools,
+        )
+
+        out = tmp_path / "registered_tools.json"
+        export_registered_tools(str(out))
+        payload = json.loads(out.read_text())
+        ha_expected = set(build_ha_tool_registry().names())
+        all_tools = set(payload["all_tools"])
+        missing = ha_expected - all_tools
+        assert not missing, f"ha tools missing from all_tools: {missing}"
+
+    def test_export_all_tools_is_sorted_union(self, tmp_path):
+        import json
+
+        from utils.agent.tool_registry import export_registered_tools
+
+        out = tmp_path / "registered_tools.json"
+        export_registered_tools(str(out))
+        payload = json.loads(out.read_text())
+        all_in_registries = sorted(
+            {t for names in payload["registries"].values() for t in names}
+        )
+        assert payload["all_tools"] == all_in_registries
