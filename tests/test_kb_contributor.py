@@ -13,6 +13,7 @@ from utils.knowledge.kb_contributor import (
     ContributionFile,
     KbContributeError,
     _compute_federation_id,
+    _derive_severity,
     _is_federatable,
     _normalize_entry_text,
     _runbook_to_markdown,
@@ -20,6 +21,7 @@ from utils.knowledge.kb_contributor import (
     build_entries_payload,
     build_evidence,
     build_evidence_v2,
+    build_gaps_payload,
     compute_kb_id,
     gap_contribution_key,
     generate_contribution_payload,
@@ -1150,3 +1152,269 @@ class TestGenerateContributionPayload:
                 conn, "inst-1", "0.1.0", kb_contribute="review"
             )
         mock_sub.assert_not_called()
+
+
+# ── _derive_severity ──────────────────────────────────────────────────────────
+
+
+class TestDeriveSeverity:
+    def test_failed_outcome_is_high(self):
+        assert (
+            _derive_severity("Outcome: failed\nQueries tried: none\nTools used: none")
+            == "high"
+        )
+
+    def test_finish_invalid_is_high(self):
+        assert _derive_severity("Outcome: finish_invalid\nQueries tried: q") == "high"
+
+    def test_stuck_is_medium(self):
+        assert _derive_severity("Outcome: stuck\nTools used: read_logs") == "medium"
+
+    def test_error_is_medium(self):
+        assert _derive_severity("Outcome: error\nTools used: none") == "medium"
+
+    def test_other_outcome_is_low(self):
+        assert _derive_severity("Outcome: some_other_thing\nTools used: none") == "low"
+
+    def test_no_outcome_line_is_low(self):
+        assert _derive_severity("Tools used: read_logs\nQueries tried: q") == "low"
+
+    def test_empty_approach_is_low(self):
+        assert _derive_severity("") == "low"
+
+
+# ── build_gaps_payload ────────────────────────────────────────────────────────
+
+
+def _gaps_conn(gaps: list[dict] | None = None) -> sqlite3.Connection:
+    """In-memory DB with agent_strategies table, optionally pre-populated with gap rows."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE agent_strategies ("
+        "  id TEXT PRIMARY KEY,"
+        "  title TEXT,"
+        "  trigger_pattern TEXT,"
+        "  approach TEXT,"
+        "  runbook_state TEXT,"
+        "  signature TEXT,"
+        "  version INTEGER DEFAULT 1,"
+        "  episode_refs TEXT,"
+        "  created_at TEXT DEFAULT (datetime('now'))"
+        ")"
+    )
+    for g in gaps or []:
+        conn.execute(
+            "INSERT INTO agent_strategies "
+            "(id, title, trigger_pattern, approach, runbook_state, signature)"
+            " VALUES (?, ?, ?, ?, 'gap', ?)",
+            (
+                g.get("id", "gap-1"),
+                g.get("title", "Gap: some trigger (failed)"),
+                g.get("trigger_pattern", "some trigger"),
+                g.get(
+                    "approach",
+                    "Outcome: failed\nQueries tried: none\nTools used: read_logs",
+                ),
+                g["signature"],
+            ),
+        )
+    return conn
+
+
+class TestBuildGapsPayload:
+    def test_no_gaps_returns_none(self):
+        conn = _gaps_conn([])
+        assert build_gaps_payload(conn, "inst-1") is None
+
+    def test_missing_table_returns_none(self):
+        conn = sqlite3.connect(":memory:")
+        assert build_gaps_payload(conn, "inst-1") is None
+
+    def test_returns_gap_yaml_file(self):
+        conn = _gaps_conn([{"signature": "repair:*:issue", "id": "g1"}])
+        result = build_gaps_payload(conn, "inst-1")
+        assert result is not None
+        assert result.filename == "gaps/inst-1.yaml"
+        assert result.item_type == "gap"
+
+    def test_gap_yaml_has_correct_structure(self):
+        conn = _gaps_conn([{"signature": "repair:*:issue", "id": "g1"}])
+        result = build_gaps_payload(conn, "inst-abc")
+        payload = yaml.safe_load(result.content)
+        assert payload["instance_id"] == "inst-abc"
+        assert "updated_at" in payload
+        assert len(payload["gaps"]) == 1
+        gap = payload["gaps"][0]
+        assert gap["signature"] == "repair:*:issue"
+        assert "severity" in gap
+        assert "occurrence_count" in gap
+
+    def test_title_and_trigger_anonymized(self):
+        conn = _gaps_conn(
+            [
+                {
+                    "signature": "repair:*:issue",
+                    "id": "g1",
+                    "title": "Gap: 192.168.1.1 tripped (failed)",
+                    "trigger_pattern": "192.168.1.1 config error",
+                    "approach": "Outcome: failed\nTools used: read_logs",
+                }
+            ]
+        )
+        result = build_gaps_payload(conn, "inst-1")
+        assert result is not None
+        assert "192.168.1.1" not in result.content
+
+    def test_chat_signature_skipped(self):
+        conn = _gaps_conn([{"signature": "chat:unclassified", "id": "g1"}])
+        assert build_gaps_payload(conn, "inst-1") is None
+
+    def test_occurrence_count_per_signature(self):
+        conn = _gaps_conn(
+            [
+                {"signature": "repair:*:issue", "id": "g1"},
+                {"signature": "repair:*:issue", "id": "g2"},
+                {"signature": "repair:*:issue", "id": "g3"},
+            ]
+        )
+        result = build_gaps_payload(conn, "inst-1")
+        payload = yaml.safe_load(result.content)
+        assert payload["gaps"][0]["occurrence_count"] == 3
+
+    def test_severity_derived_from_outcome(self):
+        conn = _gaps_conn(
+            [
+                {
+                    "signature": "repair:*:issue",
+                    "id": "g1",
+                    "approach": "Outcome: failed\nTools used: none",
+                }
+            ]
+        )
+        result = build_gaps_payload(conn, "inst-1")
+        payload = yaml.safe_load(result.content)
+        assert payload["gaps"][0]["severity"] == "high"
+
+    def test_worst_severity_wins_across_rows(self):
+        conn = _gaps_conn(
+            [
+                {
+                    "signature": "repair:*:issue",
+                    "id": "g1",
+                    "approach": "Outcome: stuck\nTools used: none",
+                },
+                {
+                    "signature": "repair:*:issue",
+                    "id": "g2",
+                    "approach": "Outcome: failed\nTools used: none",
+                },
+            ]
+        )
+        result = build_gaps_payload(conn, "inst-1")
+        payload = yaml.safe_load(result.content)
+        assert payload["gaps"][0]["severity"] == "high"
+
+    def test_multiple_signatures_produce_multiple_gaps(self):
+        conn = _gaps_conn(
+            [
+                {"signature": "repair:*:a", "id": "g1"},
+                {"signature": "repair:*:b", "id": "g2"},
+            ]
+        )
+        result = build_gaps_payload(conn, "inst-1")
+        payload = yaml.safe_load(result.content)
+        assert len(payload["gaps"]) == 2
+        sigs = {g["signature"] for g in payload["gaps"]}
+        assert sigs == {"repair:*:a", "repair:*:b"}
+
+
+# ── generate_contribution_payload with gaps ───────────────────────────────────
+
+
+def _full_conn(
+    entries: list[dict] | None = None,
+    usage: list[dict] | None = None,
+    gaps: list[dict] | None = None,
+) -> sqlite3.Connection:
+    """In-memory DB with runbook_entries, runbook_usage, and agent_strategies."""
+    conn = _ev2_conn(entries, usage)
+    conn.execute(
+        "CREATE TABLE agent_strategies ("
+        "  id TEXT PRIMARY KEY, title TEXT, trigger_pattern TEXT,"
+        "  approach TEXT, runbook_state TEXT, signature TEXT,"
+        "  version INTEGER DEFAULT 1, episode_refs TEXT,"
+        "  created_at TEXT DEFAULT (datetime('now'))"
+        ")"
+    )
+    for g in gaps or []:
+        conn.execute(
+            "INSERT INTO agent_strategies "
+            "(id, title, trigger_pattern, approach, runbook_state, signature)"
+            " VALUES (?, ?, ?, ?, 'gap', ?)",
+            (
+                g.get("id", "gap-1"),
+                g.get("title", "Gap: trigger (failed)"),
+                g.get("trigger_pattern", "trigger"),
+                g.get("approach", "Outcome: failed\nTools used: none"),
+                g["signature"],
+            ),
+        )
+    return conn
+
+
+class TestGenerateContributionPayloadWithGaps:
+    def test_gaps_included_when_agent_strategies_has_rows(self):
+        conn = _full_conn(
+            entries=[{"id": "u1", "signature": "repair:zha:x", "text": "rule"}],
+            usage=[
+                {
+                    "signature": "repair:zha:x",
+                    "outcome": "success",
+                    "incident_key": "repair:zha:x|d1|2026-01-01",
+                }
+            ],
+            gaps=[{"signature": "repair:*:unknown", "id": "g1"}],
+        )
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="review"
+        )
+        filenames = [f["filename"] for f in result["files"]]
+        assert any(fn.startswith("gaps/") for fn in filenames)
+
+    def test_no_gaps_file_when_no_gap_rows(self):
+        conn = _full_conn(
+            entries=[{"id": "u1", "signature": "repair:zha:x", "text": "rule"}],
+            usage=[
+                {
+                    "signature": "repair:zha:x",
+                    "outcome": "success",
+                    "incident_key": "repair:zha:x|d1|2026-01-01",
+                }
+            ],
+            gaps=[],  # empty agent_strategies
+        )
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="review"
+        )
+        filenames = [f["filename"] for f in result["files"]]
+        assert not any(fn.startswith("gaps/") for fn in filenames)
+
+    def test_gaps_absent_when_agent_strategies_missing(self):
+        """When conn has no agent_strategies table, gaps file is omitted gracefully."""
+        conn = _ev2_conn(
+            entries=[{"id": "u1", "signature": "repair:zha:x", "text": "rule"}],
+            usage=[
+                {
+                    "signature": "repair:zha:x",
+                    "outcome": "success",
+                    "incident_key": "repair:zha:x|d1|2026-01-01",
+                }
+            ],
+        )
+        # _ev2_conn has no agent_strategies — should not raise
+        result = generate_contribution_payload(
+            conn, "inst-1", "0.1.0", kb_contribute="review"
+        )
+        assert result["status"] == "review"
+        filenames = [f["filename"] for f in result["files"]]
+        assert not any(fn.startswith("gaps/") for fn in filenames)
