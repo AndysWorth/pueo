@@ -61,7 +61,7 @@ bandit -r . -x ./tests,./.venv
 
 ### Primary runtime architecture
 
-- **`main.py`** — single entry point with 26 `--mode` values. Default: `supervisor`. All agent module imports are deferred inside mode branches (not top-level) so `PUEO_CONFIG` is set before any module imports `config.py`.
+- **`main.py`** — single entry point; `--mode` selects the agent or utility (see `python main.py --help`). Default: `supervisor`. All agent module imports are deferred inside mode branches (not top-level) so `PUEO_CONFIG` is set before any module imports `config.py`.
 - **`LoopSupervisor`** (`utils/agent/supervisor.py`) — manages all background tasks with exception catching and exponential-backoff restart (2s → 5-min cap). The dashboard ASGI app runs alongside all supervisor tasks.
 - **`AgentLoop`** (`utils/agent/agent_loop.py`) — the universal reasoning engine. Used by all 7 agent pipelines and by the Chat endpoint. All significant Pueo decisions go through an `AgentLoop` session.
 
@@ -131,7 +131,7 @@ When adding or modifying any feature, add corresponding tests in the same sessio
 
 See `tests/CLAUDE.md` for full commands and the three-tier structure.
 
-The Stop hook (`/.claude/hooks/stop.sh`) will remind you at session end if Python files were modified without touching `tests/`.
+The Stop hook (`.claude/hooks/stop.sh`) will remind you at session end if Python files were modified without touching `tests/`.
 
 ## CI
 
@@ -215,7 +215,7 @@ Configured via `PUEO_KB_REPO` in `config.yaml` (default `"AndysWorth/pueo-kb"`).
 
 New bugs, enhancements, and feature work are tracked in [GitHub Issues](https://github.com/AndysWorth/pueo/issues). Use labels `bug`, `enhancement`, `security`, `ux`, or `discussion`.
 
-When starting work on an issue, reference it in the branch name (`feat/<slug>`) and in commit messages (`Closes #N`). Complex features that need upfront design get a spec in `docs/plan/` — link it from the issue before implementing.
+When starting work on an issue, reference it in the branch name (`feat/<issue-number>-<slug>`) and in commit messages (`Closes #N`). Complex features that need upfront design get a spec in `docs/plan/` — link it from the issue before implementing.
 
 The initial build-out phases (items 1–STOR-6) are archived in `docs/implementation-plan.md` as a historical record.
 

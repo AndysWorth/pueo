@@ -8,6 +8,9 @@
 All milestones are complete as of 2026-09-16. New work is tracked in
 [GitHub Issues](https://github.com/AndysWorth/pueo/issues).
 
+Code locations are where each milestone was delivered; modules have since moved under
+`utils/<subsystem>/` (see `docs/for-agents.md` for current paths).
+
 | Milestone                                     | Status                  | Code Location                              |
 | --------------------------------------------- | ----------------------- | ------------------------------------------ |
 | 1. Read-only ingestion & diagnostics          | ✅ Complete              | `ha_agent_core.py`                         |
