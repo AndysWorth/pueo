@@ -32,6 +32,8 @@ Phase 6 — REPORT: call terminal tool
 
 This is encoded in `prompts/agent_loop.md` (the single shared prompt), with mode-specific variants (`agent_loop_lovelace.md`, `agent_loop_notification.md`, `agent_loop_repair_issue.md`, `agent_loop_update_analysis.md`).
 
+> **Amended 2026-12-20 (#1479):** The shared prompt is now `prompts/agent_core.md`, with per-session `task_*.md` variants.
+
 ### `save_runbook` tool
 
 New tool registered in the HA repair, NetAlertX, and chat registries. When the agent uses a novel approach that resolved an issue, it calls `save_runbook(title, trigger_pattern, approach)`:

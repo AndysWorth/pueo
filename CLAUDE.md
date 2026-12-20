@@ -61,7 +61,7 @@ bandit -r . -x ./tests,./.venv
 
 ### Primary runtime architecture
 
-- **`main.py`** — single entry point with 26 `--mode` values. Default: `supervisor`. All agent module imports are deferred inside mode branches (not top-level) so `PUEO_CONFIG` is set before any module imports `config.py`.
+- **`main.py`** — single entry point; `--mode` selects the agent or utility (see `python main.py --help`). Default: `supervisor`. All agent module imports are deferred inside mode branches (not top-level) so `PUEO_CONFIG` is set before any module imports `config.py`.
 - **`LoopSupervisor`** (`utils/agent/supervisor.py`) — manages all background tasks with exception catching and exponential-backoff restart (2s → 5-min cap). The dashboard ASGI app runs alongside all supervisor tasks.
 - **`AgentLoop`** (`utils/agent/agent_loop.py`) — the universal reasoning engine. Used by all 7 agent pipelines and by the Chat endpoint. All significant Pueo decisions go through an `AgentLoop` session.
 
@@ -126,12 +126,12 @@ When adding or modifying any feature, add corresponding tests in the same sessio
 - Every new Pydantic schema gets three tests: valid construction, invalid/missing fields, JSON round-trip
 - Every new `config.py` key gets a test in `TestConfigDefaults` using the `isolated_config` fixture
 - Every new pure-logic function (path derivation, regex, threshold comparison) gets a test
-- SSH and Ollama calls are never mocked in the unit suite — those are integration/eval concerns
+- Unit tests never make real SSH or Ollama calls: inject `FakeSSHClient` / `FakeLLMClient`; the network guard fails any real connection. Real SSH and Ollama behaviour belongs in integration and eval tests
 - Use `/project:write-tests <target>` to generate tests for a specific function or module
 
 See `tests/CLAUDE.md` for full commands and the three-tier structure.
 
-The Stop hook (`/.claude/hooks/stop.sh`) will remind you at session end if Python files were modified without touching `tests/`.
+The Stop hook (`.claude/hooks/stop.sh`) will remind you at session end if Python files were modified without touching `tests/`.
 
 ## CI
 
@@ -146,7 +146,7 @@ Every code change follows this procedure in order. Never commit directly to `mai
 ### Before writing any code
 1. `git checkout main && git pull` — start from a clean base
 2. `git remote prune origin` — remove stale remote-tracking refs
-3. `git branch --merged | grep -v '^\*\|main' | xargs git branch -d 2>/dev/null` — prune merged local branches
+3. `git branch -v | grep '\[gone\]' | awk '{print $1}' | xargs git branch -D 2>/dev/null` — delete local branches whose remote is gone (squash merges never show as `--merged`)
 4. **Every change needs a GitHub issue.** Check that an issue exists for this work. If not, create one with `gh issue create` before touching any files. No issue = no branch. Reference the issue number in the branch name and in every commit message.
 5. **Plan non-trivial changes first.** Trivial = a few files within the same module; implement directly. Non-trivial = crosses module boundaries or touches many files; agree on the approach before touching any files.
 6. `git checkout -b feat/<issue-number>-<slug>` — branch created before the first edit, named with the issue number. If a change was already made on `main` without branching, do this retroactively — uncommitted changes carry over.
@@ -177,7 +177,7 @@ Every code change follows this procedure in order. Never commit directly to `mai
     pytest --cov --cov-fail-under=90 --ignore=tests/integration
     ```
 15. **Rollback planning** — for migrations or config writes to production, note the rollback path in the PR description (revert commit + migration version).
-16. CI passing = done, open the PR. `gh pr create` — description focuses on *why*, not *what*; reference the issue (`Closes #N`); include rollback note if step 15 applies.
+16. CI passing = done, open the PR. `gh pr create` — description focuses on *why*, not *what*; reference the issue (`Closes #N`); include rollback note if step 15 applies. This replaces the global "Are we done?" question; the PR review is the checkpoint.
 
 ### After merge
 17. Repeat steps 1–3 to clean up.
@@ -215,7 +215,7 @@ Configured via `PUEO_KB_REPO` in `config.yaml` (default `"AndysWorth/pueo-kb"`).
 
 New bugs, enhancements, and feature work are tracked in [GitHub Issues](https://github.com/AndysWorth/pueo/issues). Use labels `bug`, `enhancement`, `security`, `ux`, or `discussion`.
 
-When starting work on an issue, reference it in the branch name (`feat/<slug>`) and in commit messages (`Closes #N`). Complex features that need upfront design get a spec in `docs/plan/` — link it from the issue before implementing.
+When starting work on an issue, reference it in the branch name (`feat/<issue-number>-<slug>`) and in commit messages (`Closes #N`). Complex features that need upfront design get a spec in `docs/plan/` — link it from the issue before implementing.
 
 The initial build-out phases (items 1–STOR-6) are archived in `docs/implementation-plan.md` as a historical record.
 

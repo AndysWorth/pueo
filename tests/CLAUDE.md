@@ -3,20 +3,19 @@
 ## Philosophy
 Tests verify logic that can be exercised without external services. SSH connections, Ollama inference, and live HA calls are never made in tests — these are integration concerns tested manually against a real HA instance.
 
-## File map
+## File map (representative; most modules have their own `test_<module>.py`)
 
 | File | Subsystem | What lives here |
 |---|---|---|
 | `test_config.py` | Config | Every `config.py` key: default value, YAML override, partial config. One test per key minimum. |
 | `test_core_agent.py` | Core HA agent | Pydantic schemas (`DiagnosticsReport`, `LogEvaluation`), SQLite migration layers, `main.py` CLI, `check_ha_version`, full pipeline tests via fakes. |
-| `test_utils.py` | Utilities | `utils/retry`, `utils/rate_limiter`, `utils/logging` formatters, `utils/context`, `utils/yaml_validator`, `FakeSSHClient`, `FakeLLMClient`. |
-| `test_hitl.py` | HITL & autonomy | `utils/notify` notifiers, `requires_hitl`, HITL pipeline gate, `AutonomyGate` all four levels. |
+| `test_utils.py` | Utilities | `utils/core/retry`, `utils/core/rate_limiter`, `utils/core/logging` formatters, `utils/core/context`, `utils/repair/yaml_validator`, `FakeSSHClient`, `FakeLLMClient`. |
+| `test_hitl.py` | HITL & autonomy | `utils/hitl/notify` notifiers, `requires_hitl`, HITL pipeline gate, `AutonomyGate` levels 0–4. |
 | `test_netalertx.py` | NetAlertX | Detector, API client, SQLite migration, installer steps 1–8, device name sync, log/health monitoring, AI diagnosis, autonomy-gated healing, maintenance, version guard. |
 | `test_dashboard.py` | Dashboard & evidence | FastAPI routes, HITL request model, `LLMTrace`, dashboard rich payloads, installer diagnostics. |
 
-**Where to put new tests:**
+**Where to put new tests:** in the existing `test_<module>.py` for the module under test; create one if none exists. Specific homes:
 - New `config.py` key → `test_config.py` (`TestConfigDefaults` or the relevant subsystem config class)
-- New utility function in `utils/` → `test_utils.py`
 - New NetAlertX feature → `test_netalertx.py`
 - New dashboard route or evidence field → `test_dashboard.py`
 - New HA agent behavior → `test_core_agent.py`

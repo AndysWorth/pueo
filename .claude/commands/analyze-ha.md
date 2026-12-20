@@ -8,4 +8,4 @@ Identify:
 - Whether the issue is fixable via a config file change
 - A corrected YAML snippet if applicable
 
-Use the same diagnostic categories as `DiagnosticsReport` in `pueo/ha_agent_core.py`: severity (`NONE` / `LOW` / `MEDIUM` / `CRITICAL`), identified issues list, and recommended fix.
+Use the same diagnostic categories as `DiagnosticsReport` in `agents/ha_agent_core.py`: severity (`NONE` / `LOW` / `MEDIUM` / `CRITICAL`), identified issues list, and recommended fix.

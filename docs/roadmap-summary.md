@@ -8,6 +8,9 @@
 All milestones are complete as of 2026-09-16. New work is tracked in
 [GitHub Issues](https://github.com/AndysWorth/pueo/issues).
 
+Code locations are where each milestone was delivered; modules have since moved under
+`utils/<subsystem>/` (see `docs/for-agents.md` for current paths).
+
 | Milestone                                     | Status                  | Code Location                              |
 | --------------------------------------------- | ----------------------- | ------------------------------------------ |
 | 1. Read-only ingestion & diagnostics          | ✅ Complete              | `ha_agent_core.py`                         |
@@ -77,7 +80,7 @@ These constraints govern all ongoing development. Evaluate every new feature aga
 | WAN during autonomous fix cycles | 0 when `LLM_PROVIDER=local` or `openai_compat` (default) | Cloud mode intentionally sends inference traffic to Anthropic; autonomous cycles in `both` mode still use local Ollama; `openai_compat` servers run locally by definition |
 | HA disk free | ≥ `HA_DISK_CRITICAL_GB` at all times | Block backup trigger + offload older backups automatically before new backup fires. Note: the HA Supervisor independently hard-blocks **all** operations (including `ha backups new`) when free space < 1 GB — Pueo's threshold must remain above `1 GB + largest expected backup size` or the Supervisor will block Pueo's own backup before Pueo's guard can act. Default is 3.0 GB (2 GB above the Supervisor's floor). |
 | Backup location | 100% of slugs confirmed on Pueo before deleting from HA | SHA-256 gate; `location = 'both'` required before any HA-side delete |
-| Tool loop budget | ≤ 20 tool calls per incident | Hard cap in `AgentLoop`; exhaustion triggers escalation offer, not silent failure |
+| Tool loop budget | `AGENT_MAX_TOOL_CALLS` tool calls per incident (default 30) | Hard cap in `AgentLoop`; exhaustion triggers escalation offer, not silent failure |
 | Loop wall time | No outer wall-clock guard — replaced by per-call timeout (see Inference latency row). The loop runs until its tool-call budget is exhausted or a call stalls beyond the adaptive threshold (`outcome = "stuck"`). | — |
 | Local fix rate | ≥ 80% resolved without cloud escalation | Tune tool count + model size if falling below; cloud escalation is the fallback |
 | Episode coverage | 100% of successful repairs recorded | `finish_repair` tool fires serialization unconditionally |

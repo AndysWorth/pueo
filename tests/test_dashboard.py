@@ -6959,7 +6959,7 @@ class TestUpdateOrderingGuard:
         self, tmp_path, monkeypatch
     ):
         import json
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import AsyncMock
 
         import web.dashboard as dashboard
         from starlette.testclient import TestClient
@@ -6976,11 +6976,16 @@ class TestUpdateOrderingGuard:
         os_nid = "os-card-1111"
         self._write_update_card(watch_dir, os_nid, "os")
 
-        with patch(
-            "web.dashboard._execute_queued_update", new_callable=AsyncMock
-        ) as mock_exec:
-            client = TestClient(dashboard.app, follow_redirects=False)
-            resp = client.post(f"/approve/{os_nid}")
+        # approve() dispatches through _CARD_DISPATCH, which holds the function
+        # object; patching the module attribute would leave the real executor
+        # running (it SSHes to HA). (#1481)
+        from utils.hitl.card_types import CARD_TYPE_UPDATE
+
+        monkeypatch.setitem(
+            dashboard._CARD_DISPATCH, CARD_TYPE_UPDATE, AsyncMock(return_value=None)
+        )
+        client = TestClient(dashboard.app, follow_redirects=False)
+        resp = client.post(f"/approve/{os_nid}")
 
         assert resp.status_code == 303
         # Should NOT have an order_error param
