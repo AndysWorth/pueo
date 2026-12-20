@@ -84,16 +84,12 @@ curl -s -X POST "http://$HA_HOST:$NAX_PORT/graphql" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $NAX_TOKEN" \
   -d '{"query":"{ __schema { queryType { name } } }"}'
-
-# scan trigger
-curl -s -X POST "http://$HA_HOST:$NAX_PORT/nettools/trigger-scan" \
-  -H "Authorization: Bearer $NAX_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"type":"ARPSCAN"}'
 ```
 
+`POST /nettools/trigger-scan` (used by `NetAlertXAPIClient.trigger_scan`) is not tested here: calling it starts a real ARP scan. If scans look stalled, check the scheduler lines in Step 6 and ask the user before triggering one.
+
 **What to look for:**
-- `/devices`, `/events`, `/health`, `/metrics`, `/nettools/trigger-scan` should all work
+- `/devices`, `/events`, `/health`, `/metrics` should all work
 - `/settings/VERSION` WITH auth → `{"success":true,"value":"v26.x.x"}`
 - `/settings/VERSION` WITHOUT auth → `{"error":"Forbidden"}` (expected; detector.py has a bug here)
 - GraphQL → `{"data":{"__schema":{"queryType":{"name":"Query"}}}}`
@@ -195,56 +191,26 @@ else:
 **Check 2: find the bad device**
 
 ```bash
-# SCP database to macOS
-scp -i $SSH_KEY -o StrictHostKeyChecking=no \
-  root@$HA_HOST:/app_configs/db21ed7f_netalertx_fa/db/app.db /tmp/netalertx_app.db
+# Copy the database (and its WAL, if present, so recent writes are included) to a local temp dir.
+# This only downloads; the add-on keeps running and nothing on the HA host changes.
+DIAG=$(mktemp -d -t netalertx-diag)
+DB=/app_configs/db21ed7f_netalertx_fa/db
+scp -i $SSH_KEY -o StrictHostKeyChecking=no root@$HA_HOST:$DB/app.db "$DIAG/app.db"
+scp -i $SSH_KEY -o StrictHostKeyChecking=no root@$HA_HOST:$DB/app.db-wal "$DIAG/app.db-wal" 2>/dev/null || true
 
 python3 -c "
-import sqlite3
-conn = sqlite3.connect('/tmp/netalertx_app.db')
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
 cur = conn.cursor()
 cur.execute(\"SELECT devMac, devName, typeof(devName), devVendor, devLastIP FROM Devices WHERE typeof(devName) != 'text'\")
 rows = cur.fetchall()
 print(f'Non-text devName records: {len(rows)}')
 for r in rows: print(r)
 conn.close()
-"
+" "$DIAG/app.db"
 ```
 
-**Fix: repair the database**
-
-The fix requires stopping the addon, applying the repair, deleting the WAL/SHM files, and restarting:
-
-```bash
-# 1. Fix the local DB copy (replace 'Canon Printer' with correct name or '' to let NAX auto-name)
-python3 -c "
-import sqlite3
-conn = sqlite3.connect('/tmp/netalertx_app.db')
-cur = conn.cursor()
-cur.execute(\"UPDATE Devices SET devName = '' WHERE typeof(devName) != 'text'\")
-conn.commit()
-cur.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-print('Fixed rows:', conn.total_changes)
-conn.close()
-"
-
-# 2. Stop addon
-ssh -i $SSH_KEY -o StrictHostKeyChecking=no root@$HA_HOST "ha apps stop db21ed7f_netalertx_fa"
-
-# 3. Upload fixed DB, delete WAL/SHM
-scp -i $SSH_KEY -o StrictHostKeyChecking=no \
-  /tmp/netalertx_app.db root@$HA_HOST:/app_configs/db21ed7f_netalertx_fa/db/app.db
-ssh -i $SSH_KEY -o StrictHostKeyChecking=no root@$HA_HOST \
-  "rm -f /app_configs/db21ed7f_netalertx_fa/db/app.db-wal /app_configs/db21ed7f_netalertx_fa/db/app.db-shm"
-
-# 4. Restart addon
-ssh -i $SSH_KEY -o StrictHostKeyChecking=no root@$HA_HOST "ha apps start db21ed7f_netalertx_fa"
-
-# 5. Wait for startup and verify
-sleep 8
-curl -s "http://$HA_HOST:20211/php/server/query_json.php?file=table_devices.json&nocache=1" \
-  | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(f'OK: {len(d[\"data\"])} devices')"
-```
+**Fix:** not part of this diagnosis. Repairing the database writes to the HA host and restarts the add-on — report the finding and point the user to `/repair-netalertx-db`.
 
 **Other known WebUI console errors (not the spinner cause):**
 - `GET /api/hassio_ingress/<TOKEN>/server/messaging/in-app/unread 404` — `modal.js` uses `getApiBase()` which returns an ingress path when `BACKEND_API_URL` is empty. Harmless cosmetic error; fix by setting `BACKEND_API_URL` in NetAlertX settings.
@@ -254,7 +220,7 @@ curl -s "http://$HA_HOST:20211/php/server/query_json.php?file=table_devices.json
 - DB path on HA host: `/app_configs/db21ed7f_netalertx_fa/db/app.db`
 - `sqlite3` CLI: **not available** on the HA SSH host
 - `python3`: **not available** on the HA SSH host  
-- Fix requires SCP to macOS where Python sqlite3 is available
+- Inspecting or repairing the DB means copying it to macOS, where Python sqlite3 is available
 
 ---
 
@@ -369,7 +335,7 @@ CONNECTIVITY:       SSH ✓/✗  HA API ✓/✗  NetAlertX ✓/✗
 ADDON STATE:        started/stopped/error, version x.x.x
 SCAN SUBNET:        <value> — correct LAN? YES/NO
 DEVICES:            N total, M present last scan, K new/unacknowledged
-WEBUI SPINNER:      loading OK / hung (check Step 5.5 — Infinity devName)
+WEBUI SPINNER:      loading OK / hung (check Step 5.5 — Infinity devName → /repair-netalertx-db)
 HA INTEGRATION:     automation last_triggered: <timestamp or null>
 NOTIFICATION PATH:  webhook / none configured
 BROKEN PUEO CODE:   list of issues in Pueo code vs live API
