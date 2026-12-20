@@ -781,3 +781,41 @@ _Each implementation session appends a dated entry below._
 - A subsequent local `_write_entries` on the same signature and text increments `success_count` (tested by `test_local_success_reinforces_community_entry`).
 - Authority ranking query ranks local entry before community entry despite lower success_count (tested by `test_community_entries_rank_below_local`).
 - Full CI gate passes: 7710 passed, 95.58% coverage.
+
+### 2026-12-20 — Session 036: T14 C4 Gap federation → ranked pueo-kb issues
+
+**Branch (pueo):** `feat/1478-t14-c4-gap-federation-ranked-pueo-kb-iss`
+**Branch (pueo-kb):** `feat/9-runbook-roadmap-kb`
+**Commits:** pueo `cadeb5e`, pueo-kb `8918926`
+
+**What was done:**
+
+**pueo-kb changes:**
+- Created `gaps/` directory with `.gitkeep` for contributed gap YAML files.
+- Created `scripts/rank_gaps.py`: `load_gap_files(gaps_dir)` loads all `*.yaml` files from the gaps directory; `rank_gaps(all_gap_files)` aggregates by signature across instances, scoring each as `total_occurrences × SEVERITY_WEIGHTS[max_severity]`; `format_issue_body(signature, rank_data)` formats a GitHub issue body; `main()` with `--gaps-dir`, `--dry-run`, `--repo`, `--min-score` flags. In production mode (without `--dry-run`) creates/updates GitHub issues titled "Write a seed for <signature>" via `gh` CLI.
+- Created `scripts/test_rank_gaps.py`: 24 tests covering `TestLoadGapFiles` (6 tests), `TestRankGaps` (11 tests), `TestFormatIssueBody` (4 tests), `TestMain` (3 tests).
+- Updated `.github/workflows/validate.yml`: added "Rank gap reports (dry run)" step that runs `python3 scripts/rank_gaps.py --gaps-dir gaps --dry-run` on every push/PR.
+- pueo-kb `pytest scripts/`: 147 passed.
+
+**pueo changes:**
+- Added `_SEVERITY_WEIGHTS`, `_severity_weight()`, `_derive_severity()` to `utils/knowledge/kb_contributor.py`. `_derive_severity` parses the "Outcome:" line in a gap's approach text to return high (failed/finish_invalid), medium (stuck/timeout/error), or low (other).
+- Added `build_gaps_payload(conn, instance_id)` to `kb_contributor.py`: queries `agent_strategies` for `runbook_state='gap'` rows, groups by signature, anonymizes title/trigger_pattern/approach, derives worst severity per signature, returns `gaps/<instance_id>.yaml` as a `ContributionFile`. Returns `None` gracefully when `agent_strategies` table is absent (test DB).
+- Updated `generate_contribution_payload` to call `build_gaps_payload` and include the gap file when present.
+- Added `_derive_severity` and `build_gaps_payload` to `test_kb_contributor.py` imports.
+- Added `TestDeriveSeverity` (7 tests), `TestBuildGapsPayload` (9 tests), `TestGenerateContributionPayloadWithGaps` (3 tests) — 19 new tests.
+- Full CI gate: black (clean), flake8 (clean), mypy (1 pre-existing hardware.py:416 error), bandit (clean), pytest 7729 passed, 95.61% coverage.
+
+**Decisions:**
+- Instance IDs in gap files are UUID4 strings (from `get_instance_id()`), never containing hostnames or entity IDs — the acceptance criterion is satisfied by design.
+- `build_gaps_payload` reads from `agent_strategies` (not `runbook_entries`) because that is where `write_gap()` stores gap rows. The function gracefully returns None when the table is missing so it doesn't break existing tests that use minimal in-memory DBs.
+- Severity is derived from the approach text's "Outcome:" line rather than stored separately, keeping the gap format consistent with how `write_gap()` builds the approach string.
+- The `rank_gaps` score formula is `total_occurrences × severity_weight` with `max_severity` across all instances, so a single high-severity gap from one instance still surfaces high, but volume (occurrences) matters too.
+
+**All T14 acceptance criteria met:**
+- Contribution payload in `review` mode includes `gaps/<instance_id>.yaml` with anonymized gap data (`test_gaps_included_when_agent_strategies_has_rows`).
+- pueo-kb `rank_gaps.py`: given two files with the same signature (e.g. `TestRankGaps::test_two_files_same_signature_aggregated`), produces a ranked list; `main()` with `--repo` creates/updates GitHub issues.
+- Instance IDs are UUID4 strings — no hostnames or entity IDs.
+- pueo-kb `pytest scripts/`: 147 passed.
+- pueo full CI gate: 7729 passed, 95.61% coverage.
+
+**Next session (T15):** D1: Replay regression evals from verified episodes (`tests/integration/runbook_replay/`).
