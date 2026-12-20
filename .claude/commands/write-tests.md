@@ -12,4 +12,4 @@ Follow the conventions in `tests/CLAUDE.md` and the existing patterns in the tes
 
 3. **Write the tests**, then run `pytest <that test file> -v` to verify they pass.
 
-4. **Do not** mock SSH or Ollama — those are integration concerns outside the unit suite scope.
+4. **Never make real SSH or Ollama calls**: inject `FakeSSHClient` / `FakeLLMClient`; the network guard fails any real connection. Real SSH and Ollama behaviour belongs in integration and eval tests.
