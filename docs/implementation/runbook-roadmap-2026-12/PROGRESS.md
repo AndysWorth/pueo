@@ -9,9 +9,9 @@ _Maintained by orcher — do not edit this block by hand._
 
 - **Run:** `runbook-roadmap-2026-12` — status **running**
 - **Plan:** `docs/implementation/runbook-roadmap-2026-12/plan.md` on branch `plan/runbook-roadmap-2026-12`
-- **Progress:** 12/25 tasks done; current: T13: C3: Ingest community entries into `runbook_entries` [in_progress, stage verified]
-- **Sessions:** 28; no-progress streak 0; false completions 0
-- **Updated:** 2026-12-19T18:14:23+00:00
+- **Progress:** 13/25 tasks done; current: T14: C4: Gap federation → ranked pueo-kb issues [in_progress, stage verified]
+- **Sessions:** 29; no-progress streak 0; false completions 0
+- **Updated:** 2026-12-20T22:37:21+00:00
 
 | Task | Title | Status | Issue | PR | Merge |
 | --- | --- | --- | --- | --- | --- |
@@ -27,8 +27,8 @@ _Maintained by orcher — do not edit this block by hand._
 | T10 | C1: pueo-kb atomic entry format + evidence v2 + Wilson-LB promotion | done | #1470 | [#1471](https://github.com/AndysWorth/pueo/pull/1471) | `13d8d4b35` |
 | T11 | C2a: Contributor rewrite — new atomic format + `KB_CONTRIBUTE` config | done | #1472 | [#1473](https://github.com/AndysWorth/pueo/pull/1473) | `228824e08` |
 | T12 | C2b: Security review gate + entity-ID anonymization verification + preview screen | done | #1474 | [#1475](https://github.com/AndysWorth/pueo/pull/1475) | `d9acf577a` |
-| T13 | C3: Ingest community entries into `runbook_entries` | in_progress | #1476 |  |  |
-| T14 | C4: Gap federation → ranked pueo-kb issues | todo |  |  |  |
+| T13 | C3: Ingest community entries into `runbook_entries` | done | #1476 | [#1477](https://github.com/AndysWorth/pueo/pull/1477) | `677264fa2` |
+| T14 | C4: Gap federation → ranked pueo-kb issues | in_progress | #1478 |  |  |
 | T15 | D1: Replay regression evals from verified episodes | todo |  |  |  |
 | T16 | D2: Contradiction detector + `contested` state | todo |  |  |  |
 | T17 | D3: pueo-kb flag → issue automation with anonymized corrections | todo |  |  |  |
