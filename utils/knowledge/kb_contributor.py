@@ -19,6 +19,29 @@ import yaml
 
 _SAFE_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
+# ── gap severity ──────────────────────────────────────────────────────────────
+
+_SEVERITY_WEIGHTS: dict[str, int] = {"high": 3, "medium": 2, "low": 1}
+
+
+def _severity_weight(severity: str) -> int:
+    return _SEVERITY_WEIGHTS.get(severity, 1)
+
+
+def _derive_severity(approach: str) -> str:
+    """Derive a gap severity level from the approach text's 'Outcome:' line."""
+    for line in (approach or "").splitlines():
+        lower = line.lower().strip()
+        if lower.startswith("outcome:"):
+            outcome = lower[len("outcome:") :].strip()
+            if outcome in ("failed", "finish_invalid"):
+                return "high"
+            if outcome in ("stuck", "timeout", "error"):
+                return "medium"
+            return "low"
+    return "low"
+
+
 # ── federation-stable entry ID ────────────────────────────────────────────────
 # Matches pueo-kb's compute_entry_id(text, signature) in scripts/schemas.py so
 # contributions from different instances merge by ID, not by overwriting prose.
@@ -430,6 +453,69 @@ def build_evidence_v2(
     )
 
 
+def build_gaps_payload(
+    conn: sqlite3.Connection,
+    instance_id: str,
+) -> Optional[ContributionFile]:
+    """Build the gaps/<instance_id>.yaml file from local agent_strategies gap rows.
+
+    Groups gap rows by signature, counts occurrences per signature, and derives
+    the worst severity seen for each signature from the gap's approach text.
+    Skips chat: signatures and gaps without a signature.
+    Returns None when there are no eligible gap rows or when the
+    agent_strategies table is absent (e.g. a minimal test DB).
+    The exported instance_id is a UUID4 — no hostname or entity IDs.
+    All text fields are anonymized before export.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT signature, title, trigger_pattern, approach "
+            "FROM agent_strategies "
+            "WHERE runbook_state = 'gap' AND signature IS NOT NULL"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+
+    by_sig: dict[str, dict] = {}
+    for signature, title, trigger_pattern, approach in rows:
+        if not _is_federatable(signature):
+            continue
+        severity = _derive_severity(approach or "")
+        if signature not in by_sig:
+            by_sig[signature] = {
+                "signature": signature,
+                "title": _anonymize_text(title or ""),
+                "trigger_pattern": _anonymize_text(trigger_pattern or ""),
+                "approach": _anonymize_text(approach or ""),
+                "severity": severity,
+                "occurrence_count": 0,
+            }
+        elif _severity_weight(severity) > _severity_weight(
+            by_sig[signature]["severity"]
+        ):
+            by_sig[signature]["severity"] = severity
+        by_sig[signature]["occurrence_count"] += 1
+
+    if not by_sig:
+        return None
+
+    gaps = sorted(by_sig.values(), key=lambda g: g["signature"])
+    payload = {
+        "instance_id": instance_id,
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "gaps": gaps,
+    }
+    content = yaml.dump(
+        payload, default_flow_style=False, sort_keys=False, allow_unicode=True
+    )
+    return ContributionFile(
+        filename=f"gaps/{instance_id}.yaml",
+        content=content,
+        item_id=instance_id,
+        item_type="gap",
+    )
+
+
 def generate_contribution_payload(
     conn: sqlite3.Connection,
     instance_id: str,
@@ -440,7 +526,7 @@ def generate_contribution_payload(
 
     When *kb_contribute* is ``"off"`` (the default), returns
     ``{"status": "disabled"}``.  When ``"review"``, builds the atomic-entry
-    files and evidence v2, and returns
+    files, evidence v2, and gap data, and returns
     ``{"status": "review", "files": [{"filename": ..., "content": ...}, ...]}``.
     Never instance facts (agent_memory) or chat sessions appear in the payload.
     Does not open a PR — that is handled by C2b.
@@ -453,10 +539,13 @@ def generate_contribution_payload(
 
     entry_files = build_entries_payload(conn)
     evidence_file = build_evidence_v2(conn, instance_id, pueo_version, entry_files)
+    gaps_file = build_gaps_payload(conn, instance_id)
 
     all_files: list[ContributionFile] = list(entry_files)
     if evidence_file is not None:
         all_files.append(evidence_file)
+    if gaps_file is not None:
+        all_files.append(gaps_file)
 
     return {
         "status": "review",
