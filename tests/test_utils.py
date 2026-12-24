@@ -1080,6 +1080,59 @@ class TestAsyncSSHClientKw:
         assert "connect_timeout" in kw
 
 
+class TestExplainPermissionDenied:
+    """An empty SSH agent must not be reported as HA rejecting the key (#1483)."""
+
+    @staticmethod
+    def _explain(monkeypatch, keys, agent_path="/tmp/a.sock", platform="darwin"):
+        import asyncssh
+        from utils.ha import ssh_client
+
+        class _Agent:
+            async def __aenter__(self):
+                if isinstance(keys, Exception):
+                    raise keys
+                return self
+
+            async def __aexit__(self, *_):
+                return None
+
+            async def get_keys(self):
+                return keys
+
+        monkeypatch.setattr(ssh_client.asyncssh, "connect_agent", lambda _p: _Agent())
+        monkeypatch.setattr(ssh_client.sys, "platform", platform)
+        exc = asyncssh.PermissionDenied("Permission denied for user root")
+        out = asyncio.run(
+            ssh_client.explain_permission_denied(exc, agent_path, "/k/id")
+        )
+        assert isinstance(out, asyncssh.PermissionDenied)
+        return exc, out
+
+    def test_empty_agent_names_cause_and_fix(self, monkeypatch):
+        _, out = self._explain(monkeypatch, [])
+        assert "SSH agent has no keys loaded" in str(out)
+        assert "ssh-add --apple-load-keychain" in str(out)
+        assert "Permission denied for user root" in str(out)
+
+    def test_empty_agent_on_linux_suggests_key_path(self, monkeypatch):
+        _, out = self._explain(monkeypatch, [], platform="linux")
+        assert "ssh-add /k/id" in str(out)
+        assert "--apple" not in str(out)
+
+    def test_loaded_agent_keeps_original_error(self, monkeypatch):
+        exc, out = self._explain(monkeypatch, ["key"])
+        assert out is exc
+
+    def test_no_agent_keeps_original_error(self, monkeypatch):
+        exc, out = self._explain(monkeypatch, [], agent_path=None)
+        assert out is exc
+
+    def test_unreachable_agent_keeps_original_error(self, monkeypatch):
+        exc, out = self._explain(monkeypatch, OSError("no socket"))
+        assert out is exc
+
+
 # ── utils/ollama_client.py (FakeLLMClient) ───────────────────────────────────────
 
 

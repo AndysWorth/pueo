@@ -39,6 +39,32 @@ _running() {
     return 1
 }
 
+# macOS empties the SSH agent on reboot, and Pueo cannot prompt for a passphrase.
+# Load keys from the keychain, then warn if the configured key is still missing.
+# Never blocks startup. Arguments: the flags that will be passed to main.py.
+_ensure_ssh_key() {
+    [ "$(uname)" = "Darwin" ] || return 0
+    [ -n "${SSH_AUTH_SOCK:-}" ] || return 0  # no agent: main.py reads the key file directly
+    local cfg="" key="" fp=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --config) cfg="${2:-}" ;;
+            --config=*) cfg="${1#--config=}" ;;
+        esac
+        shift
+    done
+    [ -n "$cfg" ] && local -x PUEO_CONFIG="$cfg"
+    key=$("$PYTHON" -c "import sys; sys.path.insert(0,'$PROJECT_DIR'); import config, os; print(os.path.expanduser(config.SSH_KEY_PATH))" 2>/dev/null) || return 0
+    fp=$(ssh-keygen -lf "$key" 2>/dev/null | awk '{print $2}') || return 0
+    [ -n "$fp" ] || return 0
+    if ssh-add -l 2>/dev/null | grep -qF "$fp"; then return 0; fi
+    ssh-add --apple-load-keychain </dev/null >/dev/null 2>&1 || true
+    if ssh-add -l 2>/dev/null | grep -qF "$fp"; then return 0; fi
+    echo "Warning: $key is not loaded in the SSH agent, so connections to Home Assistant will fail." >&2
+    echo "  Fix: ssh-add --apple-use-keychain \"$key\"" >&2
+    return 0
+}
+
 case "$CMD" in
     start)
         if [[ $# -gt 0 ]]; then shift; fi  # remove "start" from positional args if it was explicit
@@ -61,6 +87,7 @@ case "$CMD" in
                 exit 1
             fi
         fi
+        _ensure_ssh_key "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
         "$PYTHON" "$PROJECT_DIR/main.py" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}" >> "$LOG" 2>> "$ERRLOG" &
         echo $! > "$PID_FILE"
         _PORT=$("$PYTHON" -c "import sys; sys.path.insert(0,'$PROJECT_DIR'); import config; print(config.DASHBOARD_PORT)" 2>/dev/null || echo "8080")
@@ -106,6 +133,7 @@ case "$CMD" in
         fi
         # shellcheck disable=SC1091
         [ -f "$HOME/.zshenv" ] && source "$HOME/.zshenv"
+        _ensure_ssh_key "$@"
         exec "$PYTHON" "$PROJECT_DIR/main.py" "$@"
         ;;
 esac

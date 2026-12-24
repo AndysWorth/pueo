@@ -41,10 +41,12 @@ Pueo is built around four design principles:
 *   [Ollama](https://ollama.com) installed and running locally (macOS Apple Silicon recommended).
 *   Python 3.14 available — either via [Homebrew](https://brew.sh) (`brew install python@3.14`) or [pyenv](https://github.com/pyenv/pyenv).
 
-> **Passphrase-protected SSH keys:** Pueo uses `asyncssh` and cannot prompt for a passphrase interactively. Add your key to the macOS keychain once before running Pueo:
+> **Passphrase-protected SSH keys:** Pueo uses `asyncssh` and cannot prompt for a passphrase interactively. Store your key's passphrase in the macOS keychain before running Pueo:
 > ```bash
 > ssh-add --apple-use-keychain ~/.ssh/id_ed25519
 > ```
+> macOS empties the agent on every reboot. `pueo start` reloads the key from the keychain for you. If you run `python main.py` directly or through launchd, run `ssh-add --apple-load-keychain` first; a running Pueo recovers on its next retry (within about 5 minutes).
+>
 > `setup.sh` will remind you if the agent is not active or the key is not loaded.
 
 ### 2. Installation & Configuration

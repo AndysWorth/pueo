@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import pathlib
+import sys
+from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 import asyncssh
@@ -16,6 +18,36 @@ log = get_logger("pueo")
 SSH_KEEPALIVE_INTERVAL = 30  # seconds between keepalive probes
 SSH_KEEPALIVE_COUNT_MAX = 3  # probes before declaring the connection dead
 SSH_CONNECT_TIMEOUT = 30  # seconds to wait for TCP + SSH handshake
+
+
+async def _agent_is_empty(agent_path: str) -> bool:
+    """True only when the agent answers and holds no keys."""
+    try:
+        async with asyncssh.connect_agent(agent_path) as agent:
+            return not await agent.get_keys()
+    except (OSError, asyncssh.Error, ValueError):
+        return False
+
+
+async def explain_permission_denied(
+    exc: asyncssh.PermissionDenied, agent_path: str | None, key_path: str
+) -> asyncssh.PermissionDenied:
+    """Name the real cause when auth failed because the SSH agent is empty.
+
+    macOS empties the agent on reboot, and the server's bare "Permission denied"
+    wrongly points at HA's authorized keys (#1483). The exception type is kept so
+    existing handlers still match.
+    """
+    if not agent_path or not await _agent_is_empty(agent_path):
+        return exc
+    fix = (
+        "ssh-add --apple-load-keychain"
+        if sys.platform == "darwin"
+        else f"ssh-add {key_path}"
+    )
+    return asyncssh.PermissionDenied(
+        f"SSH agent has no keys loaded (run: {fix}). {exc.reason}"
+    )
 
 
 class AsyncSSHClient:  # pragma: no cover
@@ -47,9 +79,21 @@ class AsyncSSHClient:  # pragma: no cover
             kw["client_keys"] = [self._key_path]
         return kw
 
+    @asynccontextmanager
+    async def _connect(self) -> AsyncIterator[asyncssh.SSHClientConnection]:
+        kw = self._kw()
+        try:
+            conn = await asyncssh.connect(self._host, **kw)
+        except asyncssh.PermissionDenied as exc:
+            raise await explain_permission_denied(
+                exc, kw.get("agent_path"), self._key_path
+            ) from exc
+        async with conn:
+            yield conn
+
     async def read_file(self, path: str) -> str:
         try:
-            async with asyncssh.connect(self._host, **self._kw()) as conn:
+            async with self._connect() as conn:
                 async with conn.start_sftp_client() as sftp:
                     async with sftp.open(path, "r") as f:
                         return await f.read()
@@ -59,25 +103,25 @@ class AsyncSSHClient:  # pragma: no cover
     async def listdir(self, path: str) -> list[str]:
         """Return filenames in ``path``, excluding ``.`` and ``..``."""
         try:
-            async with asyncssh.connect(self._host, **self._kw()) as conn:
+            async with self._connect() as conn:
                 async with conn.start_sftp_client() as sftp:
                     return list(await sftp.listdir(path))
         except (asyncssh.sftp.SFTPNoSuchFile, asyncssh.SFTPError):
             return []
 
     async def write_file(self, path: str, content: str) -> None:
-        async with asyncssh.connect(self._host, **self._kw()) as conn:
+        async with self._connect() as conn:
             async with conn.start_sftp_client() as sftp:
                 async with sftp.open(path, "w") as f:
                     await f.write(content)
 
     async def download_file(self, remote_path: str, local_path: str) -> None:
-        async with asyncssh.connect(self._host, **self._kw()) as conn:
+        async with self._connect() as conn:
             async with conn.start_sftp_client() as sftp:
                 await sftp.get(remote_path, local_path)
 
     async def run(self, command: str, check: bool = False) -> tuple[int, str, str]:
-        async with asyncssh.connect(self._host, **self._kw()) as conn:
+        async with self._connect() as conn:
             result = await conn.run(command, check=check)
             exit_code = result.exit_status if result.exit_status is not None else 1
             stdout = result.stdout if isinstance(result.stdout, str) else ""
@@ -93,7 +137,7 @@ class AsyncSSHClient:  # pragma: no cover
             return exit_code, stdout, stderr
 
     async def stream_lines(self, command: str) -> AsyncIterator[str]:  # type: ignore[misc]
-        async with asyncssh.connect(self._host, **self._kw()) as conn:
+        async with self._connect() as conn:
             async with conn.create_process(command) as process:
                 async for line in process.stdout:
                     yield line
