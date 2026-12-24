@@ -121,13 +121,15 @@ If you generate a key, setup prints the public key and gives instructions for ad
 3. Set `port: 22` and click **Start**
 4. Press Enter in setup to continue
 
-**SSH agent check (macOS/both only)** — Pueo uses `asyncssh` and cannot prompt for a key passphrase interactively. If your key has a passphrase, add it to the macOS keychain once:
+**SSH agent check (macOS/both only)** — Pueo uses `asyncssh` and cannot prompt for a key passphrase interactively. If your key has a passphrase, store it in the macOS keychain:
 
 ```bash
 ssh-add --apple-use-keychain ~/.ssh/id_ed25519
 ```
 
 Setup warns if the agent is not running or the key is not loaded.
+
+macOS empties the agent on every reboot. `pueo start` reloads the key from the keychain for you. If you run `python main.py` directly or through launchd, run `ssh-add --apple-load-keychain` first; a running Pueo recovers on its next retry (within about 5 minutes).
 
 **Docker note:** the SSH key is mounted read-only into the container at `/root/.ssh/id_ed25519`. setup.sh writes the correct volume mount into `docker-compose.yml` automatically based on the key path you specify.
 
